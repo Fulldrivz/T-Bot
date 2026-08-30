@@ -4,9 +4,17 @@ Aucun acces reseau : le client Binance est remplace par un double qui sert des
 pages en memoire et enregistre les curseurs demandes.
 """
 
+import threading
+import time
+
 import pytest
 
-from scripts.telecharger_univers import telecharger_paire
+from scripts.telecharger_univers import (
+    CONCURRENCE,
+    rendre_rapport,
+    telecharger_paire,
+    telecharger_univers,
+)
 from tbot.core.types import Candle
 from tbot.data.klines import INTERVALLE_MS, KlineStore
 
@@ -78,3 +86,103 @@ def test_une_page_anterieure_au_curseur_est_refusee(tmp_path):
 
     with pytest.raises(ValueError, match="curseur"):
         telecharger_paire(ClientQuiRecule(), store, "BTCUSDT", debut_ms=10 * INTERVALLE_MS)
+
+
+# --- Correction 2 : telechargement concurrent borne ---
+
+MINUTES_PAR_JOUR = 24 * 60
+
+
+class ClientUnivers:
+    """Un client par thread, servant des bougies contigues propres a chaque symbole.
+
+    Enregistre le thread appelant : le test verifie qu'aucune instance n'est
+    partagee entre deux threads.
+    """
+
+    def __init__(
+        self, fins: dict[str, int], leve: frozenset[str] = frozenset(), delai: float = 0.0
+    ):
+        self.fins = fins
+        self.leve = leve
+        self.delai = delai
+        self.threads: set[int] = set()
+
+    def get_klines(self, symbole, interval, start_ms, limit=1000):
+        self.threads.add(threading.get_ident())
+        if self.delai:
+            time.sleep(self.delai)
+        if symbole in self.leve:
+            raise RuntimeError(f"panne reseau simulee sur {symbole}")
+        fin = self.fins[symbole]
+        temps = [start_ms + i * INTERVALLE_MS for i in range(limit)]
+        return [bougie(t) for t in temps if t < fin]
+
+
+def fins_de_test() -> dict[str, int]:
+    """Six paires exploitables, une trop courte pour le seuil de jours."""
+    fins = {f"AAA{i}USDT": 3 * MINUTES_PAR_JOUR * INTERVALLE_MS for i in range(6)}
+    fins["COURTUSDT"] = 60 * INTERVALLE_MS
+    return fins
+
+
+SEUILS = {"min_heures": 1.0, "min_jours": 2}
+
+
+def _lancer(tmp_path, nom, max_workers, leve=frozenset(), delai=0.0, crees=None):
+    store = KlineStore(tmp_path / nom)
+    fins = fins_de_test()
+
+    def fabrique():
+        client = ClientUnivers(fins, leve=leve, delai=delai)
+        if crees is not None:
+            crees.append(client)
+        return client
+
+    return telecharger_univers(
+        sorted(fins), store, 0, fabrique, max_workers=max_workers, **SEUILS
+    )
+
+
+def test_le_concurrent_produit_exactement_le_meme_rapport_que_le_sequentiel(tmp_path):
+    """max_workers=1 est la version sequentielle : le rapport doit etre identique,
+    lignes retenues comme paires ecartees, et dans le meme ordre."""
+    sequentiel = _lancer(tmp_path, "seq", max_workers=1)
+    concurrent = _lancer(tmp_path, "conc", max_workers=6)
+    assert rendre_rapport(concurrent) == rendre_rapport(sequentiel)
+    assert [r.pair for r in concurrent] == [r.pair for r in sequentiel]
+    assert any(r.echec is not None for r in sequentiel), "le cas ecarte doit etre couvert"
+    assert any(r.ligne is not None for r in sequentiel), "le cas retenu doit etre couvert"
+
+
+def test_une_paire_qui_leve_n_empeche_pas_les_autres(tmp_path):
+    resultats = _lancer(tmp_path, "panne", max_workers=4, leve=frozenset({"AAA3USDT"}))
+    par_symbole = {r.symbole: r for r in resultats}
+    assert len(resultats) == 7
+    assert par_symbole["AAA3USDT"].ligne is None
+    assert "panne reseau simulee" in par_symbole["AAA3USDT"].echec
+    assert "panne reseau simulee" in rendre_rapport(resultats)
+    for autre in ("AAA0USDT", "AAA1USDT", "AAA2USDT", "AAA4USDT", "AAA5USDT"):
+        assert par_symbole[autre].ligne is not None, f"{autre} sacrifiee par l'echec voisin"
+
+
+def test_un_client_est_instancie_par_thread_et_jamais_partage(tmp_path):
+    """Le compteur `rejets` de BinanceClient est mutable : un client partage
+    entre threads corromprait le comptage des rejets."""
+    crees: list[ClientUnivers] = []
+    _lancer(tmp_path, "threads", max_workers=3, delai=0.005, crees=crees)
+    threads_utilises = {t for client in crees for t in client.threads}
+    assert len(crees) == len(threads_utilises), "un client et un seul par thread"
+    assert len(crees) <= 3, "plus de clients que de workers"
+    assert len(crees) > 1, "aucune concurrence reelle : le test ne prouve rien"
+    for client in crees:
+        assert len(client.threads) == 1, "client partage entre deux threads"
+
+
+def test_le_plafond_de_concurrence_reste_tres_en_dessous_du_budget_binance():
+    """6000 unites/min, 2 unites par requete klines : 3000 requetes/min possibles.
+    Le plafond retenu doit garder une marge d'au moins un ordre de grandeur."""
+    requetes_par_minute = CONCURRENCE * 60
+    assert requetes_par_minute * 2 <= 600, (
+        f"CONCURRENCE={CONCURRENCE} consomme {requetes_par_minute * 2} unites/min"
+    )

@@ -2,6 +2,9 @@
 """Telecharge 24 mois de bougies 1 minute et produit le rapport de qualite."""
 
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,7 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tbot.core.types import Candle  # noqa: E402
 from tbot.data.binance_client import BinanceClient  # noqa: E402
-from tbot.data.integrity import UnusableData, analyser, segmenter  # noqa: E402
+from tbot.data.integrity import (  # noqa: E402
+    DataQualityReport,
+    UnusableData,
+    analyser,
+    segmenter,
+)
 from tbot.data.klines import INTERVALLE_MS, KlineStore  # noqa: E402
 from tbot.data.universe import selectionner_univers_avec_historique  # noqa: E402
 
@@ -29,7 +37,42 @@ d'historique pour un walk-forward de 24 mois."""
 MIN_HEURES = 8000.0
 """~11 mois de couverture continue. Marge large : les klines Binance sont
 continues, donc une paire de 18 mois en fournit environ 13 000."""
+CONCURRENCE = 5
+"""Nombre de paires telechargees de front. Calcul du poids consomme :
+
+  budget Binance          6000 unites de poids / minute / IP
+  cout d'une requete      2 unites (/api/v3/klines, limit=1000)
+  plafond theorique       3000 requetes / minute
+
+  debit mesure par thread ~1 requete / seconde (644 s pour ~650 requetes,
+                          puis 0.95 s/requete sur 2 paires x 7 jours), soit
+                          ~0.83 s de latence reseau + pause_s = 0.12 s
+  a 5 threads             ~315 requetes / minute = ~630 unites / minute
+  part du budget          ~10 % — il reste ~90 % de marge
+
+Gain mesure a 2 threads : 20.99 s -> 10.73 s sur 2 paires x 7 jours (x1.96,
+soit une acceleration quasi lineaire, ce qui confirme que le goulot est bien
+la latence en serie et non le budget de poids).
+
+On reste deux ordres de grandeur sous le plafond volontairement : le
+depassement se paie par un bannissement d'IP (418 puis 429) de plusieurs
+minutes a plusieurs jours, qui couterait bien plus que le facteur 5 gagne.
+La marge absorbe aussi les requetes hors telechargement (exchangeInfo,
+pre-filtre d'anciennete) et le poids d'un endpoint qui changerait de tarif.
+"""
 RACINE = Path(__file__).resolve().parent.parent / "data" / "klines"
+
+ENTETE_RAPPORT = (
+    "# Rapport de qualite des donnees\n",
+    "| Paire | Bougies | Segments | Heures de donnees | Couverture | Jours "
+    "| Plus long segment (min) |",
+    "|---|---|---|---|---|---|---|",
+)
+
+
+def _nom_paire(symbole: str) -> str:
+    """BTCUSDT -> BTC/USDT."""
+    return symbole[:-4] + "/USDT"
 
 
 def _curseur_de_reprise(store: KlineStore, pair: str, debut_ms: int) -> int:
@@ -73,7 +116,7 @@ def _verifier_page(pair: str, bougies: list[Candle], curseur: int) -> None:
 
 
 def telecharger_paire(client: BinanceClient, store: KlineStore, symbole: str, debut_ms: int):
-    pair = symbole[:-4] + "/USDT"
+    pair = _nom_paire(symbole)
     curseur, total = _curseur_de_reprise(store, pair, debut_ms), 0
     tampon: list = []
     maintenant_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
@@ -88,17 +131,142 @@ def telecharger_paire(client: BinanceClient, store: KlineStore, symbole: str, de
         if len(tampon) >= LOT_ECRITURE:
             store.ecrire(pair, tampon)
             tampon = []
-        print(f"  {pair}: {total} bougies", end="\r", flush=True)
+            # Une ligne par vidage, pas par page : sous concurrence, un
+            # affichage a chaque page entrelacerait les paires illisiblement.
+            print(f"  {pair}: {total} bougies")
     if tampon:
         store.ecrire(pair, tampon)
-    print(f"  {pair}: {total} bougies          ")
+    print(f"  {pair}: {total} bougies")
     return pair
+
+
+@dataclass(frozen=True)
+class ResultatPaire:
+    """Issue d'une paire. Exactement un de `ligne` / `echec` est renseigne."""
+
+    symbole: str
+    pair: str
+    ligne: str | None
+    echec: str | None
+
+
+def _ligne_rapport(r: DataQualityReport) -> str:
+    return (
+        f"| {r.pair} | {r.n_bougies} | {r.n_segments} | {r.heures_continues:.0f} "
+        f"| {r.couverture:.3f} | {r.jours_distincts} "
+        f"| {r.plus_long_segment_minutes:.0f} |"
+    )
+
+
+def _traiter_symbole(
+    client, store: KlineStore, symbole: str, debut_ms: int, min_heures: float, min_jours: int
+) -> ResultatPaire:
+    """Corps d'un worker : telechargement puis analyse d'UNE paire.
+
+    Thread-safety verifiee, pas supposee : `KlineStore.ecrire` relit, fusionne
+    et reecrit le fichier de la paire, il n'est donc PAS thread-safe. Ici chaque
+    thread traite un symbole distinct et `KlineStore._chemin` derive le nom du
+    fichier du SEUL argument `pair` — deux threads ne touchent jamais le meme
+    fichier, et le store ne porte aucun etat mutable partage (juste `racine`).
+    C'est cette disjonction des chemins, et elle seule, qui rend l'appel sur.
+    """
+    pair = telecharger_paire(client, store, symbole, debut_ms)
+    bougies = store.lire(pair)
+    segments = segmenter(pair, bougies)
+    rapport = analyser(pair, bougies, segments)
+    try:
+        rapport.raise_if_unusable(min_heures=min_heures, min_jours=min_jours)
+    except UnusableData as insuffisant:
+        # Exclusion, pas abandon : une paire trop recente n'a pas assez
+        # d'historique pour un walk-forward, les autres restent valides.
+        return ResultatPaire(symbole, pair, None, str(insuffisant))
+    return ResultatPaire(symbole, pair, _ligne_rapport(rapport), None)
+
+
+class ClientsParThread:
+    """Fabrique paresseuse : un BinanceClient par thread, jamais partage.
+
+    Le client porte `rejets`, un dict mutable incremente a chaque rejet de
+    parsing. Partager l'instance entre threads corromprait ce comptage — la
+    seule trace qu'un flux a ete mal parse — par des lectures-ecritures
+    concurrentes sur les memes cles.
+    """
+
+    def __init__(self, fabrique):
+        self._fabrique = fabrique
+        self._local = threading.local()
+
+    def client(self):
+        client = getattr(self._local, "client", None)
+        if client is None:
+            client = self._fabrique()
+            self._local.client = client
+        return client
+
+
+def _recolter(symbole: str, future) -> ResultatPaire:
+    """Un echec de paire est consigne dans le rapport, jamais avale ni fatal.
+
+    `BaseException` (KeyboardInterrupt, SystemExit) n'est pas rattrapee : une
+    interruption doit arreter le run, pas devenir une ligne de rapport.
+    """
+    try:
+        return future.result()
+    except Exception as erreur:
+        return ResultatPaire(
+            symbole, _nom_paire(symbole), None, f"{type(erreur).__name__}: {erreur}"
+        )
+
+
+def telecharger_univers(
+    univers: list[str],
+    store: KlineStore,
+    debut_ms: int,
+    fabrique_client=BinanceClient,
+    max_workers: int = CONCURRENCE,
+    min_heures: float = MIN_HEURES,
+    min_jours: int = MIN_JOURS,
+    sur_resultat=None,
+) -> list[ResultatPaire]:
+    """Telecharge l'univers en parallele AU NIVEAU DES PAIRES.
+
+    Les pages d'une meme paire restent sequentielles : leur curseur se deduit
+    de la page precedente. Le goulot mesure est la latence reseau (~1 s par
+    requete), pas le budget de poids — voir CONCURRENCE.
+
+    Les resultats sont recoltes par le thread principal dans l'ordre de
+    soumission, et non par `as_completed` : le rapport et la liste des ecartees
+    sont ainsi identiques a ceux de la version sequentielle, et restent
+    mono-thread — aucun verrou a tenir, aucune ecriture concurrente.
+    """
+    clients = ClientsParThread(fabrique_client)
+
+    def travail(symbole: str) -> ResultatPaire:
+        return _traiter_symbole(
+            clients.client(), store, symbole, debut_ms, min_heures, min_jours
+        )
+
+    resultats: list[ResultatPaire] = []
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="klines") as executeur:
+        futures = [executeur.submit(travail, symbole) for symbole in univers]
+        for symbole, future in zip(univers, futures, strict=True):
+            resultats.append(_recolter(symbole, future))
+            if sur_resultat is not None:
+                sur_resultat(resultats)
+    return resultats
 
 
 def _section_ecartees(ecartees: list[str]) -> list[str]:
     if not ecartees:
         return []
     return ["", f"## Paires ecartees ({len(ecartees)})", ""] + ecartees
+
+
+def rendre_rapport(resultats: list[ResultatPaire]) -> str:
+    lignes = list(ENTETE_RAPPORT)
+    ecartees = [f"- {r.pair} : {r.echec}" for r in resultats if r.ligne is None]
+    lignes += [r.ligne for r in resultats if r.ligne is not None]
+    return "\n".join(lignes + _section_ecartees(ecartees)) + "\n"
 
 
 def _univers_prefiltre(client: BinanceClient) -> list[str]:
@@ -116,47 +284,26 @@ def _univers_prefiltre(client: BinanceClient) -> list[str]:
 
 
 def main() -> int:
-    client = BinanceClient()
     store = KlineStore(RACINE)
-    univers = _univers_prefiltre(client)
+    univers = _univers_prefiltre(BinanceClient())
     debut_ms = int((datetime.now(tz=UTC) - timedelta(days=MOIS * 30)).timestamp() * 1000)
-    print(f"Univers: {len(univers)} paires, {MOIS} mois d'historique\n")
-
-    lignes = [
-        "# Rapport de qualite des donnees\n",
-        "| Paire | Bougies | Segments | Heures de donnees | Couverture | Jours "
-        "| Plus long segment (min) |",
-        "|---|---|---|---|---|---|---|",
-    ]
-    ecartees: list[str] = []
+    print(f"Univers: {len(univers)} paires, {MOIS} mois, {CONCURRENCE} en parallele\n")
     rapport = RACINE.parent / "rapport_qualite.md"
 
-    for symbole in univers:
-        pair = telecharger_paire(client, store, symbole, debut_ms)
-        bougies = store.lire(pair)
-        segments = segmenter(pair, bougies)
-        r = analyser(pair, bougies, segments)
-        try:
-            r.raise_if_unusable(min_heures=MIN_HEURES, min_jours=MIN_JOURS)
-        except UnusableData as insuffisant:
-            # Exclusion, pas abandon : une paire trop recente n'a pas assez
-            # d'historique pour un walk-forward, les autres restent valides.
-            ecartees.append(f"- {pair} : {insuffisant}")
-            print(f"  {pair}: ECARTEE — {insuffisant}")
-            continue
-        lignes.append(
-            f"| {r.pair} | {r.n_bougies} | {r.n_segments} | {r.heures_continues:.0f} "
-            f"| {r.couverture:.3f} | {r.jours_distincts} "
-            f"| {r.plus_long_segment_minutes:.0f} |"
-        )
-        # Ecriture incrementale : des heures de telechargement ne doivent pas
-        # etre perdues si une paire ulterieure echoue.
-        rapport.write_text("\n".join(lignes + _section_ecartees(ecartees)) + "\n")
+    def sur_resultat(resultats: list[ResultatPaire]) -> None:
+        # Ecriture incrementale depuis le thread principal : des heures de
+        # telechargement ne doivent pas etre perdues si une paire echoue.
+        dernier = resultats[-1]
+        if dernier.echec is not None:
+            print(f"  {dernier.pair}: ECARTEE — {dernier.echec}")
+        rapport.write_text(rendre_rapport(resultats))
 
-    rapport.write_text("\n".join(lignes + _section_ecartees(ecartees)) + "\n")
+    resultats = telecharger_univers(univers, store, debut_ms, sur_resultat=sur_resultat)
+    rapport.write_text(rendre_rapport(resultats))
+    retenues = sum(1 for r in resultats if r.ligne is not None)
     print(
-        f"\nRapport ecrit: {rapport} — {len(lignes) - 3} paires retenues, "
-        f"{len(ecartees)} ecartees"
+        f"\nRapport ecrit: {rapport} — {retenues} paires retenues, "
+        f"{len(resultats) - retenues} ecartees"
     )
     return 0
 

@@ -25,7 +25,13 @@ def _except_pass(arbre: ast.AST, chemin: Path) -> list[str]:
     out = []
     for noeud in ast.walk(arbre):
         if isinstance(noeud, ast.ExceptHandler):
-            corps_utile = [n for n in noeud.body if not isinstance(n, ast.Pass)]
+            corps_utile = []
+            for n in noeud.body:
+                if isinstance(n, ast.Pass):
+                    continue
+                if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant):
+                    continue
+                corps_utile.append(n)
             if not corps_utile:
                 out.append(f"{chemin}:{noeud.lineno}: except: pass interdit")
     return out
@@ -49,8 +55,9 @@ def _substitutions(texte: str, chemin: Path) -> list[str]:
     for numero, ligne in enumerate(texte.splitlines(), start=1):
         if ligne.lstrip().startswith("#"):
             continue
+        ligne_sans_commentaire = ligne.split("#", 1)[0]
         for motif, nom in MOTIFS_SUBSTITUTION:
-            if motif.search(ligne):
+            if motif.search(ligne_sans_commentaire):
                 out.append(f"{chemin}:{numero}: substitution interdite ({nom})")
     return out
 

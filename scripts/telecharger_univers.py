@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tbot.data.binance_client import BinanceClient  # noqa: E402
-from tbot.data.integrity import analyser, segmenter  # noqa: E402
+from tbot.data.integrity import UnusableData, analyser, segmenter  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.data.universe import selectionner_univers  # noqa: E402
 
@@ -22,6 +22,12 @@ Appele une fois par page de 1000 bougies, le cout cumule serait quadratique :
 ~500 M de lignes reecrites par paire sur 24 mois. En vidant par lots de 50 000,
 on tombe a ~20 reecritures par paire, pour ~10 Mo de tampon memoire.
 """
+MIN_JOURS = 540
+"""~18 mois, seuil de la spec §5.6 : en dessous, une paire n'a pas assez
+d'historique pour un walk-forward de 24 mois."""
+MIN_HEURES = 8000.0
+"""~11 mois de couverture continue. Marge large : les klines Binance sont
+continues, donc une paire de 18 mois en fournit environ 13 000."""
 RACINE = Path(__file__).resolve().parent.parent / "data" / "klines"
 
 
@@ -47,6 +53,12 @@ def telecharger_paire(client: BinanceClient, store: KlineStore, symbole: str, de
     return pair
 
 
+def _section_ecartees(ecartees: list[str]) -> list[str]:
+    if not ecartees:
+        return []
+    return ["", f"## Paires ecartees ({len(ecartees)})", ""] + ecartees
+
+
 def main() -> int:
     client = BinanceClient()
     store = KlineStore(RACINE)
@@ -59,20 +71,35 @@ def main() -> int:
         "| Paire | Bougies | Segments | Heures | Jours | Plus long segment (min) |",
         "|---|---|---|---|---|---|",
     ]
+    ecartees: list[str] = []
+    rapport = RACINE.parent / "rapport_qualite.md"
+
     for symbole in univers:
         pair = telecharger_paire(client, store, symbole, debut_ms)
         bougies = store.lire(pair)
         segments = segmenter(pair, bougies)
         r = analyser(pair, bougies, segments)
-        r.raise_if_unusable(min_heures=100.0, min_jours=30)
+        try:
+            r.raise_if_unusable(min_heures=MIN_HEURES, min_jours=MIN_JOURS)
+        except UnusableData as insuffisant:
+            # Exclusion, pas abandon : une paire trop recente n'a pas assez
+            # d'historique pour un walk-forward, les autres restent valides.
+            ecartees.append(f"- {pair} : {insuffisant}")
+            print(f"  {pair}: ECARTEE — {insuffisant}")
+            continue
         lignes.append(
             f"| {r.pair} | {r.n_bougies} | {r.n_segments} | {r.heures_continues:.0f} "
             f"| {r.jours_distincts} | {r.plus_long_segment_minutes:.0f} |"
         )
+        # Ecriture incrementale : des heures de telechargement ne doivent pas
+        # etre perdues si une paire ulterieure echoue.
+        rapport.write_text("\n".join(lignes + _section_ecartees(ecartees)) + "\n")
 
-    rapport = RACINE.parent / "rapport_qualite.md"
-    rapport.write_text("\n".join(lignes) + "\n")
-    print(f"\nRapport ecrit: {rapport}")
+    rapport.write_text("\n".join(lignes + _section_ecartees(ecartees)) + "\n")
+    print(
+        f"\nRapport ecrit: {rapport} — {len(lignes) - 3} paires retenues, "
+        f"{len(ecartees)} ecartees"
+    )
     return 0
 
 

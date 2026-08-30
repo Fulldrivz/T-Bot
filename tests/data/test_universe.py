@@ -42,3 +42,29 @@ def test_btc_et_eth_sont_toujours_presents_comme_ancres():
 def test_un_univers_vide_est_refuse():
     with pytest.raises(ValueError):
         selectionner_univers(ClientFactice([]), taille=10)
+
+
+def test_une_taille_inferieure_au_nombre_d_ancres_est_refusee():
+    """Demander moins de paires que les benchmarks obligatoires est une faute de contrat."""
+    client = ClientFactice(["BTCUSDT", "ETHUSDT", "AAAUSDT"])
+    with pytest.raises(ValueError, match="ancres"):
+        selectionner_univers(client, taille=1)
+
+
+def test_un_univers_entierement_filtre_est_refuse():
+    client = ClientFactice(["USDCUSDT", "FDUSDUSDT", "BTCUPUSDT"])
+    with pytest.raises(ValueError, match="eligible"):
+        selectionner_univers(client, taille=10)
+
+
+def test_les_doublons_renvoyes_par_l_exchange_sont_supprimes():
+    client = ClientFactice(["BTCUSDT", "BTCUSDT", "ETHUSDT", "AAAUSDT", "AAAUSDT"])
+    univers = selectionner_univers(client, taille=10)
+    assert len(univers) == len(set(univers))
+    assert univers.count("BTCUSDT") == 1
+
+
+def test_la_taille_exacte_du_nombre_d_ancres_est_acceptee():
+    """Cas limite : taille == len(ancres) doit passer, pas lever."""
+    client = ClientFactice(["BTCUSDT", "ETHUSDT", "AAAUSDT"])
+    assert selectionner_univers(client, taille=2) == ["BTCUSDT", "ETHUSDT"]

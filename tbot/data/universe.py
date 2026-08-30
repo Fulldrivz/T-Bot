@@ -23,7 +23,18 @@ def selectionner_univers(client, taille: int = 60) -> list[str]:
         s for s in bruts
         if s not in STABLES and not s.endswith(SUFFIXES_LEVIER)
     ]
+    if not eligibles:
+        raise ValueError(
+            f"aucun symbole eligible parmi {len(bruts)} symboles : "
+            "tout a ete filtre par les exclusions stablecoins/levier"
+        )
+
     retenus = [a for a in ANCRES if a in eligibles]
+    if taille < len(retenus):
+        raise ValueError(
+            f"taille={taille} est inferieure au nombre d'ancres obligatoires "
+            f"({len(retenus)} : {retenus}). BTC sert de benchmark obligatoire (spec 7.3)."
+        )
     for s in eligibles:
         if len(retenus) >= taille:
             break

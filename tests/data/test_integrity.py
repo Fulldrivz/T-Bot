@@ -2,6 +2,7 @@ import pytest
 
 from tbot.core.types import Candle
 from tbot.data.integrity import (
+    analyser,
     DataQualityReport,
     UnusableData,
     segmenter,
@@ -78,3 +79,56 @@ def test_le_rapport_accepte_un_dataset_suffisant():
         jours_distincts=700, n_doublons=0, plus_long_segment_minutes=44_000.0,
     )
     rapport.raise_if_unusable(min_heures=100.0, min_jours=30)
+
+
+def test_analyser_sur_le_blackout_de_21_jours_du_legacy():
+    """Le cas reel : deux ilots de donnees separes par un trou de 21 jours."""
+    jour_ms = 24 * 60 * 60 * 1000
+    bougies = serie(60, depart=0) + serie(60, depart=21 * jour_ms)
+    segments = segmenter("TUT/USDT", bougies, min_longueur=30)
+    r = analyser("TUT/USDT", bougies, segments)
+    assert r.n_bougies == 120
+    assert r.n_segments == 2
+    assert r.jours_distincts == 2
+    assert r.n_doublons == 0
+    assert r.plus_long_segment_minutes == pytest.approx(59.0)
+    assert r.heures_continues == pytest.approx(2 * 59.0 / 60.0)
+
+
+def test_analyser_compte_les_doublons_d_horodatage():
+    bougies = serie(30) + serie(30)
+    segments = segmenter("BTC/USDT", bougies, min_longueur=10)
+    r = analyser("BTC/USDT", bougies, segments)
+    assert r.n_bougies == 60
+    assert r.n_doublons == 30
+
+
+def test_analyser_compte_les_jours_distincts_en_utc():
+    """Une serie continue franchissant minuit UTC compte deux jours."""
+    jour_ms = 24 * 60 * 60 * 1000
+    bougies = serie(30, depart=jour_ms - 30 * INTERVALLE_MS) + serie(30, depart=jour_ms)
+    segments = segmenter("BTC/USDT", bougies, min_longueur=10)
+    r = analyser("BTC/USDT", bougies, segments)
+    assert r.n_segments == 1
+    assert r.jours_distincts == 2
+
+
+def test_analyser_sur_une_serie_vide_ne_plante_pas():
+    """Fail-closed : zero partout, jamais une valeur fabriquee."""
+    r = analyser("BTC/USDT", [], [])
+    assert r.n_bougies == 0
+    assert r.n_segments == 0
+    assert r.heures_continues == 0.0
+    assert r.jours_distincts == 0
+    assert r.n_doublons == 0
+    assert r.plus_long_segment_minutes == 0.0
+
+
+def test_la_chaine_analyser_puis_raise_if_unusable_refuse_un_dataset_troue():
+    """C'est cette chaine complete qui protege le livrable de la tache 14."""
+    jour_ms = 24 * 60 * 60 * 1000
+    bougies = serie(60, depart=0) + serie(60, depart=21 * jour_ms)
+    segments = segmenter("TUT/USDT", bougies, min_longueur=30)
+    r = analyser("TUT/USDT", bougies, segments)
+    with pytest.raises(UnusableData):
+        r.raise_if_unusable(min_heures=100.0, min_jours=30)

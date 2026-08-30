@@ -2493,21 +2493,35 @@ from tbot.data.universe import selectionner_univers  # noqa: E402
 
 MOIS = 24
 TAILLE_UNIVERS = 60
+LOT_ECRITURE = 50_000
+"""Nombre de bougies accumulees avant une ecriture Parquet.
+
+`KlineStore.ecrire` relit et reecrit tout le fichier de la paire a chaque appel.
+Appele une fois par page de 1000 bougies, le cout cumule serait quadratique :
+~500 M de lignes reecrites par paire sur 24 mois. En vidant par lots de 50 000,
+on tombe a ~20 reecritures par paire, pour ~10 Mo de tampon memoire.
+"""
 RACINE = Path(__file__).resolve().parent.parent / "data" / "klines"
 
 
 def telecharger_paire(client: BinanceClient, store: KlineStore, symbole: str, debut_ms: int):
-    pair = symbole.replace("USDT", "/USDT")
+    pair = symbole[:-4] + "/USDT"
     curseur, total = debut_ms, 0
+    tampon: list = []
     maintenant_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
     while curseur < maintenant_ms:
         bougies = client.get_klines(symbole, "1m", curseur, limit=1000)
         if not bougies:
             break
-        store.ecrire(pair, bougies)
+        tampon.extend(bougies)
         total += len(bougies)
         curseur = bougies[-1].open_time_ms + 60_000
+        if len(tampon) >= LOT_ECRITURE:
+            store.ecrire(pair, tampon)
+            tampon = []
         print(f"  {pair}: {total} bougies", end="\r", flush=True)
+    if tampon:
+        store.ecrire(pair, tampon)
     print(f"  {pair}: {total} bougies          ")
     return pair
 
@@ -2549,6 +2563,8 @@ python scripts/telecharger_univers.py
 ```
 
 Attendu : ~60 paires téléchargées, `data/rapport_qualite.md` produit. Le téléchargement prend plusieurs heures (60 paires × ~1 M bougies × 1 000 par requête ≈ 60 000 requêtes à 0,12 s). Le lancer en tâche de fond.
+
+**Pourquoi le tampon de 50 000 bougies est obligatoire** : `KlineStore.ecrire` relit et réécrit intégralement le fichier Parquet de la paire à chaque appel. Sans tampon, un appel par page de 1 000 bougies produirait ~1 000 réécritures par paire, dont la taille croît linéairement — soit ~500 M de lignes réécrites par paire et ~30 G sur l'univers. Le téléchargement serait infaisable. Avec le tampon, on retombe à ~20 réécritures par paire.
 
 Si `raise_if_unusable` lève sur une paire, c'est le comportement **correct** : cette paire n'a pas assez d'historique et doit être exclue de l'univers, pas rafistolée.
 

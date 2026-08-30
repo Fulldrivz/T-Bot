@@ -229,12 +229,3 @@ class Ledger:
         return [dict(r) for r in self.conn.execute(
             "SELECT * FROM trades WHERE run_id=?", (self.run_id,)
         )]
-
-    def _corrompre_pour_test(self, delta: float) -> None:
-        """Uniquement pour les tests : desynchronise le ledger de l'equity."""
-        self.conn.execute(
-            "UPDATE trades SET pnl = pnl + ? WHERE run_id=? AND exit_px IS NOT NULL",
-            (delta, self.run_id),
-        )
-        self.conn.commit()
-        self._ecart_injecte = delta

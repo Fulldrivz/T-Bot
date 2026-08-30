@@ -41,6 +41,15 @@ def segment(n: int, prix_depart: float = 100.0, pas: float = 0.0) -> Segment:
     return Segment(pair="BTC/USDT", bougies=bougies)
 
 
+def corrompre(led, delta: float) -> None:
+    """Desynchronise le ledger pour armer l'invariant. Outil de test, pas de prod."""
+    led.conn.execute(
+        "UPDATE trades SET pnl = pnl + ? WHERE run_id=? AND exit_px IS NOT NULL",
+        (delta, led.run_id),
+    )
+    led.conn.commit()
+
+
 def outils(tmp_path, capital=1000.0):
     led = Ledger(tmp_path / "l.sqlite3", run_id="r1", capital_base=capital, fee_bps=10.0)
     jrn = Journal(tmp_path / "j.sqlite3", run_id="r1")
@@ -216,7 +225,7 @@ def test_le_moteur_verifie_l_invariant_comptable_a_chaque_replay(tmp_path):
     """
     led, jrn = outils(tmp_path)
     replay(segment(30, pas=0.1), StrategieUneFois(), led, jrn)
-    led._corrompre_pour_test(delta=5.0)
+    corrompre(led, delta=5.0)
     with pytest.raises(ReconciliationError):
         replay(segment(10), StrategieJamais(), led, jrn)
 
@@ -316,3 +325,37 @@ def test_une_intention_sur_une_autre_paire_que_le_segment_est_refusee(tmp_path):
     assert len(rejets) == 1
     assert "contrat" in rejets[0]["raison"]
     assert led.raw_rows() == [], "aucun capital ne doit avoir ete engage"
+
+
+def test_une_interruption_pendant_la_fermeture_forcee_ne_laisse_pas_de_position(tmp_path,
+                                                                                monkeypatch):
+    """`except Exception` laissait passer BaseException : un KeyboardInterrupt
+    pendant la fermeture forcee laissait une position orpheline SANS lever
+    FermetureImpossible. Le `raise ... from` conserve la chaine : rien n'est avale."""
+
+    class Explosive:
+        def __init__(self):
+            self.arme = True
+
+        def reset(self):
+            self.arme = True
+
+        def on_bar(self, vue):
+            if len(vue) >= 6:
+                raise RuntimeError("boom-original")
+            if self.arme and len(vue) >= 3:
+                self.arme = False
+                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+            return None
+
+    led, jrn = outils(tmp_path)
+
+    def record_exit_interrompu(*args, **kwargs):
+        raise KeyboardInterrupt("ctrl-c pendant la fermeture")
+
+    monkeypatch.setattr(led, "record_exit", record_exit_interrompu)
+    with pytest.raises(FermetureImpossible) as exc:
+        replay(segment(30), Explosive(), led, jrn)
+    assert "BTC/USDT" in str(exc.value)
+    assert isinstance(exc.value.__cause__, KeyboardInterrupt)
+    assert isinstance(exc.value.__cause__.__context__, RuntimeError)

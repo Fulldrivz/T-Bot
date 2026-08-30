@@ -3,6 +3,20 @@ import pytest
 from tbot.core.ledger import Ledger, MissingMark, ReconciliationError
 
 
+def corrompre(led, delta: float) -> None:
+    """Desynchronise la colonne pnl du chemin cash, pour armer reconcile().
+
+    Cet outil vit dans les tests : une methode dont le seul role est de
+    desynchroniser la source de verite comptable n'a rien a faire dans le
+    module dont tout le projet depend.
+    """
+    led.conn.execute(
+        "UPDATE trades SET pnl = pnl + ? WHERE run_id=? AND exit_px IS NOT NULL",
+        (delta, led.run_id),
+    )
+    led.conn.commit()
+
+
 def make_ledger(tmp_path, capital=1000.0):
     return Ledger(
         db_path=tmp_path / "ledger.sqlite3",
@@ -38,7 +52,7 @@ def test_invariant_rouge_si_le_ledger_est_corrompu(tmp_path):
     led = make_ledger(tmp_path)
     led.record_entry("d1", "BTC/USDT", qty=1.0, entry_px=100.0, spread_bps=0.0, ts_ms=1)
     led.record_exit("d1", exit_px=110.0, spread_bps=0.0, ts_ms=2, reason="take_profit")
-    led._corrompre_pour_test(delta=5.0)
+    corrompre(led, delta=5.0)
     with pytest.raises(ReconciliationError):
         led.reconcile(marks={})
 
@@ -128,3 +142,10 @@ def test_un_autre_run_id_dans_le_meme_fichier_reste_libre(tmp_path):
     b = Ledger(db_path=db, run_id="run-2", capital_base=10_000.0, fee_bps=2.0)
     b.record_entry("d1", "BTC/USDT", qty=0.1, entry_px=100.0, spread_bps=0.0, ts_ms=1)
     assert len(b.raw_rows()) == 1
+
+
+def test_aucun_outil_de_corruption_n_est_livre_dans_le_ledger():
+    """Une methode dont le seul role est de desynchroniser la source de verite
+    comptable, importable par n'importe quel appelant, dans le module dont tout
+    le projet depend. L'outil vit dans les tests, pas dans tbot/."""
+    assert not hasattr(Ledger, "_corrompre_pour_test")

@@ -160,7 +160,11 @@ def replay(
             raison = "fin_de_segment" if termine else "segment_interrompu"
             try:
                 _fermer(ctx, derniere, raison)
-            except Exception as echec:
+            # BaseException et non Exception : un KeyboardInterrupt pendant la
+            # fermeture forcee laissait une position orpheline SANS lever
+            # FermetureImpossible. Le `raise ... from` conserve la chaine,
+            # donc rien n'est avale.
+            except BaseException as echec:
                 raise FermetureImpossible(
                     f"position {ctx['ouverte']['decision_id']} laissee OUVERTE : {echec}"
                 ) from echec

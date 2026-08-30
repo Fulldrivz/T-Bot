@@ -2,9 +2,9 @@ import pytest
 
 from tbot.core.types import Candle
 from tbot.data.integrity import (
-    analyser,
     DataQualityReport,
     UnusableData,
+    analyser,
     segmenter,
 )
 from tbot.data.klines import INTERVALLE_MS

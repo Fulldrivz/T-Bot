@@ -1,10 +1,12 @@
+import sqlite3
+
 import pytest
 
 from tbot.core.ledger import Ledger
 from tbot.core.types import Candle
 from tbot.data.integrity import Segment
 from tbot.engine.journal import ACTION_REJET, Journal
-from tbot.engine.replay import Intent, replay
+from tbot.engine.replay import FermetureImpossible, Intent, replay
 
 
 class StrategieJamais:
@@ -173,3 +175,34 @@ def test_une_raison_vide_n_engage_aucun_capital(tmp_path):
     assert led.raw_rows() == [], "capital engage sans ligne de journal"
     rejets = [r for r in jrn.rows() if r["action"] == ACTION_REJET]
     assert len(rejets) == 1
+
+
+def test_un_echec_de_fermeture_forcee_ne_masque_pas_l_incident(tmp_path, monkeypatch):
+    """Defense en profondeur : les deux incidents restent visibles dans la chaine."""
+
+    class Explosive:
+        def __init__(self):
+            self.arme = True
+
+        def reset(self):
+            self.arme = True
+
+        def on_bar(self, vue):
+            if len(vue) >= 6:
+                raise RuntimeError("boom-original")
+            if self.arme and len(vue) >= 3:
+                self.arme = False
+                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+            return None
+
+    led, jrn = outils(tmp_path)
+
+    def record_exit_casse(*args, **kwargs):
+        raise sqlite3.OperationalError("disque plein")
+
+    monkeypatch.setattr(led, "record_exit", record_exit_casse)
+    with pytest.raises(FermetureImpossible) as exc:
+        replay(segment(30), Explosive(), led, jrn)
+    assert "BTC/USDT" in str(exc.value)
+    assert isinstance(exc.value.__cause__, sqlite3.OperationalError)
+    assert isinstance(exc.value.__cause__.__context__, RuntimeError)

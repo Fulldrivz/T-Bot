@@ -33,6 +33,15 @@ class Strategy(Protocol):
     def on_bar(self, vue: BoundedView) -> Intent | None: ...
 
 
+class FermetureImpossible(Exception):
+    """La fermeture forcee d'une position a echoue : le run est invalide.
+
+    L'incident d'origine reste accessible via la chaine __context__ / __cause__.
+    On ne pretend pas reparer l'irreparable : on nomme la position laissee ouverte
+    pour qu'un operateur puisse la retrouver.
+    """
+
+
 def _faute_de_contrat(intent: Intent, prix: float) -> str | None:
     """Verifie le contrat qu'une strategie doit respecter.
 
@@ -130,5 +139,11 @@ def replay(
         # du systeme precedent : une position tenue sans donnees ni stop executable.
         if ctx["ouverte"] is not None:
             derniere = BoundedView(bougies, ctx["barre_courante"])
-            _fermer(ctx, derniere, "fin_de_segment" if termine else "segment_interrompu")
+            raison = "fin_de_segment" if termine else "segment_interrompu"
+            try:
+                _fermer(ctx, derniere, raison)
+            except Exception as echec:
+                raise FermetureImpossible(
+                    f"position {ctx['ouverte']['decision_id']} laissee OUVERTE : {echec}"
+                ) from echec
     return ctx["fermes"]

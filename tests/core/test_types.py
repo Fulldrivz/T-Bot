@@ -50,3 +50,15 @@ def test_candle_est_immuable():
 def test_candle_refuse_un_high_inferieur_au_low():
     with pytest.raises(ValueError):
         Candle(open_time_ms=1, open=1.0, high=0.4, low=0.5, close=1.5, volume=10.0)
+
+
+def test_candle_refuse_un_prix_nul_ou_negatif():
+    """pnl_net exige des prix strictement positifs : Candle doit dire la meme chose."""
+    for champ in ("open", "high", "low", "close"):
+        params = dict(open_time_ms=1, open=1.0, high=2.0, low=0.5, close=1.5, volume=10.0)
+        params[champ] = 0.0
+        with pytest.raises(ValueError):
+            Candle(**params)
+        params[champ] = -1.0
+        with pytest.raises(ValueError):
+            Candle(**params)

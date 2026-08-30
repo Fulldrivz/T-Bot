@@ -6,8 +6,8 @@ from tbot.engine.clock import BoundedView, LookaheadError
 
 def serie(n: int) -> list[Candle]:
     return [
-        Candle(open_time_ms=i * 60_000, open=float(i), high=float(i) + 1,
-               low=float(i) - 1, close=float(i) + 0.5, volume=1.0)
+        Candle(open_time_ms=i * 60_000, open=100.0 + i, high=101.0 + i,
+               low=99.0 + i, close=100.5 + i, volume=1.0)
         for i in range(n)
     ]
 

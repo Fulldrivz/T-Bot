@@ -54,6 +54,14 @@ class Candle:
     volume: float
 
     def __post_init__(self) -> None:
+        for nom in ("open", "high", "low", "close"):
+            valeur = getattr(self, nom)
+            if valeur <= 0:
+                raise ValueError(
+                    f"bougie a {self.open_time_ms}: {nom}={valeur} — un prix de marche est "
+                    "strictement positif. pnl_net applique deja cette regle ; les deux "
+                    "contrats doivent coincider."
+                )
         if self.high < self.low:
             raise ValueError(
                 f"bougie incoherente a {self.open_time_ms}: high={self.high} < low={self.low}"

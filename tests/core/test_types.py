@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 
 from tbot.core.types import Candle, MissingData, Reading
@@ -41,7 +43,7 @@ def test_reading_presente_ne_supporte_pas_non_plus_l_arithmetique_implicite():
 
 def test_candle_est_immuable():
     c = Candle(open_time_ms=1, open=1.0, high=2.0, low=0.5, close=1.5, volume=10.0)
-    with pytest.raises(Exception):
+    with pytest.raises(dataclasses.FrozenInstanceError):
         c.close = 99.0
 
 

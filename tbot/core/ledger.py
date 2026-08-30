@@ -17,7 +17,11 @@ def pnl_net(
     """PnL net des DEUX cotes, en devise de compte. Aucun arrondi.
 
     On achete au-dessus du mid (ask) et on vend en dessous (bid), et les frais
-    frappent l'achat comme la vente.
+    frappent l'achat comme la vente. Le modele de cout fait autorite dans
+    costs.round_trip_cost ; cette fonction le reimplemente jambe par jambe
+    (deux prix distincts) plutot que de l'appeler sur un notionnel unique.
+    test_identite_pnl_net_et_round_trip_cost_sur_grille garantit que les deux
+    restent algebriquement en accord a prix constant.
     """
     if qty <= 0:
         raise ValueError(f"qty doit etre strictement positive, recu {qty}")

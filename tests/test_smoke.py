@@ -11,7 +11,9 @@ def test_magasin_de_certificats_non_vide():
 
     paths = ssl.get_default_verify_paths()
     cafile_ok = bool(paths.cafile) and os.path.exists(paths.cafile)
-    capath_ok = bool(paths.capath) and os.path.isdir(paths.capath) and bool(os.listdir(paths.capath))
+    capath_ok = (
+        bool(paths.capath) and os.path.isdir(paths.capath) and bool(os.listdir(paths.capath))
+    )
     assert cafile_ok or capath_ok, (
         "magasin de certificats vide — c'est la cause racine du bug SSL du legacy. "
         "Utiliser /opt/homebrew/bin/python3.13, pas python3 (3.14 framework)."

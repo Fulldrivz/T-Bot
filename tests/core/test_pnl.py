@@ -56,3 +56,18 @@ def test_aucun_arrondi_a_la_sortie():
     pnl = pnl_net(100.0, 100.0001, 0.05, fee_bps=0.0, spread_bps=0.0)
     assert pnl != 0.0
     assert abs(pnl) < 0.01
+
+
+@pytest.mark.parametrize("fee_bps", [0.0, 7.5, 10.0, 15.0])
+@pytest.mark.parametrize("spread_bps", [0.0, 2.0, 5.04, 12.0])
+@pytest.mark.parametrize("qty,px", [(1.0, 100.0), (7.0, 250.0), (0.003, 79018.55)])
+def test_identite_pnl_net_et_round_trip_cost_sur_grille(fee_bps, spread_bps, qty, px):
+    """`pnl_net` et `round_trip_cost` sont deux implementations du MEME modele de cout.
+
+    Elles sont volontairement separees (pnl_net compte par jambe, a deux prix
+    differents), mais elles doivent rester algebriquement identiques a prix constant.
+    Ce test est le lien qui rend toute divergence future bruyante.
+    """
+    attendu = -round_trip_cost(qty * px, spread_bps=spread_bps, fee_bps=fee_bps)
+    obtenu = pnl_net(px, px, qty, fee_bps=fee_bps, spread_bps=spread_bps)
+    assert obtenu == pytest.approx(attendu, rel=1e-12, abs=1e-12)

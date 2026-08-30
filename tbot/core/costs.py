@@ -9,7 +9,11 @@ FEE_BPS_DEFAUT = 10.0
 """Binance spot VIP0 : 0.10% par cote. Maker = taker, aucun gain maker."""
 
 PLANCHER_COUT_PCT = 0.27
-"""Plancher de cout aller-retour mesure : 0.20% de frais + 0.0504% de spread median."""
+"""Plancher de cout aller-retour retenu par la spec (S1.3).
+
+Le plancher mesure (0.20% de frais + 0.0504% de spread median) vaut 0.2504%.
+La spec arrondit vers le haut a 0.27% pour couvrir un slippage jamais mesure.
+"""
 
 
 def round_trip_cost(notional: float, spread_bps: float, fee_bps: float = FEE_BPS_DEFAUT) -> float:

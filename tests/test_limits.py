@@ -61,3 +61,11 @@ def test_un_or_0_dans_un_commentaire_de_fin_de_ligne_n_est_pas_signale(tmp_path)
     f = tmp_path / "commentaire.py"
     f.write_text("def f(x):\n    return x  # le legacy ecrivait or 0 ici\n")
     assert verifier(tmp_path) == []
+
+
+def test_un_or_0_apres_une_chaine_contenant_un_diese_est_signale(tmp_path):
+    """Un split('#') naif tronquerait la ligne et raterait la substitution reelle."""
+    f = tmp_path / "diese.py"
+    f.write_text("def f():\n    s = 'a#b' or 0.0\n    return s\n")
+    violations = verifier(tmp_path)
+    assert any("or 0.0" in v for v in violations)

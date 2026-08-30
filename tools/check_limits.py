@@ -8,8 +8,10 @@ Chaque regle repond a un fait mesure du legacy :
 """
 
 import ast
+import io
 import re
 import sys
+import tokenize
 from pathlib import Path
 
 MAX_LIGNES_FICHIER = 400
@@ -50,14 +52,33 @@ def _fonctions_trop_longues(arbre: ast.AST, chemin: Path) -> list[str]:
     return out
 
 
+def _sans_commentaires(texte: str) -> dict[int, str]:
+    """Renvoie {numero_de_ligne: ligne privee de sa partie commentaire}.
+
+    `tokenize` distingue un vrai commentaire d'un '#' situe dans une chaine.
+    Un `split('#')` naif produit un faux negatif sur `s = 'text#x' or 0.0`.
+    """
+    lignes = dict(enumerate(texte.splitlines(), start=1))
+    try:
+        jetons = list(tokenize.generate_tokens(io.StringIO(texte).readline))
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        # Repli fail-closed : on garde les lignes entieres, quitte a sur-signaler.
+        # Ne jamais sous-signaler dans un garde-fou.
+        return lignes
+    for jeton in jetons:
+        if jeton.type == tokenize.COMMENT:
+            ligne, colonne = jeton.start
+            if ligne in lignes:
+                lignes[ligne] = lignes[ligne][:colonne]
+    return lignes
+
+
 def _substitutions(texte: str, chemin: Path) -> list[str]:
     out = []
-    for numero, ligne in enumerate(texte.splitlines(), start=1):
-        if ligne.lstrip().startswith("#"):
-            continue
-        ligne_sans_commentaire = ligne.split("#", 1)[0]
+    lignes_sans_commentaires = _sans_commentaires(texte)
+    for numero, ligne in lignes_sans_commentaires.items():
         for motif, nom in MOTIFS_SUBSTITUTION:
-            if motif.search(ligne_sans_commentaire):
+            if motif.search(ligne):
                 out.append(f"{chemin}:{numero}: substitution interdite ({nom})")
     return out
 

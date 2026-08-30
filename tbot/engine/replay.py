@@ -1,10 +1,13 @@
 """Rejeu event-driven d'un segment continu.
 
-Etat reinitialise au debut de chaque segment, position fermee de force a la fin.
-C'est ce qui empeche de fabriquer un trade traversant un blackout.
+Etat reinitialise au debut de chaque segment, position fermee de force a la fin,
+y compris quand la boucle est interrompue par une exception. C'est ce qui
+empeche de fabriquer un trade traversant un blackout, et ce qui empeche une
+position orpheline de bloquer la reconciliation.
 """
 
 from dataclasses import dataclass
+from typing import Protocol
 
 from tbot.core.ledger import Ledger
 from tbot.core.sizing import position_size
@@ -22,16 +25,47 @@ class Intent:
     raison: str
 
 
+class Strategy(Protocol):
+    """Contrat d'une strategie consommee par replay()."""
+
+    def reset(self) -> None: ...
+
+    def on_bar(self, vue: BoundedView) -> Intent | None: ...
+
+
+def _faute_de_contrat(intent: Intent, prix: float) -> str | None:
+    """Verifie le contrat qu'une strategie doit respecter.
+
+    Un manquement est un BUG de strategie, pas une condition de marche. Il est
+    donc journalise (observabilite) ET releve (bruyant) : le transformer en rejet
+    silencieux masquerait le bug, ce qui est exactement le defaut a eviter.
+    """
+    if not isinstance(intent.raison, str) or not intent.raison.strip():
+        return "raison d'entree vide : contrat de strategie viole"
+    if intent.stop_px >= prix:
+        return f"stop_px ({intent.stop_px}) au-dessus du prix ({prix}) : contrat de strategie viole"
+    return None
+
+
 def _ouvrir(ctx: dict, vue: BoundedView, intent: Intent) -> bool:
     """Tente d'ouvrir une position. Renvoie True si ouverte."""
     prix = vue.now.close
+    decision_id = f"{intent.pair}-{vue.now.open_time_ms}"
+
+    faute = _faute_de_contrat(intent, prix)
+    if faute is not None:
+        ctx["journal"].enregistrer(
+            decision_id, intent.pair, vue.now.open_time_ms, ACTION_REJET, faute,
+            {"prix": prix, "stop": intent.stop_px},
+        )
+        raise ValueError(faute)
+
     qty = position_size(
         equity=ctx["ledger"].cash(),
         entry_px=prix,
         stop_px=intent.stop_px,
         open_notional=0.0,
     )
-    decision_id = f"{intent.pair}-{vue.now.open_time_ms}"
     if qty <= 0.0:
         ctx["journal"].enregistrer(
             decision_id, intent.pair, vue.now.open_time_ms, ACTION_REJET,
@@ -39,12 +73,13 @@ def _ouvrir(ctx: dict, vue: BoundedView, intent: Intent) -> bool:
             {"prix": prix, "stop": intent.stop_px},
         )
         return False
-    ctx["ledger"].record_entry(
-        decision_id, intent.pair, qty, prix, ctx["spread_bps"], vue.now.open_time_ms
-    )
+
     ctx["journal"].enregistrer(
         decision_id, intent.pair, vue.now.open_time_ms, ACTION_ENTREE, intent.raison,
         {"qty": qty, "prix": prix},
+    )
+    ctx["ledger"].record_entry(
+        decision_id, intent.pair, qty, prix, ctx["spread_bps"], vue.now.open_time_ms
     )
     ctx["ouverte"] = {"decision_id": decision_id, "barre_entree": len(vue) - 1}
     return True
@@ -61,7 +96,7 @@ def _fermer(ctx: dict, vue: BoundedView, raison: str) -> None:
 
 def replay(
     segment: Segment,
-    strategie,
+    strategie: Strategy,
     ledger: Ledger,
     journal: Journal,
     spread_bps: float = 5.0,
@@ -71,22 +106,29 @@ def replay(
     strategie.reset()
     ctx = {
         "ledger": ledger, "journal": journal, "spread_bps": spread_bps,
-        "ouverte": None, "fermes": 0,
+        "ouverte": None, "fermes": 0, "barre_courante": 0,
     }
     # BoundedView convertit sa serie en tuple a la construction ; convertir ici
     # une seule fois evite de recopier toute la serie a chaque barre (O(n^2)).
     bougies = tuple(segment.bougies)
-    for i in range(len(bougies)):
-        vue = BoundedView(bougies, i)
+    termine = False
+    try:
+        for i in range(len(bougies)):
+            ctx["barre_courante"] = i
+            vue = BoundedView(bougies, i)
+            if ctx["ouverte"] is not None:
+                age = i - ctx["ouverte"]["barre_entree"]
+                if age >= max_hold_bars:
+                    _fermer(ctx, vue, "time_stop")
+                    continue
+            intent = strategie.on_bar(vue)
+            if intent is not None and ctx["ouverte"] is None:
+                _ouvrir(ctx, vue, intent)
+        termine = True
+    finally:
+        # Une position orpheline bloque la reconciliation et reproduit le defaut
+        # du systeme precedent : une position tenue sans donnees ni stop executable.
         if ctx["ouverte"] is not None:
-            age = i - ctx["ouverte"]["barre_entree"]
-            if age >= max_hold_bars:
-                _fermer(ctx, vue, "time_stop")
-                continue
-        intent = strategie.on_bar(vue)
-        if intent is not None and ctx["ouverte"] is None:
-            _ouvrir(ctx, vue, intent)
-
-    if ctx["ouverte"] is not None:
-        _fermer(ctx, BoundedView(bougies, len(bougies) - 1), "fin_de_segment")
+            derniere = BoundedView(bougies, ctx["barre_courante"])
+            _fermer(ctx, derniere, "fin_de_segment" if termine else "segment_interrompu")
     return ctx["fermes"]

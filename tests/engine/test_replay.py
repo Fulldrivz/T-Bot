@@ -104,3 +104,72 @@ def test_la_strategie_ne_peut_pas_lire_le_futur(tmp_path):
     led, jrn = outils(tmp_path)
     with pytest.raises(LookaheadError):
         replay(segment(20), Tricheuse(), led, jrn)
+
+
+def test_une_exception_de_strategie_ne_laisse_pas_de_position_orpheline(tmp_path):
+    """Garantie n1 : aucune position ne survit a un segment, meme interrompu."""
+
+    class Explosive:
+        def __init__(self):
+            self.arme = True
+
+        def reset(self):
+            self.arme = True
+
+        def on_bar(self, vue):
+            if len(vue) >= 6:
+                raise RuntimeError("bug dans la strategie")
+            if self.arme and len(vue) >= 3:
+                self.arme = False
+                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+            return None
+
+    led, jrn = outils(tmp_path)
+    with pytest.raises(RuntimeError):
+        replay(segment(30), Explosive(), led, jrn)
+    rows = led.raw_rows()
+    assert len(rows) == 1
+    assert rows[0]["exit_px"] is not None, "position orpheline : jamais fermee"
+    assert rows[0]["exit_reason"] == "segment_interrompu"
+    led.reconcile(marks={})
+
+
+def test_un_stop_invalide_est_journalise_avant_de_lever(tmp_path):
+    """Garantie n2 : tout candidat evalue produit une ligne, meme fautif."""
+
+    class StopInvalide:
+        def reset(self):
+            pass
+
+        def on_bar(self, vue):
+            if len(vue) >= 3:
+                return Intent(
+                    pair="BTC/USDT", stop_px=vue.now.close * 1.05, raison="stop trop haut"
+                )
+            return None
+
+    led, jrn = outils(tmp_path)
+    with pytest.raises(ValueError):
+        replay(segment(20), StopInvalide(), led, jrn)
+    rejets = [r for r in jrn.rows() if r["action"] == ACTION_REJET]
+    assert len(rejets) == 1
+    assert "contrat" in rejets[0]["raison"]
+    assert led.raw_rows() == [], "aucun capital ne doit avoir ete engage"
+
+
+def test_une_raison_vide_n_engage_aucun_capital(tmp_path):
+    class RaisonVide:
+        def reset(self):
+            pass
+
+        def on_bar(self, vue):
+            if len(vue) >= 3:
+                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="   ")
+            return None
+
+    led, jrn = outils(tmp_path)
+    with pytest.raises(ValueError):
+        replay(segment(20), RaisonVide(), led, jrn)
+    assert led.raw_rows() == [], "capital engage sans ligne de journal"
+    rejets = [r for r in jrn.rows() if r["action"] == ACTION_REJET]
+    assert len(rejets) == 1

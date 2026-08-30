@@ -15,6 +15,11 @@ import urllib.request
 import certifi
 
 from tbot.core.types import Candle
+from tbot.data.debit import (
+    LIMITEUR_PARTAGE,
+    POIDS_EXCHANGE_INFO,
+    POIDS_KLINES,
+)
 
 COLONNES_KLINE = 12
 """Schema /api/v3/klines : open_time, o, h, l, c, volume, close_time,
@@ -60,9 +65,16 @@ class RateLimited(Exception):
 
 
 class BinanceClient:
-    def __init__(self, base_url: str = "https://api.binance.com", pause_s: float = 0.12):
+    def __init__(
+        self,
+        base_url: str = "https://api.binance.com",
+        pause_s: float = 0.12,
+        limiteur=None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.pause_s = pause_s
+        self.limiteur = LIMITEUR_PARTAGE if limiteur is None else limiteur
+        """Limiteur de poids. Partage par defaut : le budget se compte par IP."""
         self.ssl_context = ssl.create_default_context(cafile=certifi.where())
         self.rejets: dict[str, int] = {}
         self.poids_utilise: int | None = None
@@ -132,13 +144,17 @@ class BinanceClient:
             # arretera de toute facon le run sur le seul code HTTP.
             return None
 
-    def _get(self, chemin: str, params: dict) -> list | dict:
-        """Emet la requete, comptabilise le poids, et paie la pause dans TOUS les cas.
+    def _get(self, chemin: str, params: dict, poids: int) -> list | dict:
+        """Reserve le poids, emet la requete, et paie la pause dans TOUS les cas.
+
+        `poids` est fourni par l'appelant : deux endpoints n'ont pas le meme
+        tarif, et supposer un cout uniforme reviendrait a mal compter le budget.
 
         La pause est en `finally` : posee apres la requete, elle disparaissait sur
         le chemin d'erreur, exactement quand elle est indispensable (30 appels en
         erreur passaient en 0,030 s, soit 986 req/s contre un plafond de 8,3).
         """
+        self.limiteur.reserver(poids)
         url = f"{self.base_url}{chemin}"
         if params:
             # urlencode, jamais une concatenation : '币安人生USDT' existe en statut
@@ -151,9 +167,11 @@ class BinanceClient:
                 requete, context=self.ssl_context, timeout=20
             ) as reponse:
                 self._noter_poids(reponse.headers)
+                self.limiteur.signaler_poids_binance(self.poids_utilise)
                 return json.load(reponse)
         except urllib.error.HTTPError as erreur:
             self._noter_poids(erreur.headers)
+            self.limiteur.signaler_poids_binance(self.poids_utilise)
             if erreur.code in CODES_REJET_DEBIT:
                 raise RateLimited(erreur.code, self._retry_after(erreur.headers)) from erreur
             raise
@@ -166,11 +184,12 @@ class BinanceClient:
         payload = self._get(
             "/api/v3/klines",
             {"symbol": symbol, "interval": interval, "startTime": start_ms, "limit": limit},
+            POIDS_KLINES,
         )
         return self.parse_klines(payload)
 
     def get_exchange_symbols(self, quote: str = "USDT") -> list[str]:
-        info = self._get("/api/v3/exchangeInfo", {})
+        info = self._get("/api/v3/exchangeInfo", {}, POIDS_EXCHANGE_INFO)
         return sorted(
             s["symbol"]
             for s in info["symbols"]

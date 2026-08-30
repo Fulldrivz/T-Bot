@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tbot.data.binance_client import BinanceClient, ParseRejected, RateLimited
+from tbot.data.debit import LIMITEUR_PARTAGE, POIDS_EXCHANGE_INFO, POIDS_KLINES
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "klines_btcusdt_1m.json"
 
@@ -100,14 +101,14 @@ def test_get_exchange_symbols_filtre_par_quote_et_par_statut(monkeypatch):
             {"symbol": "BTCEUR", "quoteAsset": "EUR", "status": "TRADING"},
         ]
     }
-    monkeypatch.setattr(client, "_get", lambda chemin, params: faux)
+    monkeypatch.setattr(client, "_get", lambda chemin, params, poids: faux)
     assert client.get_exchange_symbols(quote="USDT") == ["BTCUSDT", "ETHUSDT"]
 
 
 def test_get_klines_passe_par_parse_klines_et_compte_ses_rejets(monkeypatch):
     """Une reponse malformee de l'exchange doit produire un rejet nomme, pas un silence."""
     client = BinanceClient()
-    monkeypatch.setattr(client, "_get", lambda chemin, params: [[1, "1.0", "2.0"]])
+    monkeypatch.setattr(client, "_get", lambda chemin, params, poids: [[1, "1.0", "2.0"]])
     monkeypatch.setattr("tbot.data.binance_client.time.sleep", lambda _: None)
     with pytest.raises(ParseRejected):
         client.get_klines("BTCUSDT", "1m", 0)
@@ -240,3 +241,64 @@ def test_n_appels_en_erreur_prennent_au_moins_n_pauses(monkeypatch):
     assert ecoule >= appels * pause, (
         f"{appels} appels en erreur en {ecoule:.3f} s, attendu >= {appels * pause:.3f} s"
     )
+
+
+# --- Garde-fou 3 : le client passe par le limiteur de poids partage ---
+
+
+class LimiteurEspion:
+    def __init__(self):
+        self.reserves: list[int] = []
+        self.signaux: list[int | None] = []
+        self.journal: list[str] = []
+
+    def reserver(self, poids: int) -> float:
+        self.reserves.append(poids)
+        self.journal.append(f"reserve:{poids}")
+        return 0.0
+
+    def signaler_poids_binance(self, poids):
+        self.signaux.append(poids)
+        self.journal.append(f"signal:{poids}")
+
+
+def test_le_client_reserve_le_poids_de_chaque_endpoint_avant_d_emettre(monkeypatch):
+    """Le cout est porte par l'appelant : klines et exchangeInfo n'ont pas le meme tarif."""
+    limiteur = LimiteurEspion()
+    client = BinanceClient(pause_s=0.0, limiteur=limiteur)
+    corps = json.dumps([[1, "1.0", "2.0", "0.5", "1.5", "10", 2, "0", 1, "0", "0", "0"]])
+    _brancher(monkeypatch, lambda: ReponseFactice(corps.encode()))
+    client.get_klines("BTCUSDT", "1m", 0)
+    assert limiteur.reserves == [POIDS_KLINES]
+
+    limiteur.reserves.clear()
+    exchange = json.dumps({"symbols": []})
+    _brancher(monkeypatch, lambda: ReponseFactice(exchange.encode()))
+    client.get_exchange_symbols()
+    assert limiteur.reserves == [POIDS_EXCHANGE_INFO]
+
+
+def test_la_reservation_precede_l_emission_et_le_poids_mesure_est_reinjecte(monkeypatch):
+    limiteur = LimiteurEspion()
+    client = BinanceClient(pause_s=0.0, limiteur=limiteur)
+    corps = json.dumps([[1, "1.0", "2.0", "0.5", "1.5", "10", 2, "0", 1, "0", "0", "0"]])
+    _brancher(
+        monkeypatch, lambda: ReponseFactice(corps.encode(), {"X-MBX-USED-WEIGHT-1M": "4200"})
+    )
+    client.get_klines("BTCUSDT", "1m", 0)
+    assert limiteur.journal == ["reserve:2", "signal:4200"]
+
+
+def test_le_poids_mesure_sur_un_rejet_de_debit_est_aussi_reinjecte(monkeypatch):
+    limiteur = LimiteurEspion()
+    client = BinanceClient(pause_s=0.0, limiteur=limiteur)
+    _brancher(monkeypatch, _erreur_http(429, {"X-MBX-USED-WEIGHT-1M": "5999"}))
+    with pytest.raises(RateLimited):
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert limiteur.signaux == [5999]
+
+
+def test_un_client_sans_limiteur_explicite_rejoint_le_limiteur_partage():
+    """Le budget se compte par IP : le defaut doit etre partage, pas prive."""
+    assert BinanceClient().limiteur is LIMITEUR_PARTAGE
+    assert BinanceClient().limiteur is BinanceClient().limiteur

@@ -60,3 +60,27 @@ def test_aucun_interrupteur_de_desactivation_tls_dans_le_code():
     src = Path("tbot/data/binance_client.py").read_text()
     for interdit in ("CERT_NONE", "check_hostname = False", "verify=False", "SSL_VERIFY"):
         assert interdit not in src, f"interrupteur TLS interdit trouve: {interdit}"
+
+
+def test_une_bougie_a_prix_illisible_est_rejetee_et_comptee():
+    client = BinanceClient()
+    ligne = [1, "N/A", "2.0", "0.5", "1.5", "10.0", 2, "0", 1, "0", "0", "0"]
+    with pytest.raises(ParseRejected):
+        client.parse_klines([ligne])
+    assert client.rejets["valeur_invalide"] == 1
+
+
+def test_une_bougie_incoherente_high_sous_low_est_rejetee_et_comptee():
+    """Candle valide a la construction : high < low leve ValueError."""
+    client = BinanceClient()
+    ligne = [1, "1.0", "0.4", "0.5", "1.5", "10.0", 2, "0", 1, "0", "0", "0"]
+    with pytest.raises(ParseRejected):
+        client.parse_klines([ligne])
+    assert client.rejets["valeur_invalide"] == 1
+
+
+def test_un_payload_non_liste_est_rejete_et_compte():
+    client = BinanceClient()
+    with pytest.raises(ParseRejected):
+        client.parse_klines(42)
+    assert client.rejets["payload_non_liste"] == 1

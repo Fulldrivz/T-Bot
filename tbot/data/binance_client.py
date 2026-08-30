@@ -35,6 +35,11 @@ class BinanceClient:
         raise ParseRejected(f"[{motif}] {message}")
 
     def parse_klines(self, payload: list) -> list[Candle]:
+        if not isinstance(payload, list):
+            self._rejeter(
+                "payload_non_liste",
+                f"attendu une liste, recu {type(payload).__name__}",
+            )
         if not payload:
             self._rejeter("payload_vide", "toutes les lignes rejetees : payload vide")
         bougies: list[Candle] = []
@@ -45,16 +50,19 @@ class BinanceClient:
                     f"attendu {COLONNES_KLINE} colonnes, recu "
                     f"{len(ligne) if isinstance(ligne, list) else type(ligne).__name__}",
                 )
-            bougies.append(
-                Candle(
-                    open_time_ms=int(ligne[0]),
-                    open=float(ligne[1]),
-                    high=float(ligne[2]),
-                    low=float(ligne[3]),
-                    close=float(ligne[4]),
-                    volume=float(ligne[5]),
+            try:
+                bougies.append(
+                    Candle(
+                        open_time_ms=int(ligne[0]),
+                        open=float(ligne[1]),
+                        high=float(ligne[2]),
+                        low=float(ligne[3]),
+                        close=float(ligne[4]),
+                        volume=float(ligne[5]),
+                    )
                 )
-            )
+            except (ValueError, TypeError) as erreur:
+                self._rejeter("valeur_invalide", f"bougie illisible ou incoherente : {erreur}")
         return bougies
 
     def _get(self, chemin: str, params: dict) -> list | dict:

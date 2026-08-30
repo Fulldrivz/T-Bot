@@ -75,3 +75,22 @@ def test_sortie_sans_entree_est_refusee(tmp_path):
     led = make_ledger(tmp_path)
     with pytest.raises(KeyError):
         led.record_exit("inconnu", exit_px=100.0, spread_bps=0.0, ts_ms=1, reason="tp")
+
+
+@pytest.mark.parametrize(
+    ("champ", "valeur"),
+    [("qty", 0.0), ("qty", -1.0), ("entry_px", 0.0), ("entry_px", -100.0),
+     ("spread_bps", -1.0)],
+)
+def test_record_entry_refuse_ce_que_pnl_net_refuse(tmp_path, champ, valeur):
+    """Meme contrat aux trois points d'entree : Candle, pnl_net, record_entry.
+
+    Une ligne empoisonnee rend l'invariant INCALCULABLE (ValueError de bas niveau
+    au lieu de ReconciliationError) et la position definitivement infermable.
+    """
+    led = make_ledger(tmp_path)
+    args = {"qty": 1.0, "entry_px": 100.0, "spread_bps": 0.0}
+    args[champ] = valeur
+    with pytest.raises(ValueError):
+        led.record_entry("d1", "BTC/USDT", ts_ms=1, **args)
+    assert led.raw_rows() == [], "une ligne empoisonnee a ete ecrite"

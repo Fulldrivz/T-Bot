@@ -56,10 +56,15 @@ def _faute_de_contrat(intent: Intent, prix: float) -> str | None:
     return None
 
 
-def _ouvrir(ctx: dict, vue: BoundedView, intent: Intent) -> bool:
+def _decision_id(segment: Segment, pair: str, ts_ms: int) -> str:
+    """Identifiant unique d'une decision, porte par le segment qui l'a produite."""
+    return f"{segment.id}:{pair}:{ts_ms}"
+
+
+def _ouvrir(ctx: dict, segment: Segment, vue: BoundedView, intent: Intent) -> bool:
     """Tente d'ouvrir une position. Renvoie True si ouverte."""
     prix = vue.now.close
-    decision_id = f"{intent.pair}-{vue.now.open_time_ms}"
+    decision_id = _decision_id(segment, intent.pair, vue.now.open_time_ms)
 
     faute = _faute_de_contrat(intent, prix)
     if faute is not None:
@@ -131,8 +136,16 @@ def replay(
                     _fermer(ctx, vue, "time_stop")
                     continue
             intent = strategie.on_bar(vue)
-            if intent is not None and ctx["ouverte"] is None:
-                _ouvrir(ctx, vue, intent)
+            if intent is not None:
+                if ctx["ouverte"] is None:
+                    _ouvrir(ctx, segment, vue, intent)
+                else:
+                    ctx["journal"].enregistrer(
+                        _decision_id(segment, intent.pair, vue.now.open_time_ms),
+                        intent.pair, vue.now.open_time_ms, ACTION_REJET,
+                        "position deja ouverte : une seule position a la fois",
+                        {"decision_ouverte": ctx["ouverte"]["decision_id"]},
+                    )
         termine = True
     finally:
         # Une position orpheline bloque la reconciliation et reproduit le defaut
@@ -146,4 +159,8 @@ def replay(
                 raise FermetureImpossible(
                     f"position {ctx['ouverte']['decision_id']} laissee OUVERTE : {echec}"
                 ) from echec
+    # Aucune position n'est ouverte a ce stade (fermeture forcee garantie ci-dessus),
+    # donc marks={} est toujours suffisant. Spec S6.2 : l'invariant est verifie par
+    # le moteur, pas par la bonne volonte de l'appelant.
+    ledger.reconcile(marks={})
     return ctx["fermes"]

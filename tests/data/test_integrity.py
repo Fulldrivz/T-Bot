@@ -3,6 +3,7 @@ import pytest
 from tbot.core.types import Candle
 from tbot.data.integrity import (
     DataQualityReport,
+    Segment,
     UnusableData,
     analyser,
     segmenter,
@@ -132,3 +133,83 @@ def test_la_chaine_analyser_puis_raise_if_unusable_refuse_un_dataset_troue():
     r = analyser("TUT/USDT", bougies, segments)
     with pytest.raises(UnusableData):
         r.raise_if_unusable(min_heures=100.0, min_jours=30)
+
+
+JOUR_MS = 24 * 60 * 60 * 1000
+
+
+def test_un_segment_fabrique_avec_un_trou_de_21_jours_est_refuse():
+    """LE test de la vague finale : le blackout du legacy ne peut plus etre fabrique.
+
+    segmenter() ne produit jamais un tel segment, mais rien n'obligeait a passer
+    par segmenter(). La continuite doit etre un contrat de construction.
+    """
+    bougies = serie(30, depart=0) + serie(30, depart=21 * JOUR_MS)
+    with pytest.raises(ValueError, match="trou"):
+        Segment(pair="TUT/USDT", bougies=bougies)
+
+
+def test_un_segment_aux_bougies_non_triees_est_refuse():
+    bougies = serie(30)
+    desordonnees = bougies[15:] + bougies[:15]
+    with pytest.raises(ValueError):
+        Segment(pair="BTC/USDT", bougies=desordonnees)
+
+
+def test_un_segment_avec_des_horodatages_dupliques_est_refuse():
+    bougies = serie(30)
+    with pytest.raises(ValueError):
+        Segment(pair="BTC/USDT", bougies=[*bougies, bougies[-1]])
+
+
+def test_un_segment_vide_est_refuse():
+    with pytest.raises(ValueError, match="vide"):
+        Segment(pair="BTC/USDT", bougies=[])
+
+
+def test_les_bougies_d_un_segment_ne_peuvent_pas_etre_allongees():
+    """Immutabilite reelle, pas de facade : une list dans un frozen dataclass
+    laisse `segment.bougies.append(...)` allonger un segment deja valide."""
+    seg = segmenter("BTC/USDT", serie(60), min_longueur=10)[0]
+    assert isinstance(seg.bougies, tuple)
+    with pytest.raises(AttributeError):
+        seg.bougies.append(seg.bougies[-1])
+
+
+def test_un_segment_tolere_les_trous_sous_la_tolerance_declaree():
+    """Un segment coupe avec une tolerance large doit rester constructible."""
+    bougies = serie(10) + serie(10, depart=15 * INTERVALLE_MS)
+    with pytest.raises(ValueError):
+        Segment(pair="BTC/USDT", bougies=bougies)
+    Segment(pair="BTC/USDT", bougies=bougies, max_trou_intervalles=5)
+
+
+def test_segmenter_propage_sa_tolerance_aux_segments_produits():
+    """Sinon un segment coupe a max_trou_intervalles=5 serait refuse par le defaut de 2."""
+    bougies = serie(20) + serie(20, depart=24 * INTERVALLE_MS)
+    segs = segmenter("BTC/USDT", bougies, max_trou_intervalles=5, min_longueur=10)
+    assert len(segs) == 1
+    assert segs[0].max_trou_intervalles == 5
+
+
+def test_l_id_d_un_segment_est_deterministe_et_porte_la_paire():
+    seg = segmenter("BTC/USDT", serie(60, depart=7 * 60_000), min_longueur=10)[0]
+    assert seg.id == "BTC/USDT@420000"
+
+
+def test_segmenter_ne_produit_que_des_segments_valides_sur_une_serie_hostile():
+    """Doublons, desordre et trous melanges : aucun Segment invalide ne doit sortir."""
+    hostile = (
+        serie(40)
+        + serie(40)
+        + serie(40, depart=100 * INTERVALLE_MS)
+        + list(reversed(serie(40, depart=500 * INTERVALLE_MS)))
+    )
+    segs = segmenter("BTC/USDT", hostile, min_longueur=10)
+    assert segs
+    for seg in segs:
+        Segment(
+            pair=seg.pair,
+            bougies=seg.bougies,
+            max_trou_intervalles=seg.max_trou_intervalles,
+        )

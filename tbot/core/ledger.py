@@ -91,6 +91,15 @@ class Ledger:
         self, decision_id: str, pair: str, qty: float, entry_px: float,
         spread_bps: float, ts_ms: int,
     ) -> None:
+        """Ouvre une position. Meme contrat que pnl_net et Candle : une ligne
+        acceptee ici doit rester fermable et l'invariant calculable."""
+        if qty <= 0:
+            raise ValueError(f"qty doit etre strictement positive, recu {qty}")
+        if entry_px <= 0:
+            raise ValueError(f"entry_px doit etre strictement positif, recu {entry_px}")
+        if spread_bps < 0:
+            raise ValueError(f"spread_bps ne peut pas etre negatif, recu {spread_bps}")
+
         self.conn.execute(
             "INSERT INTO trades (run_id, decision_id, pair, capital_base, fee_bps, spread_bps,"
             " qty, entry_px, entry_ts_ms) VALUES (?,?,?,?,?,?,?,?,?)",

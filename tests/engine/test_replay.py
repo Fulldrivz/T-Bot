@@ -2,7 +2,7 @@ import sqlite3
 
 import pytest
 
-from tbot.core.ledger import Ledger
+from tbot.core.ledger import Ledger, ReconciliationError
 from tbot.core.types import Candle
 from tbot.data.integrity import Segment
 from tbot.engine.journal import ACTION_REJET, Journal
@@ -206,3 +206,88 @@ def test_un_echec_de_fermeture_forcee_ne_masque_pas_l_incident(tmp_path, monkeyp
     assert "BTC/USDT" in str(exc.value)
     assert isinstance(exc.value.__cause__, sqlite3.OperationalError)
     assert isinstance(exc.value.__cause__.__context__, RuntimeError)
+
+
+def test_le_moteur_verifie_l_invariant_comptable_a_chaque_replay(tmp_path):
+    """Spec S6.2 : l'invariant est verifie PAR LE MOTEUR, pas par l'appelant.
+
+    Un invariant dont le declenchement depend de la bonne volonte de l'appelant
+    est un interrupteur, ce que le principe P2 interdit.
+    """
+    led, jrn = outils(tmp_path)
+    replay(segment(30, pas=0.1), StrategieUneFois(), led, jrn)
+    led._corrompre_pour_test(delta=5.0)
+    with pytest.raises(ReconciliationError):
+        replay(segment(10), StrategieJamais(), led, jrn)
+
+
+class StrategieAChaqueBarre:
+    """Emet un candidat a chaque barre : 50 candidats, 1 seule entree possible."""
+
+    def reset(self):
+        pass
+
+    def on_bar(self, vue):
+        return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="candidat")
+
+
+def test_chaque_candidat_evalue_produit_une_ligne_meme_quand_une_position_est_ouverte(tmp_path):
+    """Spec S6.3. Le legacy : 158 entrees, 0 rejet, selectivite immesurable.
+
+    Sans cette ligne, 49 candidats sur 50 disparaissent en silence et
+    taux_de_rejet() vaut 0.0 — le chiffre exact du systeme precedent.
+    """
+    led, jrn = outils(tmp_path)
+    n = 50
+    replay(segment(n), StrategieAChaqueBarre(), led, jrn, max_hold_bars=10_000)
+    lignes = jrn.rows()
+    entrees = [r for r in lignes if r["action"] == "entry"]
+    rejets = [r for r in lignes if r["action"] == ACTION_REJET]
+    assert len(entrees) == 1
+    assert len(rejets) == n - 1
+    assert jrn.taux_de_rejet() > 0.0
+    assert "deja ouverte" in rejets[0]["raison"]
+
+
+class StrategieAUnInstantPrecis:
+    """Entre a un horodatage ABSOLU : c'est ainsi que deux folds collisionnent."""
+
+    def __init__(self, ts_ms: int):
+        self.ts_ms = ts_ms
+
+    def reset(self):
+        pass
+
+    def on_bar(self, vue):
+        if vue.now.open_time_ms == self.ts_ms:
+            return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+        return None
+
+
+def _fenetre(debut_barre: int, n: int) -> Segment:
+    return Segment(
+        pair="BTC/USDT",
+        bougies=[
+            Candle(open_time_ms=(debut_barre + i) * 60_000, open=100.0, high=100.5,
+                   low=99.5, close=100.0, volume=1.0)
+            for i in range(n)
+        ],
+    )
+
+
+def test_deux_segments_de_la_meme_paire_ne_collisionnent_pas_dans_un_meme_ledger(tmp_path):
+    """Le walk-forward de SP3 rejoue par construction des segments qui se recouvrent.
+
+    La collision est certaine, pas hypothetique, et elle survient APRES l'ecriture
+    de la ligne `entry` du journal : journal et ledger divergent.
+    """
+    led, jrn = outils(tmp_path)
+    fold_a = _fenetre(0, 20)
+    fold_b = _fenetre(10, 20)
+    assert fold_a.id != fold_b.id
+    replay(fold_a, StrategieAUnInstantPrecis(600_000), led, jrn)
+    replay(fold_b, StrategieAUnInstantPrecis(600_000), led, jrn)
+    ids = [r["decision_id"] for r in led.raw_rows()]
+    assert len(ids) == 2
+    assert len(set(ids)) == 2, f"collision de decision_id : {ids}"
+    assert ids[0].startswith(fold_a.id) and ids[1].startswith(fold_b.id)

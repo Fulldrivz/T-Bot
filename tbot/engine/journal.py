@@ -42,7 +42,7 @@ class Journal:
     ) -> None:
         if action not in ACTIONS_VALIDES:
             raise ValueError(f"action inconnue {action!r}, attendu {sorted(ACTIONS_VALIDES)}")
-        if not raison.strip():
+        if not isinstance(raison, str) or not raison.strip():
             raise ValueError("une raison non vide est obligatoire, meme pour un rejet")
         self.conn.execute(
             "INSERT INTO decisions (run_id, decision_id, pair, ts_ms, action, raison, details)"

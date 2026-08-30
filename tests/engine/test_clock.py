@@ -58,3 +58,32 @@ def test_la_vue_ne_peut_pas_etre_mutee():
     vue = BoundedView(serie(100), index=42)
     with pytest.raises(TypeError):
         vue[0] = None
+
+
+def test_aucun_attribut_ordinaire_n_expose_la_serie():
+    """Le chemin accidentel `vue._bougies` ne doit plus exister."""
+    vue = BoundedView(serie(100), index=42)
+    assert not hasattr(vue, "_bougies")
+
+
+def test_la_serie_stockee_est_immuable():
+    """Un tuple interdit d'injecter une fausse bougie dans la serie du moteur."""
+    vue = BoundedView(serie(100), index=42)
+    interne = vue._BoundedView__serie
+    assert isinstance(interne, tuple)
+    with pytest.raises(TypeError):
+        interne[0] = None
+
+
+def test_iterer_sur_la_vue_ne_donne_que_le_passe():
+    """`for c in vue` doit s'arreter proprement, jamais lever LookaheadError."""
+    vue = BoundedView(serie(100), index=42)
+    vues = list(vue)
+    assert len(vues) == 43
+    assert vues[-1].open_time_ms == 42 * 60_000
+
+
+def test_le_decoupage_est_refuse_avec_un_message_clair():
+    vue = BoundedView(serie(100), index=42)
+    with pytest.raises(TypeError, match="decoupage"):
+        _ = vue[0:100]

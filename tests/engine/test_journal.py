@@ -54,3 +54,9 @@ def test_les_details_sont_stockes_en_json(tmp_path):
 def test_journal_vide_a_un_taux_de_rejet_nul(tmp_path):
     j = Journal(tmp_path / "j.sqlite3", run_id="r1")
     assert j.taux_de_rejet() == 0.0
+
+
+def test_une_raison_none_est_refusee(tmp_path):
+    j = Journal(tmp_path / "j.sqlite3", run_id="r1")
+    with pytest.raises(ValueError):
+        j.enregistrer("d1", "BTC/USDT", 1, ACTION_REJET, None)

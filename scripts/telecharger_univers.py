@@ -11,7 +11,7 @@ from tbot.core.types import Candle  # noqa: E402
 from tbot.data.binance_client import BinanceClient  # noqa: E402
 from tbot.data.integrity import UnusableData, analyser, segmenter  # noqa: E402
 from tbot.data.klines import INTERVALLE_MS, KlineStore  # noqa: E402
-from tbot.data.universe import selectionner_univers  # noqa: E402
+from tbot.data.universe import selectionner_univers_avec_historique  # noqa: E402
 
 MOIS = 24
 TAILLE_UNIVERS = 60
@@ -101,10 +101,24 @@ def _section_ecartees(ecartees: list[str]) -> list[str]:
     return ["", f"## Paires ecartees ({len(ecartees)})", ""] + ecartees
 
 
+def _univers_prefiltre(client: BinanceClient) -> list[str]:
+    """Selection filtree sur l'anciennete AVANT tout telechargement.
+
+    Le seuil est pose a MIN_JOURS, pas a debut_ms : c'est MIN_JOURS que
+    `raise_if_unusable` exigera a l'arrivee. Tester a debut_ms (24 mois)
+    ecarterait des paires de 20 mois pourtant exploitables.
+
+    Sans ce pre-filtre, une paire trop recente coutait ~1000 requetes — de
+    l'ordre de 17 minutes — avant d'etre jetee sur son nombre de jours.
+    """
+    seuil_ms = int((datetime.now(tz=UTC) - timedelta(days=MIN_JOURS)).timestamp() * 1000)
+    return selectionner_univers_avec_historique(client, seuil_ms, taille=TAILLE_UNIVERS)
+
+
 def main() -> int:
     client = BinanceClient()
     store = KlineStore(RACINE)
-    univers = selectionner_univers(client, taille=TAILLE_UNIVERS)
+    univers = _univers_prefiltre(client)
     debut_ms = int((datetime.now(tz=UTC) - timedelta(days=MOIS * 30)).timestamp() * 1000)
     print(f"Univers: {len(univers)} paires, {MOIS} mois d'historique\n")
 

@@ -68,6 +68,7 @@ def test_le_rapport_refuse_un_dataset_trop_maigre():
     rapport = DataQualityReport(
         pair="BTC/USDT", n_bougies=100, n_segments=2, heures_continues=1.5,
         jours_distincts=1, n_doublons=0, plus_long_segment_minutes=45.0,
+        couverture=1.0,
     )
     with pytest.raises(UnusableData) as exc:
         rapport.raise_if_unusable(min_heures=100.0, min_jours=30)
@@ -78,6 +79,7 @@ def test_le_rapport_accepte_un_dataset_suffisant():
     rapport = DataQualityReport(
         pair="BTC/USDT", n_bougies=1_000_000, n_segments=40, heures_continues=16_000.0,
         jours_distincts=700, n_doublons=0, plus_long_segment_minutes=44_000.0,
+        couverture=1.0,
     )
     rapport.raise_if_unusable(min_heures=100.0, min_jours=30)
 
@@ -93,7 +95,10 @@ def test_analyser_sur_le_blackout_de_21_jours_du_legacy():
     assert r.jours_distincts == 2
     assert r.n_doublons == 0
     assert r.plus_long_segment_minutes == pytest.approx(59.0)
-    assert r.heures_continues == pytest.approx(2 * 59.0 / 60.0)
+    # heures_continues compte les 2 x 60 bougies observees, pas l'empan 2 x 59 min :
+    # une bougie apporte une minute de donnees, y compris la derniere du segment.
+    assert r.heures_continues == pytest.approx(2 * 60.0 / 60.0)
+    assert r.couverture == pytest.approx(1.0)
 
 
 def test_analyser_compte_les_doublons_d_horodatage():
@@ -213,3 +218,45 @@ def test_segmenter_ne_produit_que_des_segments_valides_sur_une_serie_hostile():
             bougies=seg.bougies,
             max_trou_intervalles=seg.max_trou_intervalles,
         )
+
+
+def serie_espacee(n: int, pas_intervalles: int, depart: int = 0) -> list[Candle]:
+    return [
+        Candle(open_time_ms=depart + i * pas_intervalles * INTERVALLE_MS, open=1.0,
+               high=1.0, low=1.0, close=1.0, volume=1.0)
+        for i in range(n)
+    ]
+
+
+def test_heures_continues_compte_les_donnees_et_non_le_temps_ecoule():
+    """MIN_HEURES = 8000 decide de l'univers entier. Mesure avant correction :
+    1000 bougies espacees de 3 min (trous toleres) annonçaient 49,95 h pour
+    16,67 h de donnees reelles — 3x trop, soit une paire a 33 % de couverture
+    franchissant le seuil avec 2 667 h de donnees."""
+    bougies = serie_espacee(1000, pas_intervalles=3)
+    segments = segmenter("BTC/USDT", bougies, max_trou_intervalles=2, min_longueur=30)
+    assert len(segments) == 1, "3 min = trou de 2 bougies, tolere par defaut"
+    r = analyser("BTC/USDT", bougies, segments)
+    assert r.heures_continues == pytest.approx(1000 / 60.0, rel=1e-9)
+    assert r.heures_continues == pytest.approx(16.667, abs=0.01)
+    assert r.couverture == pytest.approx(0.334, abs=0.01)
+
+
+def test_une_serie_dense_annonce_une_couverture_de_un():
+    bougies = serie(600)
+    segments = segmenter("BTC/USDT", bougies, min_longueur=30)
+    r = analyser("BTC/USDT", bougies, segments)
+    assert r.heures_continues == pytest.approx(10.0, rel=1e-9)
+    assert r.couverture == pytest.approx(1.0, rel=1e-9)
+
+
+def test_l_empan_et_les_donnees_sont_deux_mesures_distinctes():
+    """duree_minutes est un EMPAN, minutes_observees une QUANTITE de donnees."""
+    seg = segmenter("BTC/USDT", serie_espacee(100, 3), min_longueur=30)[0]
+    assert seg.duree_minutes == pytest.approx(99 * 3.0)
+    assert seg.minutes_observees == pytest.approx(100.0)
+
+
+def test_la_couverture_d_une_serie_vide_est_nulle_sans_planter():
+    r = analyser("BTC/USDT", [], [])
+    assert r.couverture == 0.0

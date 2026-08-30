@@ -1,0 +1,70 @@
+"""Journal de decisions : chaque candidat evalue produit une ligne, entre ou rejete.
+
+Le legacy n'a journalise que des entrees (158/158). Sans contrefactuelle,
+la selectivite de son filtre etait definitivement immesurable — la synthese
+de l'audit qualifie ce manque de "le plus actionnable et le moins contestable".
+"""
+
+import json
+import sqlite3
+from pathlib import Path
+
+ACTION_ENTREE = "entry"
+ACTION_REJET = "reject"
+ACTIONS_VALIDES = frozenset({ACTION_ENTREE, ACTION_REJET})
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS decisions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      TEXT    NOT NULL,
+    decision_id TEXT    NOT NULL,
+    pair        TEXT    NOT NULL,
+    ts_ms       INTEGER NOT NULL,
+    action      TEXT    NOT NULL,
+    raison      TEXT    NOT NULL,
+    details     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_run_action ON decisions(run_id, action);
+"""
+
+
+class Journal:
+    def __init__(self, db_path: str | Path, run_id: str):
+        self.run_id = run_id
+        self.conn = sqlite3.connect(str(db_path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def enregistrer(
+        self, decision_id: str, pair: str, ts_ms: int, action: str,
+        raison: str, details: dict | None = None,
+    ) -> None:
+        if action not in ACTIONS_VALIDES:
+            raise ValueError(f"action inconnue {action!r}, attendu {sorted(ACTIONS_VALIDES)}")
+        if not isinstance(raison, str) or not raison.strip():
+            raise ValueError("une raison non vide est obligatoire, meme pour un rejet")
+        self.conn.execute(
+            "INSERT INTO decisions (run_id, decision_id, pair, ts_ms, action, raison, details)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (self.run_id, decision_id, pair, ts_ms, action, raison,
+             json.dumps(details) if details is not None else None),
+        )
+        self.conn.commit()
+
+    def taux_de_rejet(self) -> float:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS total,"
+            " SUM(CASE WHEN action=? THEN 1 ELSE 0 END) AS rejets"
+            " FROM decisions WHERE run_id=?", (ACTION_REJET, self.run_id),
+        ).fetchone()
+        total = row["total"] if row["total"] is not None else 0
+        if total == 0:
+            return 0.0
+        rejets = row["rejets"] if row["rejets"] is not None else 0
+        return rejets / total
+
+    def rows(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM decisions WHERE run_id=? ORDER BY id", (self.run_id,)
+        )]

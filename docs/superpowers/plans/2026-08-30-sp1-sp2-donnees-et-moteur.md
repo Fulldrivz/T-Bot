@@ -584,7 +584,7 @@ git commit -m "feat(core): pnl_net deduit les deux cotes, avec le test de non-re
 
 **Interfaces:**
 - Consumes: `pnl_net`
-- Produits: `ReconciliationError(Exception)` ; classe `Ledger(db_path: str | Path, run_id: str, capital_base: float, fee_bps: float)` avec les méthodes `record_entry(decision_id: str, pair: str, qty: float, entry_px: float, spread_bps: float, ts_ms: int) -> None`, `record_exit(decision_id: str, exit_px: float, spread_bps: float, ts_ms: int, reason: str) -> float`, `closed_pnl() -> float`, `cash() -> float`, `open_notional(marks: dict[str, float]) -> float`, `equity(marks: dict[str, float]) -> float`, `reconcile(marks: dict[str, float]) -> None`, `raw_rows() -> list[dict]` ; `MissingMark(Exception)`
+- Produits: `ReconciliationError(Exception)` ; classe `Ledger(db_path: str | Path, run_id: str, capital_base: float, fee_bps: float)` avec les méthodes `record_entry(decision_id: str, pair: str, qty: float, entry_px: float, spread_bps: float, ts_ms: int) -> None`, `record_exit(decision_id: str, exit_px: float, spread_bps: float, ts_ms: int, reason: str) -> float`, `closed_pnl() -> float`, `cash() -> float`, `unrealized_pnl(marks: dict[str, float]) -> float`, `equity(marks: dict[str, float]) -> float`, `reconcile(marks: dict[str, float]) -> None`, `raw_rows() -> list[dict]` ; `MissingMark(Exception)`
 
 - [ ] **Step 1: Écrire les tests qui échouent**
 
@@ -759,7 +759,8 @@ class Ledger:
         ).fetchone()
         return float(row["s"])
 
-    def open_notional(self, marks: dict[str, float]) -> float:
+    def unrealized_pnl(self, marks: dict[str, float]) -> float:
+        """PnL latent des positions ouvertes. PAS un notionnel : voir Ruling C2."""
         total = 0.0
         for row in self.conn.execute(
             "SELECT pair, qty, entry_px, spread_bps FROM trades"
@@ -777,11 +778,11 @@ class Ledger:
         return total
 
     def equity(self, marks: dict[str, float]) -> float:
-        return self.capital_base + self.closed_pnl() + self.open_notional(marks)
+        return self.capital_base + self.closed_pnl() + self.unrealized_pnl(marks)
 
     def reconcile(self, marks: dict[str, float]) -> None:
         """L'invariant de la spec §6.2. Violation => le moteur s'arrete."""
-        gauche = self.closed_pnl() + self.open_notional(marks)
+        gauche = self.closed_pnl() + self.unrealized_pnl(marks)
         droite = self.equity(marks) - self.capital_base
         ecart = abs(gauche - droite)
         if ecart > self.TOLERANCE:
@@ -831,7 +832,7 @@ class MissingMark(Exception):
         return cash
 
     def reconcile(self, marks: dict[str, float]) -> None:
-        gauche = self.closed_pnl() + self.open_notional(marks)
+        gauche = self.closed_pnl() + self.unrealized_pnl(marks)
         droite = self.cash() + self._valeur_positions_ouvertes(marks) - self.capital_base
         ecart = abs(gauche - droite)
         if ecart > self.TOLERANCE:
@@ -1267,11 +1268,13 @@ def test_une_bougie_au_mauvais_schema_est_rejetee_et_comptee():
     assert client.rejets.get("colonnes_inattendues") == 1
 
 
-def test_le_taux_de_rejet_total_est_une_alerte_fatale():
+def test_le_motif_de_rejet_est_nomme_dans_le_message():
+    """Un rejet doit etre identifiable et greppable, jamais un silence anonyme."""
     client = BinanceClient()
     with pytest.raises(ParseRejected) as exc:
         client.parse_klines([[1, "1.0"], [2, "2.0"]])
-    assert "100" in str(exc.value) or "toutes" in str(exc.value).lower()
+    assert "colonnes_inattendues" in str(exc.value)
+    assert client.rejets["colonnes_inattendues"] == 1
 
 
 def test_le_contexte_ssl_utilise_certifi_et_verifie():
@@ -2087,10 +2090,11 @@ class Journal:
             " SUM(CASE WHEN action=? THEN 1 ELSE 0 END) AS rejets"
             " FROM decisions WHERE run_id=?", (ACTION_REJET, self.run_id),
         ).fetchone()
-        total = row["total"] or 0
+        total = row["total"] if row["total"] is not None else 0
         if total == 0:
             return 0.0
-        return (row["rejets"] or 0) / total
+        rejets = row["rejets"] if row["rejets"] is not None else 0
+        return rejets / total
 
     def rows(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
@@ -2489,21 +2493,35 @@ from tbot.data.universe import selectionner_univers  # noqa: E402
 
 MOIS = 24
 TAILLE_UNIVERS = 60
+LOT_ECRITURE = 50_000
+"""Nombre de bougies accumulees avant une ecriture Parquet.
+
+`KlineStore.ecrire` relit et reecrit tout le fichier de la paire a chaque appel.
+Appele une fois par page de 1000 bougies, le cout cumule serait quadratique :
+~500 M de lignes reecrites par paire sur 24 mois. En vidant par lots de 50 000,
+on tombe a ~20 reecritures par paire, pour ~10 Mo de tampon memoire.
+"""
 RACINE = Path(__file__).resolve().parent.parent / "data" / "klines"
 
 
 def telecharger_paire(client: BinanceClient, store: KlineStore, symbole: str, debut_ms: int):
-    pair = symbole.replace("USDT", "/USDT")
+    pair = symbole[:-4] + "/USDT"
     curseur, total = debut_ms, 0
+    tampon: list = []
     maintenant_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
     while curseur < maintenant_ms:
         bougies = client.get_klines(symbole, "1m", curseur, limit=1000)
         if not bougies:
             break
-        store.ecrire(pair, bougies)
+        tampon.extend(bougies)
         total += len(bougies)
         curseur = bougies[-1].open_time_ms + 60_000
+        if len(tampon) >= LOT_ECRITURE:
+            store.ecrire(pair, tampon)
+            tampon = []
         print(f"  {pair}: {total} bougies", end="\r", flush=True)
+    if tampon:
+        store.ecrire(pair, tampon)
     print(f"  {pair}: {total} bougies          ")
     return pair
 
@@ -2545,6 +2563,8 @@ python scripts/telecharger_univers.py
 ```
 
 Attendu : ~60 paires téléchargées, `data/rapport_qualite.md` produit. Le téléchargement prend plusieurs heures (60 paires × ~1 M bougies × 1 000 par requête ≈ 60 000 requêtes à 0,12 s). Le lancer en tâche de fond.
+
+**Pourquoi le tampon de 50 000 bougies est obligatoire** : `KlineStore.ecrire` relit et réécrit intégralement le fichier Parquet de la paire à chaque appel. Sans tampon, un appel par page de 1 000 bougies produirait ~1 000 réécritures par paire, dont la taille croît linéairement — soit ~500 M de lignes réécrites par paire et ~30 G sur l'univers. Le téléchargement serait infaisable. Avec le tampon, on retombe à ~20 réécritures par paire.
 
 Si `raise_if_unusable` lève sur une paire, c'est le comportement **correct** : cette paire n'a pas assez d'historique et doit être exclue de l'univers, pas rafistolée.
 

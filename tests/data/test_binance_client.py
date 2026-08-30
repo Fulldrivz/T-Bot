@@ -84,3 +84,27 @@ def test_un_payload_non_liste_est_rejete_et_compte():
     with pytest.raises(ParseRejected):
         client.parse_klines(42)
     assert client.rejets["payload_non_liste"] == 1
+
+
+def test_get_exchange_symbols_filtre_par_quote_et_par_statut(monkeypatch):
+    client = BinanceClient()
+    faux = {
+        "symbols": [
+            {"symbol": "BTCUSDT", "quoteAsset": "USDT", "status": "TRADING"},
+            {"symbol": "ETHUSDT", "quoteAsset": "USDT", "status": "TRADING"},
+            {"symbol": "OLDUSDT", "quoteAsset": "USDT", "status": "BREAK"},
+            {"symbol": "BTCEUR", "quoteAsset": "EUR", "status": "TRADING"},
+        ]
+    }
+    monkeypatch.setattr(client, "_get", lambda chemin, params: faux)
+    assert client.get_exchange_symbols(quote="USDT") == ["BTCUSDT", "ETHUSDT"]
+
+
+def test_get_klines_passe_par_parse_klines_et_compte_ses_rejets(monkeypatch):
+    """Une reponse malformee de l'exchange doit produire un rejet nomme, pas un silence."""
+    client = BinanceClient()
+    monkeypatch.setattr(client, "_get", lambda chemin, params: [[1, "1.0", "2.0"]])
+    monkeypatch.setattr("tbot.data.binance_client.time.sleep", lambda _: None)
+    with pytest.raises(ParseRejected):
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert client.rejets["colonnes_inattendues"] == 1

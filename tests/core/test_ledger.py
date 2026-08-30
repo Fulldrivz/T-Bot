@@ -1,0 +1,77 @@
+import pytest
+
+from tbot.core.ledger import Ledger, MissingMark, ReconciliationError
+
+
+def make_ledger(tmp_path, capital=1000.0):
+    return Ledger(
+        db_path=tmp_path / "ledger.sqlite3",
+        run_id="run-test-001",
+        capital_base=capital,
+        fee_bps=10.0,
+    )
+
+
+def test_un_aller_retour_a_prix_constant_reduit_l_equity_du_cout(tmp_path):
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", qty=1.0, entry_px=100.0, spread_bps=0.0, ts_ms=1000)
+    pnl = led.record_exit("d1", exit_px=100.0, spread_bps=0.0, ts_ms=2000, reason="time_stop")
+    assert pnl == pytest.approx(-0.2, abs=1e-9)
+    assert led.equity(marks={}) == pytest.approx(1000.0 - 0.2, abs=1e-9)
+
+
+def test_invariant_comptable_vert_apres_un_cycle_complet(tmp_path):
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "ETH/USDT", qty=2.0, entry_px=50.0, spread_bps=4.0, ts_ms=1)
+    led.record_exit("d1", exit_px=52.0, spread_bps=4.0, ts_ms=2, reason="take_profit")
+    led.reconcile(marks={})
+
+
+def test_invariant_vert_avec_une_position_encore_ouverte(tmp_path):
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "SOL/USDT", qty=3.0, entry_px=20.0, spread_bps=0.0, ts_ms=1)
+    led.reconcile(marks={"SOL/USDT": 21.0})
+
+
+def test_invariant_rouge_si_le_ledger_est_corrompu(tmp_path):
+    """Le test qui aurait attrape les 15.94 USDT de frais manquants en 5 secondes."""
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", qty=1.0, entry_px=100.0, spread_bps=0.0, ts_ms=1)
+    led.record_exit("d1", exit_px=110.0, spread_bps=0.0, ts_ms=2, reason="take_profit")
+    led._corrompre_pour_test(delta=5.0)
+    with pytest.raises(ReconciliationError):
+        led.reconcile(marks={})
+
+
+def test_position_ouverte_sans_mark_leve_une_erreur(tmp_path):
+    """Fail-closed : pas de prix, pas de valorisation inventee."""
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "PEPE/USDT", qty=10.0, entry_px=1.0, spread_bps=0.0, ts_ms=1)
+    with pytest.raises(MissingMark):
+        led.equity(marks={})
+
+
+def test_chaque_ligne_porte_les_cinq_colonnes_de_tracabilite(tmp_path):
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", qty=1.0, entry_px=100.0, spread_bps=3.0, ts_ms=1)
+    rows = led.raw_rows()
+    assert len(rows) == 1
+    r = rows[0]
+    for col in ("run_id", "capital_base", "fee_bps", "spread_bps", "decision_id"):
+        assert r[col] is not None, f"colonne de tracabilite manquante: {col}"
+    assert r["run_id"] == "run-test-001"
+    assert r["capital_base"] == 1000.0
+
+
+def test_deux_sorties_sur_la_meme_decision_sont_refusees(tmp_path):
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", qty=1.0, entry_px=100.0, spread_bps=0.0, ts_ms=1)
+    led.record_exit("d1", exit_px=101.0, spread_bps=0.0, ts_ms=2, reason="tp")
+    with pytest.raises(ValueError):
+        led.record_exit("d1", exit_px=102.0, spread_bps=0.0, ts_ms=3, reason="tp")
+
+
+def test_sortie_sans_entree_est_refusee(tmp_path):
+    led = make_ledger(tmp_path)
+    with pytest.raises(KeyError):
+        led.record_exit("inconnu", exit_px=100.0, spread_bps=0.0, ts_ms=1, reason="tp")

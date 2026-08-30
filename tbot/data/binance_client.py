@@ -8,6 +8,8 @@ choisi : 100% des messages jetes a un `return` sans exception, donc
 import json
 import ssl
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 import certifi
@@ -19,8 +21,42 @@ COLONNES_KLINE = 12
 quote_volume, n_trades, taker_buy_base, taker_buy_quote, ignore."""
 
 
+ENTETE_POIDS = "X-MBX-USED-WEIGHT-1M"
+"""Poids consomme sur l'IP dans la minute glissante, tel que Binance le compte.
+
+C'est la SEULE mesure de verite : le compteur est partage par toutes les
+applications de l'IP (mesure a 67 avant la moindre de nos requetes). Un
+compteur purement local ne voit pas les autres consommateurs.
+"""
+
+CODES_REJET_DEBIT = frozenset({429, 418})
+"""429 = depassement de debit, 418 = IP bannie apres 429 ignores."""
+
+
 class ParseRejected(Exception):
     """Un payload n'a pas pu etre parse. Jamais avale silencieusement."""
+
+
+class RateLimited(Exception):
+    """Binance a refuse la requete pour depassement de debit (429) ou bannissement (418).
+
+    Continuer a emettre pendant un rejet de debit fait escalader Binance vers un
+    bannissement prolonge. Cette exception ARRETE le telechargement ; elle n'ecarte
+    jamais une paire.
+
+    Mesure du defaut corrige : un 429 simule sur 60 paires produisait 60 requetes
+    emises PENDANT le ban, en 0,00 s, puis 60 lignes « paire ecartee », un rapport
+    a 0 paire et un code de sortie 0 — un operateur y lisait un succes.
+    """
+
+    def __init__(self, code: int, retry_after: float | None):
+        self.code = code
+        self.retry_after = retry_after
+        attente = "non communique" if retry_after is None else f"{retry_after:.0f} s"
+        super().__init__(
+            f"rejet de debit Binance (HTTP {code}), Retry-After: {attente} — "
+            "le telechargement s'arrete ; continuer ferait escalader vers un bannissement"
+        )
 
 
 class BinanceClient:
@@ -29,6 +65,8 @@ class BinanceClient:
         self.pause_s = pause_s
         self.ssl_context = ssl.create_default_context(cafile=certifi.where())
         self.rejets: dict[str, int] = {}
+        self.poids_utilise: int | None = None
+        """Dernier X-MBX-USED-WEIGHT-1M lu. None tant qu'aucune reponse n'en porte."""
 
     def _rejeter(self, motif: str, message: str) -> None:
         self.rejets[motif] = self.rejets.get(motif, 0) + 1
@@ -65,12 +103,62 @@ class BinanceClient:
                 self._rejeter("valeur_invalide", f"bougie illisible ou incoherente : {erreur}")
         return bougies
 
+    def _noter_poids(self, entetes) -> None:
+        """Enregistre le poids consomme annonce par Binance, ou rien du tout.
+
+        Un en-tete absent laisse `poids_utilise` a None : une donnee manquante
+        n'est jamais remplacee par une valeur plausible. Un en-tete present mais
+        illisible est un rejet compte — piloter le debit sur un compteur casse
+        reviendrait a rouler sans compteur en le croyant a zero.
+        """
+        brut = entetes.get(ENTETE_POIDS) if entetes is not None else None
+        if brut is None:
+            return
+        try:
+            self.poids_utilise = int(brut)
+        except (TypeError, ValueError):
+            self._rejeter("poids_illisible", f"{ENTETE_POIDS} illisible : {brut!r}")
+
+    @staticmethod
+    def _retry_after(entetes) -> float | None:
+        """Delai annonce par Binance, ou None s'il est absent ou illisible."""
+        brut = entetes.get("Retry-After") if entetes is not None else None
+        if brut is None:
+            return None
+        try:
+            return float(brut)
+        except (TypeError, ValueError):
+            # Valeur inexploitable : on ne devine pas un delai, l'appelant
+            # arretera de toute facon le run sur le seul code HTTP.
+            return None
+
     def _get(self, chemin: str, params: dict) -> list | dict:
-        query = "&".join(f"{k}={v}" for k, v in params.items())
-        url = f"{self.base_url}{chemin}?{query}"
+        """Emet la requete, comptabilise le poids, et paie la pause dans TOUS les cas.
+
+        La pause est en `finally` : posee apres la requete, elle disparaissait sur
+        le chemin d'erreur, exactement quand elle est indispensable (30 appels en
+        erreur passaient en 0,030 s, soit 986 req/s contre un plafond de 8,3).
+        """
+        url = f"{self.base_url}{chemin}"
+        if params:
+            # urlencode, jamais une concatenation : '币安人生USDT' existe en statut
+            # TRADING sur exchangeInfo et faisait planter la requete sur
+            # UnicodeEncodeError avant d'atteindre le reseau.
+            url = f"{url}?{urllib.parse.urlencode(params)}"
         requete = urllib.request.Request(url, headers={"User-Agent": "tbot/0.1"})
-        with urllib.request.urlopen(requete, context=self.ssl_context, timeout=20) as reponse:
-            return json.load(reponse)
+        try:
+            with urllib.request.urlopen(
+                requete, context=self.ssl_context, timeout=20
+            ) as reponse:
+                self._noter_poids(reponse.headers)
+                return json.load(reponse)
+        except urllib.error.HTTPError as erreur:
+            self._noter_poids(erreur.headers)
+            if erreur.code in CODES_REJET_DEBIT:
+                raise RateLimited(erreur.code, self._retry_after(erreur.headers)) from erreur
+            raise
+        finally:
+            time.sleep(self.pause_s)
 
     def get_klines(
         self, symbol: str, interval: str, start_ms: int, limit: int = 1000
@@ -79,7 +167,6 @@ class BinanceClient:
             "/api/v3/klines",
             {"symbol": symbol, "interval": interval, "startTime": start_ms, "limit": limit},
         )
-        time.sleep(self.pause_s)
         return self.parse_klines(payload)
 
     def get_exchange_symbols(self, quote: str = "USDT") -> list[str]:

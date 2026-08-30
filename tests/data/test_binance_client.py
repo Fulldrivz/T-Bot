@@ -1,9 +1,13 @@
+import email.message
+import io
 import json
+import time
+import urllib.error
 from pathlib import Path
 
 import pytest
 
-from tbot.data.binance_client import BinanceClient, ParseRejected
+from tbot.data.binance_client import BinanceClient, ParseRejected, RateLimited
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "klines_btcusdt_1m.json"
 
@@ -108,3 +112,131 @@ def test_get_klines_passe_par_parse_klines_et_compte_ses_rejets(monkeypatch):
     with pytest.raises(ParseRejected):
         client.get_klines("BTCUSDT", "1m", 0)
     assert client.rejets["colonnes_inattendues"] == 1
+
+
+# --- Garde-fous 1 et 2 : rejets de debit, poids remonte, pause a l'epreuve des erreurs ---
+
+
+class ReponseFactice:
+    """Double de la reponse de `urlopen` : gestionnaire de contexte lisible."""
+
+    def __init__(self, corps: bytes, entetes: dict[str, str] | None = None):
+        self._flux = io.BytesIO(corps)
+        self.headers = email.message.Message()
+        for cle, valeur in (entetes or {}).items():
+            self.headers[cle] = valeur
+
+    def read(self, *args):
+        return self._flux.read(*args)
+
+    def readline(self, *args):
+        return self._flux.readline(*args)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _erreur_http(code: int, entetes: dict[str, str] | None = None) -> urllib.error.HTTPError:
+    message = email.message.Message()
+    for cle, valeur in (entetes or {}).items():
+        message[cle] = valeur
+    return urllib.error.HTTPError("https://api.binance.com/x", code, "refus", message, None)
+
+
+def _brancher(monkeypatch, reponse):
+    """Remplace urlopen par un double, et neutralise l'attente reelle."""
+    urls: list[str] = []
+
+    def faux_urlopen(requete, **kwargs):
+        urls.append(requete.full_url)
+        if isinstance(reponse, BaseException):
+            raise reponse
+        return reponse()
+
+    monkeypatch.setattr("urllib.request.urlopen", faux_urlopen)
+    return urls
+
+
+@pytest.mark.parametrize("code", [429, 418])
+def test_un_rejet_de_debit_leve_RateLimited_et_jamais_un_ecart_de_paire(monkeypatch, code):
+    """60 requetes emises PENDANT un ban, rapport a 0 paire, code de sortie 0 :
+    un rejet de debit doit arreter, jamais devenir une ligne 'paire ecartee'."""
+    client = BinanceClient(pause_s=0.0)
+    _brancher(monkeypatch, _erreur_http(code, {"Retry-After": "120"}))
+    with pytest.raises(RateLimited) as exc:
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert exc.value.code == code
+    assert exc.value.retry_after == 120.0
+    assert not isinstance(exc.value, ParseRejected)
+
+
+def test_une_autre_erreur_http_reste_distinguable_d_un_rejet_de_debit(monkeypatch):
+    """Un 500 est une panne technique : il ne doit pas etre confondu avec un ban."""
+    client = BinanceClient(pause_s=0.0)
+    _brancher(monkeypatch, _erreur_http(500))
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert not isinstance(exc.value, RateLimited)
+    assert exc.value.code == 500
+
+
+def test_un_rejet_de_debit_sans_retry_after_ne_fabrique_pas_de_delai(monkeypatch):
+    """Interdiction de substituer une valeur plausible a une donnee absente."""
+    client = BinanceClient(pause_s=0.0)
+    _brancher(monkeypatch, _erreur_http(429))
+    with pytest.raises(RateLimited) as exc:
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert exc.value.retry_after is None
+
+
+def test_le_poids_utilise_est_lu_dans_l_entete_de_la_reponse(monkeypatch):
+    """X-MBX-USED-WEIGHT-1M est la mesure directe cote Binance ; la jeter,
+    c'est piloter a l'aveugle (compteur deja a 67 avant nos requetes)."""
+    client = BinanceClient(pause_s=0.0)
+    corps = json.dumps([[1, "1.0", "2.0", "0.5", "1.5", "10", 2, "0", 1, "0", "0", "0"]])
+    _brancher(
+        monkeypatch,
+        lambda: ReponseFactice(corps.encode(), {"X-MBX-USED-WEIGHT-1M": "67"}),
+    )
+    assert client.poids_utilise is None, "aucune mesure avant la premiere requete"
+    client.get_klines("BTCUSDT", "1m", 0)
+    assert client.poids_utilise == 67
+
+
+def test_le_poids_utilise_est_lu_meme_sur_un_rejet_de_debit(monkeypatch):
+    """C'est precisement au moment du refus que la mesure compte."""
+    client = BinanceClient(pause_s=0.0)
+    _brancher(monkeypatch, _erreur_http(429, {"X-MBX-USED-WEIGHT-1M": "5999"}))
+    with pytest.raises(RateLimited):
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert client.poids_utilise == 5999
+
+
+def test_un_symbole_non_ascii_est_encode_au_lieu_de_faire_planter_l_url(monkeypatch):
+    """'币安人生USDT' est reellement present dans exchangeInfo, statut TRADING."""
+    client = BinanceClient(pause_s=0.0)
+    corps = json.dumps([[1, "1.0", "2.0", "0.5", "1.5", "10", 2, "0", 1, "0", "0", "0"]])
+    urls = _brancher(monkeypatch, lambda: ReponseFactice(corps.encode()))
+    client.get_klines("币安人生USDT", "1m", 0)
+    assert "%" in urls[0], f"URL non encodee : {urls[0]}"
+    urls[0].encode("ascii")  # leve UnicodeEncodeError si l'encodage a ete saute
+
+
+def test_n_appels_en_erreur_prennent_au_moins_n_pauses(monkeypatch):
+    """Mesure du defaut : 30 appels en erreur en 0,030 s, soit 986 req/s au lieu
+    de 8,3. La pause etait posee APRES `_get` : le chemin d'erreur la sautait."""
+    pause = 0.01
+    appels = 30
+    client = BinanceClient(pause_s=pause)
+    _brancher(monkeypatch, _erreur_http(500))
+    debut = time.monotonic()
+    for _ in range(appels):
+        with pytest.raises(urllib.error.HTTPError):
+            client.get_klines("BTCUSDT", "1m", 0)
+    ecoule = time.monotonic() - debut
+    assert ecoule >= appels * pause, (
+        f"{appels} appels en erreur en {ecoule:.3f} s, attendu >= {appels * pause:.3f} s"
+    )

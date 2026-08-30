@@ -99,6 +99,7 @@ class Ledger:
             raise ValueError(f"entry_px doit etre strictement positif, recu {entry_px}")
         if spread_bps < 0:
             raise ValueError(f"spread_bps ne peut pas etre negatif, recu {spread_bps}")
+        self._refuser_si_config_a_change()
 
         self.conn.execute(
             "INSERT INTO trades (run_id, decision_id, pair, capital_base, fee_bps, spread_bps,"
@@ -107,6 +108,32 @@ class Ledger:
              spread_bps, qty, entry_px, ts_ms),
         )
         self.conn.commit()
+
+    def _refuser_si_config_a_change(self) -> None:
+        """P7 : interdiction d'appender apres un changement de capital ou de config.
+
+        capital_base s'annule algebriquement des deux cotes de l'invariant S6.2 :
+        reconcile() reste vert quelle que soit l'echelle, et ne peut donc pas
+        attraper ce defaut. C'est litteralement celui du legacy, dont le capital
+        a bascule cinq fois entre 100 et 10 000 USDT dans le meme ledger.
+        """
+        row = self.conn.execute(
+            "SELECT capital_base, fee_bps FROM trades WHERE run_id=? LIMIT 1", (self.run_id,)
+        ).fetchone()
+        if row is None:
+            return
+        if row["capital_base"] != self.capital_base:
+            raise ValueError(
+                f"run {self.run_id!r} deja ecrit avec capital_base={row['capital_base']}, "
+                f"refus d'appender avec capital_base={self.capital_base} — "
+                "un run porte une seule echelle de capital (P7)"
+            )
+        if row["fee_bps"] != self.fee_bps:
+            raise ValueError(
+                f"run {self.run_id!r} deja ecrit avec fee_bps={row['fee_bps']}, "
+                f"refus d'appender avec fee_bps={self.fee_bps} — "
+                "un run porte un seul modele de cout (P7)"
+            )
 
     def record_exit(
         self, decision_id: str, exit_px: float, spread_bps: float, ts_ms: int, reason: str

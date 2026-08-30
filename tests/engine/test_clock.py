@@ -87,3 +87,22 @@ def test_le_decoupage_est_refuse_avec_un_message_clair():
     vue = BoundedView(serie(100), index=42)
     with pytest.raises(TypeError, match="decoupage"):
         _ = vue[0:100]
+
+
+def test_l_index_courant_n_est_pas_inscriptible():
+    """P9. `vue._index = 99` donnait acces a now, passe, __getitem__ et __iter__
+    sur des bougies 89 minutes dans le futur, sans jamais lever LookaheadError.
+    C'est un chemin plus simple que `__serie` et il n'etait pas documente."""
+    vue = BoundedView(serie(100), index=10)
+    with pytest.raises(AttributeError):
+        vue._index = 99
+    assert len(vue) == 11
+    assert vue.now.open_time_ms == 10 * 60_000
+
+
+def test_le_docstring_nomme_les_deux_attributs_mangles():
+    """Un module qui affirme une garantie qu'il ne tient pas est le defaut."""
+    import tbot.engine.clock as clock
+
+    assert "__serie" in clock.__doc__
+    assert "__index" in clock.__doc__

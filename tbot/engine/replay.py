@@ -42,13 +42,18 @@ class FermetureImpossible(Exception):
     """
 
 
-def _faute_de_contrat(intent: Intent, prix: float) -> str | None:
+def _faute_de_contrat(intent: Intent, prix: float, pair_du_segment: str) -> str | None:
     """Verifie le contrat qu'une strategie doit respecter.
 
     Un manquement est un BUG de strategie, pas une condition de marche. Il est
     donc journalise (observabilite) ET releve (bruyant) : le transformer en rejet
     silencieux masquerait le bug, ce qui est exactement le defaut a eviter.
     """
+    if intent.pair != pair_du_segment:
+        return (
+            f"paire {intent.pair!r} etrangere au segment {pair_du_segment!r} : contrat de "
+            "strategie viole — les prix du segment ne valorisent pas une autre paire"
+        )
     if not isinstance(intent.raison, str) or not intent.raison.strip():
         return "raison d'entree vide : contrat de strategie viole"
     if intent.stop_px >= prix:
@@ -66,7 +71,7 @@ def _ouvrir(ctx: dict, segment: Segment, vue: BoundedView, intent: Intent) -> bo
     prix = vue.now.close
     decision_id = _decision_id(segment, intent.pair, vue.now.open_time_ms)
 
-    faute = _faute_de_contrat(intent, prix)
+    faute = _faute_de_contrat(intent, prix, segment.pair)
     if faute is not None:
         ctx["journal"].enregistrer(
             decision_id, intent.pair, vue.now.open_time_ms, ACTION_REJET, faute,

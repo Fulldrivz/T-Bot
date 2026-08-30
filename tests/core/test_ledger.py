@@ -94,3 +94,37 @@ def test_record_entry_refuse_ce_que_pnl_net_refuse(tmp_path, champ, valeur):
     with pytest.raises(ValueError):
         led.record_entry("d1", "BTC/USDT", ts_ms=1, **args)
     assert led.raw_rows() == [], "une ligne empoisonnee a ete ecrite"
+
+
+def test_appender_apres_un_changement_de_capital_est_refuse(tmp_path):
+    """P7. Le capital du legacy a bascule cinq fois entre 100 et 10 000 USDT
+    dans le meme ledger. capital_base s'annule algebriquement des deux cotes de
+    l'invariant : reconcile() reste vert et ne peut donc pas l'attraper."""
+    db = tmp_path / "ledger.sqlite3"
+    petit = Ledger(db_path=db, run_id="run-1", capital_base=100.0, fee_bps=10.0)
+    petit.record_entry("d1", "BTC/USDT", qty=0.1, entry_px=100.0, spread_bps=0.0, ts_ms=1)
+
+    gros = Ledger(db_path=db, run_id="run-1", capital_base=10_000.0, fee_bps=10.0)
+    with pytest.raises(ValueError, match="capital_base"):
+        gros.record_entry("d2", "BTC/USDT", qty=0.1, entry_px=100.0, spread_bps=0.0, ts_ms=2)
+    assert len(petit.raw_rows()) == 1
+
+
+def test_appender_apres_un_changement_de_fee_bps_est_refuse(tmp_path):
+    db = tmp_path / "ledger.sqlite3"
+    a = Ledger(db_path=db, run_id="run-1", capital_base=1000.0, fee_bps=10.0)
+    a.record_entry("d1", "BTC/USDT", qty=1.0, entry_px=100.0, spread_bps=0.0, ts_ms=1)
+
+    b = Ledger(db_path=db, run_id="run-1", capital_base=1000.0, fee_bps=2.0)
+    with pytest.raises(ValueError, match="fee_bps"):
+        b.record_entry("d2", "BTC/USDT", qty=1.0, entry_px=100.0, spread_bps=0.0, ts_ms=2)
+
+
+def test_un_autre_run_id_dans_le_meme_fichier_reste_libre(tmp_path):
+    """Le verrou porte sur le run, pas sur le fichier : deux runs cohabitent."""
+    db = tmp_path / "ledger.sqlite3"
+    a = Ledger(db_path=db, run_id="run-1", capital_base=100.0, fee_bps=10.0)
+    a.record_entry("d1", "BTC/USDT", qty=0.1, entry_px=100.0, spread_bps=0.0, ts_ms=1)
+    b = Ledger(db_path=db, run_id="run-2", capital_base=10_000.0, fee_bps=2.0)
+    b.record_entry("d1", "BTC/USDT", qty=0.1, entry_px=100.0, spread_bps=0.0, ts_ms=1)
+    assert len(b.raw_rows()) == 1

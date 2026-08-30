@@ -291,3 +291,28 @@ def test_deux_segments_de_la_meme_paire_ne_collisionnent_pas_dans_un_meme_ledger
     assert len(ids) == 2
     assert len(set(ids)) == 2, f"collision de decision_id : {ids}"
     assert ids[0].startswith(fold_a.id) and ids[1].startswith(fold_b.id)
+
+
+def test_une_intention_sur_une_autre_paire_que_le_segment_est_refusee(tmp_path):
+    """P8. Sans ce controle : un trade DOGE/USDT comptabilise avec les prix de
+    BTC/USDT, invariant vert. Inoffensif tant qu'aucune strategie n'existe,
+    garanti nuisible des SP4."""
+
+    class PaireEtrangere:
+        def reset(self):
+            pass
+
+        def on_bar(self, vue):
+            if len(vue) >= 3:
+                return Intent(
+                    pair="DOGE/USDT", stop_px=vue.now.close * 0.98, raison="mauvaise paire"
+                )
+            return None
+
+    led, jrn = outils(tmp_path)
+    with pytest.raises(ValueError, match="DOGE/USDT"):
+        replay(segment(20), PaireEtrangere(), led, jrn)
+    rejets = [r for r in jrn.rows() if r["action"] == ACTION_REJET]
+    assert len(rejets) == 1
+    assert "contrat" in rejets[0]["raison"]
+    assert led.raw_rows() == [], "aucun capital ne doit avoir ete engage"

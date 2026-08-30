@@ -83,6 +83,109 @@ def _substitutions(texte: str, chemin: Path) -> list[str]:
     return out
 
 
+def _nom_module(chemin: Path, racine: Path) -> str:
+    """Nom pointe d'un fichier, relatif au perimetre analyse. `__init__` => le paquet."""
+    parties = list(chemin.relative_to(racine).with_suffix("").parts)
+    if parties and parties[-1] == "__init__":
+        parties.pop()
+    return ".".join(parties)
+
+
+def _base_relative(paquet: str, level: int) -> str:
+    """Paquet vise par un `from ... import` relatif de niveau `level`."""
+    parties = paquet.split(".") if paquet else []
+    remontee = level - 1
+    if remontee > len(parties):
+        return ""
+    return ".".join(parties[: len(parties) - remontee])
+
+
+def _cibles_importees(arbre: ast.AST, paquet: str) -> list[str]:
+    """Noms importes, sous les deux formes `import x.y` et `from x.y import z`.
+
+    Un `from x import y` peut viser le module `x.y` comme un attribut de `x` :
+    les deux candidats sont emis, `_resoudre` tranche.
+    """
+    noms: list[str] = []
+    for noeud in ast.walk(arbre):
+        if isinstance(noeud, ast.Import):
+            noms += [alias.name for alias in noeud.names]
+        elif isinstance(noeud, ast.ImportFrom):
+            base = _base_relative(paquet, noeud.level) if noeud.level else ""
+            racine_import = ".".join(x for x in (base, noeud.module or "") if x)
+            if not racine_import:
+                continue
+            noms.append(racine_import)
+            noms += [f"{racine_import}.{alias.name}" for alias in noeud.names]
+    return noms
+
+
+def _resoudre(nom: str, connus: set[str], prefixe: str) -> str | None:
+    """Ramene un nom importe a un module du perimetre, ou None s'il est externe."""
+    candidats = [nom]
+    if prefixe and nom.startswith(prefixe + "."):
+        candidats.append(nom[len(prefixe) + 1 :])
+    for candidat in candidats:
+        parties = candidat.split(".")
+        while parties:
+            joint = ".".join(parties)
+            if joint in connus:
+                return joint
+            parties.pop()
+    return None
+
+
+def _graphe_imports(racine: Path) -> dict[str, set[str]]:
+    fichiers: dict[str, Path] = {}
+    for chemin in sorted(racine.rglob("*.py")):
+        module = _nom_module(chemin, racine)
+        if module:
+            fichiers[module] = chemin
+    connus = set(fichiers)
+    graphe: dict[str, set[str]] = {module: set() for module in fichiers}
+    for module, chemin in fichiers.items():
+        try:
+            arbre = ast.parse(chemin.read_text(encoding="utf-8"), filename=str(chemin))
+        except SyntaxError:
+            continue  # deja signale par verifier(), inutile de le repeter ici
+        paquet = module if chemin.name == "__init__.py" else module.rpartition(".")[0]
+        for nom in _cibles_importees(arbre, paquet):
+            cible = _resoudre(nom, connus, racine.name)
+            if cible is not None and cible != module:
+                graphe[module].add(cible)
+    return graphe
+
+
+def cycles(racine: Path) -> list[str]:
+    """Signale tout cycle du graphe d'imports internes (P11).
+
+    Le graphe est acyclique aujourd'hui ; sans cette verification, rien ne le
+    maintiendrait. Le legacy avait au moins 4 cycles d'import, et un bot.py
+    important 150 modules locaux dont 146 sous try/except pour les absorber.
+    """
+    graphe = _graphe_imports(Path(racine))
+    trouves: list[str] = []
+    noirs: set[str] = set()
+    pile: list[str] = []
+
+    def descendre(module: str) -> None:
+        if module in pile:
+            boucle = [*pile[pile.index(module) :], module]
+            trouves.append("cycle d'import : " + " -> ".join(boucle))
+            return
+        if module in noirs:
+            return
+        noirs.add(module)
+        pile.append(module)
+        for cible in sorted(graphe[module]):
+            descendre(cible)
+        pile.pop()
+
+    for module in sorted(graphe):
+        descendre(module)
+    return trouves
+
+
 def verifier(racine: Path) -> list[str]:
     violations: list[str] = []
     for chemin in sorted(Path(racine).rglob("*.py")):
@@ -98,6 +201,7 @@ def verifier(racine: Path) -> list[str]:
         violations += _except_pass(arbre, chemin)
         violations += _fonctions_trop_longues(arbre, chemin)
         violations += _substitutions(texte, chemin)
+    violations += cycles(Path(racine))
     return violations
 
 

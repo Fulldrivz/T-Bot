@@ -45,7 +45,10 @@ def test_le_train_precede_toujours_le_test():
 
 
 def test_une_fenetre_trop_courte_ne_produit_aucun_fold():
-    assert decouper(0, 100 * JOUR_MS, horizon_ms=3600_000) == []
+    """200 j moins 180 j de reserve = 20 j utilisables : la reserve TIENT, mais
+    20 jours ne suffisent pas a un train de 90. C'est le vrai cas « fenetre trop
+    courte pour produire un fold », distinct de « reserve plus grande que la fenetre »."""
+    assert decouper(0, 200 * JOUR_MS, horizon_ms=3600_000) == []
 
 
 def test_une_reserve_plus_grande_que_la_fenetre_est_refusee():

@@ -6,6 +6,7 @@ puisque le benchmark buy-and-hold est calcule sur le MEME univers.
 """
 
 from tbot.data.binance_client import ParseRejected
+from tbot.validation.folds import JOUR_MS
 
 SUFFIXES_LEVIER = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
 STABLES = frozenset({
@@ -185,7 +186,7 @@ def univers_du_fold(
     la liquidite d'aujourd'hui vaut +15,3 %/an d'information du futur (mesure :
     ex-ante -8,086 %/mois contre post-hoc -6,893 %/mois, t = 1,99).
     """
-    debut = fold.train_fin_ms - FENETRE_VOLUME_JOURS * 86_400_000
+    debut = fold.train_fin_ms - FENETRE_VOLUME_JOURS * JOUR_MS
     classables: list[tuple[float, str]] = []
     for pair in candidats:
         if volatilites.get(pair, 0.0) < plancher_vol_pct_h:

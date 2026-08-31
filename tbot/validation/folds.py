@@ -23,9 +23,6 @@ class Fold:
     test_fin_ms: int
 
 
-RESERVE_JOURS_DEFAUT = 180
-
-
 def decouper(
     debut_ms: int,
     fin_ms: int,
@@ -33,7 +30,7 @@ def decouper(
     train_jours: int = 90,
     test_jours: int = 30,
     glissement_jours: int = 30,
-    reserve_jours: int | None = None,
+    reserve_jours: int = 180,
 ) -> list[Fold]:
     """Folds glissants, embargo = horizon + 1 barre, reserve retiree d'emblee.
 
@@ -41,20 +38,18 @@ def decouper(
     classe d'hypotheses ne pourrait jamais etre evaluee sur des donnees jamais
     vues, et « 0 sur N » deviendrait une invitation a essayer une variante de plus.
 
-    `reserve_jours` omis (None) retient la reserve par defaut de
-    `RESERVE_JOURS_DEFAUT` jours SANS jamais lever : une fenetre trop courte
-    pour l'exploiter rend alors une liste vide. Une valeur EXPLICITE qui
-    depasse la fenetre disponible, elle, est une faute de l'appelant et leve
-    — on ne remet jamais en cause son propre defaut, seulement une
-    surcharge explicite.
+    La validation de la reserve est INCONDITIONNELLE : une reserve qui ne
+    laisse aucune fenetre utile leve toujours, que sa valeur vienne du defaut
+    ou d'un appel explicite. Faire dependre ce garde-fou de la façon dont
+    l'appelant a tape l'appel rendrait le chemin implicite — celui qu'emprunte
+    le pilote de campagne — silencieux face a une reserve mal dimensionnee :
+    une erreur de configuration produisant une fenetre trop courte rendrait
+    alors une liste vide indiscernable d'un decoupage normal sans fold.
     """
     if horizon_ms <= 0:
         raise ValueError(f"horizon_ms doit etre strictement positif, recu {horizon_ms}")
-    reserve_explicite = reserve_jours is not None
-    if reserve_jours is None:
-        reserve_jours = RESERVE_JOURS_DEFAUT
     fin_utile = fin_ms - reserve_jours * JOUR_MS
-    if reserve_explicite and fin_utile <= debut_ms:
+    if fin_utile <= debut_ms:
         raise ValueError(
             f"la reserve de {reserve_jours} j depasse la fenetre disponible "
             f"({(fin_ms - debut_ms) / JOUR_MS:.1f} j)"

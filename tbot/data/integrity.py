@@ -108,17 +108,28 @@ def segmenter(
             )
 
     segments: list[Segment] = []
-    courant: list[Candle] = [ordonnees[0]]
-    for precedente, suivante in zip(ordonnees, ordonnees[1:], strict=False):
-        ecart = suivante.open_time_ms - precedente.open_time_ms
-        if ecart == 0:
-            # Doublon exact d'horodatage : compte et bloquant dans DataQualityReport,
-            # jamais empile dans un Segment, dont le contrat exige la stricte croissance.
-            continue
-        if ecart > seuil_ms:
+    courant: list[Candle] = []
+    precedente: Candle | None = None
+    for bougie in ordonnees:
+        if bougie.volume == 0:
+            # Une bougie sans transaction n'est pas une observation de marche :
+            # c'est l'absence d'observation, avec un prix reporte. Elle termine
+            # le segment courant, comme un trou, et n'entre dans aucun segment.
             _clore(courant)
             courant = []
-        courant.append(suivante)
+            precedente = None
+            continue
+        if precedente is not None:
+            ecart = bougie.open_time_ms - precedente.open_time_ms
+            if ecart == 0:
+                # Doublon exact d'horodatage : compte et bloquant dans DataQualityReport,
+                # jamais empile dans un Segment, dont le contrat exige la stricte croissance.
+                continue
+            if ecart > seuil_ms:
+                _clore(courant)
+                courant = []
+        courant.append(bougie)
+        precedente = bougie
     _clore(courant)
     return segments
 
@@ -141,8 +152,14 @@ class DataQualityReport:
     1.0 = aucun trou. 0.33 = deux bougies manquantes sur trois, sous la
     tolerance de segmentation donc invisible dans n_segments.
     """
+    taux_bougies_mortes: float
+    """Part des bougies sans aucune transaction. Une bougie a volume nul n'est
+    pas une observation de marche : c'est l'absence d'observation, avec un prix
+    reporte. Mesure sur les donnees reelles : 16,73 % en moyenne, 47,44 % sur BNT."""
 
-    def raise_if_unusable(self, min_heures: float = 100.0, min_jours: int = 30) -> None:
+    def raise_if_unusable(
+        self, min_heures: float = 100.0, min_jours: int = 30, max_taux_mort: float = 0.05
+    ) -> None:
         problemes = []
         if self.heures_continues < min_heures:
             problemes.append(
@@ -152,6 +169,11 @@ class DataQualityReport:
             problemes.append(f"{self.jours_distincts} jours distincts < {min_jours} requis")
         if self.n_doublons > 0:
             problemes.append(f"{self.n_doublons} doublons de temps non deduplique")
+        if self.taux_bougies_mortes > max_taux_mort:
+            problemes.append(
+                f"{self.taux_bougies_mortes:.2%} de bougies sans transaction "
+                f"> {max_taux_mort:.2%} tolere"
+            )
         if problemes:
             raise UnusableData(
                 f"{self.pair}: dataset inexploitable — " + " ; ".join(problemes)
@@ -168,6 +190,7 @@ def analyser(pair: str, bougies: list[Candle], segments: list[Segment]) -> DataQ
     # apportent que 16,67 : un facteur 3 sur le seuil qui decide de l'univers.
     minutes_donnees = sum(s.minutes_observees for s in segments)
     minutes_empan = sum(s.empan_minutes for s in segments)
+    n_mortes = sum(1 for c in bougies if c.volume == 0)
     return DataQualityReport(
         pair=pair,
         n_bougies=len(bougies),
@@ -177,4 +200,5 @@ def analyser(pair: str, bougies: list[Candle], segments: list[Segment]) -> DataQ
         n_doublons=len(temps) - len(set(temps)),
         plus_long_segment_minutes=max((s.duree_minutes for s in segments), default=0.0),
         couverture=(minutes_donnees / minutes_empan) if minutes_empan > 0 else 0.0,
+        taux_bougies_mortes=(n_mortes / len(bougies)) if bougies else 0.0,
     )

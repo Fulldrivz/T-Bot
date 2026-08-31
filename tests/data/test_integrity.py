@@ -68,7 +68,7 @@ def test_le_rapport_refuse_un_dataset_trop_maigre():
     rapport = DataQualityReport(
         pair="BTC/USDT", n_bougies=100, n_segments=2, heures_continues=1.5,
         jours_distincts=1, n_doublons=0, plus_long_segment_minutes=45.0,
-        couverture=1.0,
+        couverture=1.0, taux_bougies_mortes=0.0,
     )
     with pytest.raises(UnusableData) as exc:
         rapport.raise_if_unusable(min_heures=100.0, min_jours=30)
@@ -79,7 +79,7 @@ def test_le_rapport_accepte_un_dataset_suffisant():
     rapport = DataQualityReport(
         pair="BTC/USDT", n_bougies=1_000_000, n_segments=40, heures_continues=16_000.0,
         jours_distincts=700, n_doublons=0, plus_long_segment_minutes=44_000.0,
-        couverture=1.0,
+        couverture=1.0, taux_bougies_mortes=0.0,
     )
     rapport.raise_if_unusable(min_heures=100.0, min_jours=30)
 
@@ -260,3 +260,47 @@ def test_l_empan_et_les_donnees_sont_deux_mesures_distinctes():
 def test_la_couverture_d_une_serie_vide_est_nulle_sans_planter():
     r = analyser("BTC/USDT", [], [])
     assert r.couverture == 0.0
+
+
+def test_une_bougie_sans_transaction_coupe_le_segment():
+    """16,73 % des bougies reelles ont volume == 0, par series de 79 minutes.
+    Les traiter comme des observations, c'est rejouer TUT/USDT a l'heure."""
+    vivantes = serie(30)
+    morte = Candle(open_time_ms=30 * INTERVALLE_MS, open=1.0, high=1.0,
+                   low=1.0, close=1.0, volume=0.0)
+    suite = [
+        Candle(open_time_ms=(31 + i) * INTERVALLE_MS, open=1.0, high=1.0,
+               low=1.0, close=1.0, volume=1.0)
+        for i in range(30)
+    ]
+    segs = segmenter("BTC/USDT", vivantes + [morte] + suite, min_longueur=10)
+    assert len(segs) == 2
+    assert all(b.volume > 0 for s in segs for b in s.bougies)
+
+
+def test_une_bougie_morte_isolee_ne_produit_pas_de_segment_d_une_bougie():
+    morte = Candle(open_time_ms=0, open=1.0, high=1.0, low=1.0, close=1.0, volume=0.0)
+    assert segmenter("BTC/USDT", [morte], min_longueur=1) == []
+
+
+def test_le_taux_de_bougies_mortes_est_remonte():
+    vivantes = serie(90)
+    mortes = [
+        Candle(open_time_ms=(90 + i) * INTERVALLE_MS, open=1.0, high=1.0,
+               low=1.0, close=1.0, volume=0.0)
+        for i in range(10)
+    ]
+    bougies = vivantes + mortes
+    r = analyser("BTC/USDT", bougies, segmenter("BTC/USDT", bougies, min_longueur=10))
+    assert r.taux_bougies_mortes == pytest.approx(0.10)
+
+
+def test_un_taux_de_bougies_mortes_excessif_bloque():
+    """BNT est a 47,44 % : la paire est inexploitable, pas juste bruitee."""
+    r = DataQualityReport(
+        pair="BNT/USDT", n_bougies=1000, n_segments=5, heures_continues=20000.0,
+        couverture=1.0, jours_distincts=700, n_doublons=0,
+        plus_long_segment_minutes=50000.0, taux_bougies_mortes=0.4744,
+    )
+    with pytest.raises(UnusableData, match="bougies sans transaction"):
+        r.raise_if_unusable(min_heures=0.0, min_jours=0, max_taux_mort=0.05)

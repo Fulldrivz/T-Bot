@@ -6,7 +6,7 @@ from tbot.core.ledger import Ledger, ReconciliationError
 from tbot.core.types import Candle
 from tbot.data.integrity import Segment
 from tbot.engine.barrieres import Barrieres
-from tbot.engine.journal import ACTION_REJET, Journal
+from tbot.engine.journal import ACTION_ENTREE, ACTION_REJET, Journal
 from tbot.engine.replay import FermetureImpossible, Intent, replay
 
 
@@ -306,6 +306,29 @@ def test_un_echec_de_fermeture_forcee_ne_masque_pas_l_incident(tmp_path, monkeyp
     assert isinstance(exc.value.__cause__.__context__, RuntimeError)
 
 
+def test_une_panne_du_journal_a_l_entree_ne_laisse_pas_de_position_orpheline(tmp_path,
+                                                                              monkeypatch):
+    """Le capital est engage par record_entry ; si le journal tombe ensuite, la
+    position doit rester suivie par le moteur, donc fermee par le finally."""
+    led, jrn = outils(tmp_path)
+    vrai_enregistrer = jrn.enregistrer
+
+    def journal_casse(decision_id, pair, ts_ms, action, raison, details=None):
+        if action == ACTION_ENTREE:
+            raise RuntimeError("panne disque simulee a l'entree")
+        return vrai_enregistrer(decision_id, pair, ts_ms, action, raison, details)
+
+    monkeypatch.setattr(jrn, "enregistrer", journal_casse)
+    with pytest.raises((RuntimeError, FermetureImpossible)):
+        replay(segment(20), StrategieUneFois(), led, jrn)
+
+    rows = led.raw_rows()
+    assert len(rows) == 1
+    assert rows[0]["exit_px"] is not None, (
+        "position orpheline : engagee en base et jamais suivie par le moteur"
+    )
+
+
 def test_le_moteur_verifie_l_invariant_comptable_a_chaque_replay(tmp_path):
     """Spec S6.2 : l'invariant est verifie PAR LE MOTEUR, pas par l'appelant.
 
@@ -394,14 +417,19 @@ def test_deux_segments_de_la_meme_paire_ne_collisionnent_pas_dans_un_meme_ledger
 
 
 def test_deux_variantes_du_meme_fold_ne_collisionnent_pas(tmp_path):
-    """Sans le run_id dans l'identifiant, la 2e variante leve IntegrityError.
+    """Garde de non-regression : deux variantes du meme fold coexistent dans
+    le meme fichier sqlite sans se marcher dessus.
 
-    Correction de spec : le run_id ne porte PAS la paire. Le S2.2 impose un
-    regime portefeuille (K positions simultanees toutes paires confondues) :
-    un portefeuille est un seul ledger par (fold, variante), sinon la
-    contrainte de K n'est pas applicable et open_notional reste incalculable.
-    Le format retenu est {fold}:{variante}:{spread} ; la paire vit dans la
-    colonne `pair` de chaque ligne du ledger, ou elle suffit.
+    Ce n'est pas un test de protection anti-collision : l'index unique du
+    ledger porte deja (run_id, decision_id) en colonnes separees, donc deux
+    run_id distincts ne collisionnent jamais, quel que soit le contenu de
+    decision_id. Ce que ce test verifie reellement, c'est le format retenu
+    apres correction de spec : le run_id ne porte PAS la paire. Le S2.2
+    impose un regime portefeuille (K positions simultanees toutes paires
+    confondues) : un portefeuille est un seul ledger par (fold, variante),
+    sinon la contrainte de K n'est pas applicable et open_notional reste
+    incalculable. Format retenu : {fold}:{variante}:{spread} ; la paire vit
+    dans la colonne `pair` de chaque ligne du ledger, ou elle suffit.
     """
     seg = segment(20)
     for variante in ("12h_v_2_1", "12h_v_3_3"):

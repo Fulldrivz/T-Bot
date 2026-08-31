@@ -76,13 +76,49 @@ def _faute_de_contrat(intent: Intent, pair_du_segment: str) -> str | None:
 
 
 def _decision_id(segment: Segment, pair: str, ts_ms: int, run_id: str) -> str:
-    """Identifiant unique d'une decision, portant la variante par le run_id.
+    """Identifiant d'une decision, prefixe par le run_id qui l'a produite.
 
-    Sans le run_id, deux variantes du meme fold peuvent produire le meme
-    identifiant relatif au segment et a l'instant de decision, et la seconde
-    ecriture violerait l'index unique (run_id, decision_id[, action]).
+    Ce n'est PAS une protection anti-collision supplementaire : les index
+    uniques du ledger et du journal portent deja (run_id, decision_id[, action])
+    en colonnes separees, donc deux runs de run_id distincts ne collisionnent
+    jamais, quel que soit le contenu de decision_id — meme un decision_id brut
+    identique entre deux run_id differents passe l'index composite. Le
+    benefice ici est la tracabilite : un identifiant auto-descriptif, lisible
+    seul et rattachable a son fold, sa variante et son spread sans rejoindre
+    la colonne run_id.
     """
     return f"{run_id}|{segment.id}:{pair}:{ts_ms}"
+
+
+def _engager(
+    ctx: dict, decision_id: str, intent: Intent, qty: float, prix_fill: float, vue: BoundedView
+) -> None:
+    """Engage le capital, PUIS l'etat interne, journalise en dernier.
+
+    Ordre inverse de SP2 pour une entree ACCEPTEE. Un journal-d'abord suivi
+    d'un echec de record_entry laissait une ligne "entry" fantome sans trade
+    (trace sans capital, divergence ledger/journal — le mode du systeme
+    precedent) : le ledger passe donc en premier. Mais un ledger-d'abord dont
+    l'etat interne (ctx["ouverte"]) ne prend effet qu'apres le journal laisse,
+    si le journal tombe a son tour, une ligne de ledger que le moteur ne suit
+    pas : le `finally` de replay() ne la ferme pas (ouverte is None), et le
+    systeme echoue OUVERT — capital engage, position jamais suivie ni
+    signalee. L'etat interne prend donc effet des que le capital est engage,
+    avant le journal, qui reste la derniere etape car il n'engage plus rien.
+    """
+    ctx["ledger"].record_entry(
+        decision_id, intent.pair, qty, prix_fill, ctx["spread_bps"], vue.now.open_time_ms
+    )
+    ctx["ouverte"] = {
+        "decision_id": decision_id,
+        "barre_entree": len(vue) - 1,
+        "barrieres": intent.barrieres,
+        "entry_px": prix_fill,
+    }
+    ctx["journal"].enregistrer(
+        decision_id, intent.pair, vue.now.open_time_ms, ACTION_ENTREE, intent.raison,
+        {"qty": qty, "prix": prix_fill},
+    )
 
 
 def _ouvrir(
@@ -120,27 +156,7 @@ def _ouvrir(
         )
         return False
 
-    # Ordre inverse de SP2 pour une entree ACCEPTEE : le ledger d'abord, le journal
-    # ensuite. Un rejet n'engage rien, donc journal-d'abord reste juste pour les deux
-    # rejets ci-dessus. Mais ici, un journal-d'abord suivi d'un echec de record_entry
-    # laissait une ligne "entry" fantome sans trade — une trace sans capital ET une
-    # divergence entre les deux sources, exactement le mode de divergence du systeme
-    # precedent. L'ordre ledger-d'abord peut laisser un trade sans trace si le journal
-    # echoue apres coup, mais jamais de ligne fantome : entre les deux incoherences,
-    # on garde celle qui ne fabrique rien.
-    ctx["ledger"].record_entry(
-        decision_id, intent.pair, qty, prix_fill, ctx["spread_bps"], vue.now.open_time_ms
-    )
-    ctx["journal"].enregistrer(
-        decision_id, intent.pair, vue.now.open_time_ms, ACTION_ENTREE, intent.raison,
-        {"qty": qty, "prix": prix_fill},
-    )
-    ctx["ouverte"] = {
-        "decision_id": decision_id,
-        "barre_entree": len(vue) - 1,
-        "barrieres": intent.barrieres,
-        "entry_px": prix_fill,
-    }
+    _engager(ctx, decision_id, intent, qty, prix_fill, vue)
     return True
 
 

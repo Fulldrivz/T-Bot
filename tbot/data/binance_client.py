@@ -244,6 +244,36 @@ class BinanceClient:
         )
         return self.parse_klines(payload)
 
+    def get_volume_quote_journalier(
+        self, symbol: str, start_ms: int, limit: int = 1000
+    ) -> list[tuple[int, float]]:
+        """Volume quote par jour, lu a l'indice 7 du payload klines.
+
+        `parse_klines` construit des Candle et ecarte le volume quote. La
+        selection d'univers par fold en a besoin, et une requete journaliere
+        couvre 24 mois la ou la minute en demanderait mille.
+        """
+        payload = self._get(
+            "/api/v3/klines",
+            {"symbol": symbol, "interval": "1d", "startTime": start_ms, "limit": limit},
+            POIDS_KLINES,
+        )
+        if not isinstance(payload, list) or not payload:
+            self._rejeter("payload_vide", f"aucune bougie journaliere pour {symbol}")
+        series = []
+        for ligne in payload:
+            if not isinstance(ligne, list) or len(ligne) != COLONNES_KLINE:
+                self._rejeter(
+                    "colonnes_inattendues",
+                    f"attendu {COLONNES_KLINE} colonnes, recu "
+                    f"{len(ligne) if isinstance(ligne, list) else type(ligne).__name__}",
+                )
+            try:
+                series.append((int(ligne[0]), float(ligne[7])))
+            except (ValueError, TypeError) as erreur:
+                self._rejeter("valeur_invalide", f"volume quote illisible : {erreur}")
+        return series
+
     def get_exchange_symbols(self, quote: str = "USDT") -> list[str]:
         info = self._get("/api/v3/exchangeInfo", {}, POIDS_EXCHANGE_INFO)
         return sorted(

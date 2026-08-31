@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS trades (
     spread_bps    REAL    NOT NULL,
     qty           REAL    NOT NULL,
     entry_px      REAL    NOT NULL,
+    notional      REAL    NOT NULL,
     entry_ts_ms   INTEGER NOT NULL,
     exit_px       REAL,
     exit_ts_ms    INTEGER,
@@ -101,11 +102,12 @@ class Ledger:
             raise ValueError(f"spread_bps ne peut pas etre negatif, recu {spread_bps}")
         self._refuser_si_config_a_change()
 
+        notional = qty * entry_px
         self.conn.execute(
             "INSERT INTO trades (run_id, decision_id, pair, capital_base, fee_bps, spread_bps,"
-            " qty, entry_px, entry_ts_ms) VALUES (?,?,?,?,?,?,?,?,?)",
+            " qty, entry_px, notional, entry_ts_ms) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (self.run_id, decision_id, pair, self.capital_base, self.fee_bps,
-             spread_bps, qty, entry_px, ts_ms),
+             spread_bps, qty, entry_px, notional, ts_ms),
         )
         self.conn.commit()
 
@@ -224,6 +226,18 @@ class Ledger:
                 f"invariant comptable viole de {ecart:.12f} "
                 f"(somme_pnl={gauche:.12f}, cash-derive={droite:.12f})"
             )
+
+    def notional_deploye(self) -> float:
+        """Somme des notionnels engages. Base de normalisation du verdict.
+
+        Une strategie qui deploie 25 % du capital et un buy-and-hold qui en
+        deploie 100 % ne sont comparables qu'en pourcentage de cette base.
+        """
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(notional), 0.0) AS s FROM trades WHERE run_id=?",
+            (self.run_id,),
+        ).fetchone()
+        return float(row["s"])
 
     def raw_rows(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute(

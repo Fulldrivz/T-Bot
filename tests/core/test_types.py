@@ -62,3 +62,9 @@ def test_candle_refuse_un_prix_nul_ou_negatif():
         params[champ] = -1.0
         with pytest.raises(ValueError):
             Candle(**params)
+
+
+def test_candle_utilise_des_slots():
+    """1,04 M objets par paire : 8,8 % de memoire, et c'est gratuit."""
+    c = Candle(open_time_ms=1, open=1.0, high=2.0, low=0.5, close=1.5, volume=10.0)
+    assert not hasattr(c, "__dict__")

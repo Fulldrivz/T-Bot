@@ -149,3 +149,22 @@ def test_aucun_outil_de_corruption_n_est_livre_dans_le_ledger():
     comptable, importable par n'importe quel appelant, dans le module dont tout
     le projet depend. L'outil vit dans les tests, pas dans tbot/."""
     assert not hasattr(Ledger, "_corrompre_pour_test")
+
+
+def test_le_notionnel_est_stocke_a_l_entree(tmp_path):
+    """Sans lui, comparer une strategie a 25 % d'exposition a un B&H a 100 %
+    est impossible : le verdict doit etre rendu en % du notionnel deploye."""
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", qty=2.0, entry_px=50.0, spread_bps=0.0, ts_ms=1)
+    assert led.raw_rows()[0]["notional"] == pytest.approx(100.0)
+
+
+def test_le_notionnel_deploye_cumule_les_entrees(tmp_path):
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", qty=2.0, entry_px=50.0, spread_bps=0.0, ts_ms=1)
+    led.record_entry("d2", "ETH/USDT", qty=1.0, entry_px=30.0, spread_bps=0.0, ts_ms=2)
+    assert led.notional_deploye() == pytest.approx(130.0)
+
+
+def test_notional_deploye_vaut_zero_sur_un_ledger_vide(tmp_path):
+    assert make_ledger(tmp_path).notional_deploye() == 0.0

@@ -42,7 +42,7 @@ class Reading:
         return self.require()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Candle:
     """Une bougie OHLCV. Immuable, validee a la construction."""
 

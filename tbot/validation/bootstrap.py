@@ -15,6 +15,13 @@ et 17,7 % a phi=0,97 au lieu des 95 % annonces — et l'intervalle RETRECIT quan
 la dependance augmente, donc ment sans avertir. `longueur_bloc` est desormais
 un parametre OBLIGATOIRE, sans defaut : un defaut a 1 reintroduirait le defaut
 en silence sur le chemin qu'emprunte le pilote de campagne.
+
+CORRECTION 1 (ronde 2) : a phi=0,90 le facteur d'inflation de variance
+(1+rho)/(1-rho) vaut 19, donc 250 jours ne portent que ~13 observations
+effectives — aucune methode ne produit d'intervalle a 95 % fiable sur si peu de
+donnees. Le plafond est dans les donnees, pas dans l'algorithme. La reponse
+n'est pas de mieux estimer un intervalle que les donnees ne portent pas, c'est
+de refuser d'en produire un : voir `taille_effective` et `exiger_puissance`.
 """
 
 import numpy as np
@@ -152,3 +159,64 @@ def couverture_empirique(
         )
         couverts += int(bas <= moyenne_vraie <= haut)
     return couverts / n_repetitions
+
+
+class PuissanceInsuffisante(Exception):
+    """Levee quand la taille effective d'une serie est sous le plancher requis."""
+
+
+PLANCHER_TAILLE_EFFECTIVE = 30
+"""Nombre minimal d'observations INDEPENDANTES pour qu'un intervalle veuille dire
+quelque chose. En dessous, on refuse plutot que d'afficher une borne que les
+donnees ne portent pas."""
+
+
+def autocorrelation_rang_1(d_par_jour: dict[int, float]) -> float:
+    """Correlation entre la serie et elle-meme decalee d'un jour."""
+    valeurs = _echantillon(d_par_jour)
+    ecarts = valeurs - valeurs.mean()
+    denom = float(np.sum(ecarts**2))
+    if denom == 0.0:
+        return 0.0
+    return float(np.sum(ecarts[1:] * ecarts[:-1]) / denom)
+
+
+def taille_effective(d_par_jour: dict[int, float]) -> float:
+    """Nombre d'observations independantes equivalentes.
+
+    Pour un processus a autocorrelation rho, le facteur d'inflation de variance
+    vaut (1 + rho) / (1 - rho) : a rho = 0,90 il vaut 19, donc 250 jours ne
+    portent que ~13 observations. Un intervalle calcule sur 13 points ne peut pas
+    tenir sa couverture nominale, quelle que soit la methode.
+
+    Une autocorrelation negative ou nulle rend la taille brute : on ne s'accorde
+    jamais plus d'information que d'observations reelles.
+    """
+    n = len(d_par_jour)
+    rho = autocorrelation_rang_1(d_par_jour)
+    if rho <= 0:
+        return float(n)
+    facteur_inflation = (1 + rho) / (1 - rho)
+    return n / facteur_inflation
+
+
+def exiger_puissance(
+    d_par_jour: dict[int, float], plancher: int = PLANCHER_TAILLE_EFFECTIVE
+) -> float:
+    """Renvoie la taille effective, ou leve si elle est sous le plancher.
+
+    Fail-closed : produire une borne basse sur une serie trop dependante serait
+    exactement le defaut du systeme precedent — un intervalle qui a l'air etroit
+    et ne couvre rien. N'est PAS appelee par `intervalle` ni `borne_basse` : ce
+    sont des primitives, et certains usages legitimes (le balayage de couverture)
+    travaillent volontairement sur des series courtes. C'est au pilote de
+    campagne de l'appeler avant de produire un verdict.
+    """
+    n_eff = taille_effective(d_par_jour)
+    if n_eff < plancher:
+        raise PuissanceInsuffisante(
+            f"{n_eff:.1f} observations effectives sur {len(d_par_jour)} jours "
+            f"(autocorrelation {autocorrelation_rang_1(d_par_jour):.3f}) < {plancher} requises : "
+            "les donnees ne portent pas d'intervalle de confiance"
+        )
+    return n_eff

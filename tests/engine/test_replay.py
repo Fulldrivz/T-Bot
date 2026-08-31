@@ -5,6 +5,7 @@ import pytest
 from tbot.core.ledger import Ledger, ReconciliationError
 from tbot.core.types import Candle
 from tbot.data.integrity import Segment
+from tbot.engine.barrieres import Barrieres
 from tbot.engine.journal import ACTION_REJET, Journal
 from tbot.engine.replay import FermetureImpossible, Intent, replay
 
@@ -27,7 +28,7 @@ class StrategieUneFois:
     def on_bar(self, vue):
         if self.arme and len(vue) >= 3:
             self.arme = False
-            return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="test_entree")
+            return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="test_entree")
         return None
 
 
@@ -54,6 +55,107 @@ def outils(tmp_path, capital=1000.0):
     led = Ledger(tmp_path / "l.sqlite3", run_id="r1", capital_base=capital, fee_bps=10.0)
     jrn = Journal(tmp_path / "j.sqlite3", run_id="r1")
     return led, jrn
+
+
+def test_l_entree_est_remplie_a_l_ouverture_de_la_barre_suivante(tmp_path):
+    """Decider en voyant le close de la barre i et remplir a ce close, c'est
+    lire une barre en avance : 10,2 % du plancher de cout offert."""
+    bougies = [
+        Candle(open_time_ms=i * 60_000, open=100.0 + i, high=110.0 + i,
+               low=90.0 + i, close=105.0 + i, volume=1.0)
+        for i in range(20)
+    ]
+    seg = Segment(pair="BTC/USDT", bougies=bougies)
+    led, jrn = outils(tmp_path)
+
+    class EntreeUnique:
+        def reset(self):
+            self.arme = True
+
+        def on_bar(self, vue):
+            if self.arme and len(vue) == 3:
+                self.arme = False
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="test")
+            return None
+
+    replay(seg, EntreeUnique(), led, jrn)
+    ligne = led.raw_rows()[0]
+    # decision prise sur la barre d'indice 2 (len(vue) == 3) -> fill a open[3]
+    assert ligne["entry_px"] == pytest.approx(103.0), (
+        f"fill a {ligne['entry_px']}, attendu open[3]=103.0 et non close[2]=107.0"
+    )
+
+
+def test_le_take_profit_ferme_a_son_prix(tmp_path):
+    bougies = [Candle(open_time_ms=i * 60_000, open=100.0, high=100.0,
+                      low=100.0, close=100.0, volume=1.0) for i in range(5)]
+    bougies.append(Candle(open_time_ms=5 * 60_000, open=100.0, high=105.0,
+                          low=99.9, close=100.0, volume=1.0))
+    bougies += [Candle(open_time_ms=i * 60_000, open=100.0, high=100.0,
+                       low=100.0, close=100.0, volume=1.0) for i in range(6, 12)]
+    seg = Segment(pair="BTC/USDT", bougies=bougies)
+    led, jrn = outils(tmp_path)
+
+    class EntreeUnique:
+        def reset(self):
+            self.arme = True
+
+        def on_bar(self, vue):
+            if self.arme and len(vue) == 2:
+                self.arme = False
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="test")
+            return None
+
+    replay(seg, EntreeUnique(), led, jrn)
+    ligne = led.raw_rows()[0]
+    assert ligne["exit_reason"] == "take_profit"
+    assert ligne["exit_px"] == pytest.approx(102.0)
+
+
+def test_le_stop_loss_prime_dans_la_meme_bougie(tmp_path):
+    bougies = [Candle(open_time_ms=i * 60_000, open=100.0, high=100.0,
+                      low=100.0, close=100.0, volume=1.0) for i in range(3)]
+    bougies.append(Candle(open_time_ms=3 * 60_000, open=100.0, high=110.0,
+                          low=95.0, close=100.0, volume=1.0))
+    bougies += [Candle(open_time_ms=i * 60_000, open=100.0, high=100.0,
+                       low=100.0, close=100.0, volume=1.0) for i in range(4, 10)]
+    seg = Segment(pair="BTC/USDT", bougies=bougies)
+    led, jrn = outils(tmp_path)
+
+    class EntreeUnique:
+        def reset(self):
+            self.arme = True
+
+        def on_bar(self, vue):
+            if self.arme and len(vue) == 2:
+                self.arme = False
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="test")
+            return None
+
+    replay(seg, EntreeUnique(), led, jrn)
+    assert led.raw_rows()[0]["exit_reason"] == "stop_loss"
+
+
+def test_une_intention_emise_sur_la_derniere_barre_n_ouvre_rien(tmp_path):
+    """Il n'y a pas d'ouverture suivante : l'intention est journalisee en rejet,
+    jamais executee au close de la barre courante."""
+    seg = segment(10)
+    led, jrn = outils(tmp_path)
+
+    class EntreeTardive:
+        def reset(self):
+            pass
+
+        def on_bar(self, vue):
+            if len(vue) == 10:
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="tard")
+            return None
+
+    replay(seg, EntreeTardive(), led, jrn)
+    assert led.raw_rows() == []
+    rejets = [r for r in jrn.rows() if r["action"] == ACTION_REJET]
+    assert len(rejets) == 1
+    assert "ouverture suivante" in rejets[0]["raison"]
 
 
 def test_une_strategie_qui_n_entre_jamais_ne_ferme_aucun_trade(tmp_path):
@@ -132,7 +234,7 @@ def test_une_exception_de_strategie_ne_laisse_pas_de_position_orpheline(tmp_path
                 raise RuntimeError("bug dans la strategie")
             if self.arme and len(vue) >= 3:
                 self.arme = False
-                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="entree")
             return None
 
     led, jrn = outils(tmp_path)
@@ -145,27 +247,14 @@ def test_une_exception_de_strategie_ne_laisse_pas_de_position_orpheline(tmp_path
     led.reconcile(marks={})
 
 
-def test_un_stop_invalide_est_journalise_avant_de_lever(tmp_path):
-    """Garantie n2 : tout candidat evalue produit une ligne, meme fautif."""
-
-    class StopInvalide:
-        def reset(self):
-            pass
-
-        def on_bar(self, vue):
-            if len(vue) >= 3:
-                return Intent(
-                    pair="BTC/USDT", stop_px=vue.now.close * 1.05, raison="stop trop haut"
-                )
-            return None
-
-    led, jrn = outils(tmp_path)
-    with pytest.raises(ValueError):
-        replay(segment(20), StopInvalide(), led, jrn)
-    rejets = [r for r in jrn.rows() if r["action"] == ACTION_REJET]
-    assert len(rejets) == 1
-    assert "contrat" in rejets[0]["raison"]
-    assert led.raw_rows() == [], "aucun capital ne doit avoir ete engage"
+# test_un_stop_invalide_est_journalise_avant_de_lever a disparu avec stop_px : Barrieres
+# se valide elle-meme dans son __post_init__ (tp_pct < 2.0 ou sl_pct <= 0), avant meme la
+# construction d'un Intent, donc avant tout appel a _faute_de_contrat. Cette couverture
+# vit desormais dans tests/engine/test_barrieres.py (test_un_take_profit_sous_2_pourcent_est_refuse,
+# test_un_stop_nul_ou_negatif_est_refuse). La garantie n2 ("tout candidat evalue produit une
+# ligne, meme fautif") reste couverte par test_une_raison_vide_n_engage_aucun_capital et
+# test_une_intention_sur_une_autre_paire_que_le_segment_est_refusee, les deux fautes que
+# _faute_de_contrat verifie encore.
 
 
 def test_une_raison_vide_n_engage_aucun_capital(tmp_path):
@@ -175,7 +264,7 @@ def test_une_raison_vide_n_engage_aucun_capital(tmp_path):
 
         def on_bar(self, vue):
             if len(vue) >= 3:
-                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="   ")
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="   ")
             return None
 
     led, jrn = outils(tmp_path)
@@ -201,7 +290,7 @@ def test_un_echec_de_fermeture_forcee_ne_masque_pas_l_incident(tmp_path, monkeyp
                 raise RuntimeError("boom-original")
             if self.arme and len(vue) >= 3:
                 self.arme = False
-                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="entree")
             return None
 
     led, jrn = outils(tmp_path)
@@ -237,7 +326,7 @@ class StrategieAChaqueBarre:
         pass
 
     def on_bar(self, vue):
-        return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="candidat")
+        return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="candidat")
 
 
 def test_chaque_candidat_evalue_produit_une_ligne_meme_quand_une_position_est_ouverte(tmp_path):
@@ -269,7 +358,7 @@ class StrategieAUnInstantPrecis:
 
     def on_bar(self, vue):
         if vue.now.open_time_ms == self.ts_ms:
-            return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+            return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="entree")
         return None
 
 
@@ -314,7 +403,7 @@ def test_une_intention_sur_une_autre_paire_que_le_segment_est_refusee(tmp_path):
         def on_bar(self, vue):
             if len(vue) >= 3:
                 return Intent(
-                    pair="DOGE/USDT", stop_px=vue.now.close * 0.98, raison="mauvaise paire"
+                    pair="DOGE/USDT", barrieres=Barrieres(2.0, 1.0), raison="mauvaise paire"
                 )
             return None
 
@@ -345,7 +434,7 @@ def test_une_interruption_pendant_la_fermeture_forcee_ne_laisse_pas_de_position(
                 raise RuntimeError("boom-original")
             if self.arme and len(vue) >= 3:
                 self.arme = False
-                return Intent(pair="BTC/USDT", stop_px=vue.now.close * 0.98, raison="entree")
+                return Intent(pair="BTC/USDT", barrieres=Barrieres(2.0, 1.0), raison="entree")
             return None
 
     led, jrn = outils(tmp_path)

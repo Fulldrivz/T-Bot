@@ -156,3 +156,49 @@ def selectionner_univers_avec_historique(
             "eligibles. Un univers incomplet fausserait toute comparaison."
         )
     return retenus
+
+
+PLANCHER_VOL_PCT_H = 0.20
+"""Volatilite horaire minimale, calculee DANS LE TRAIN du fold.
+
+Le seuil initial de 0,15 %/h etait inerte : le minimum mesure sur un actif reel
+est 0,481 %/h (BTC) sur l'ensemble, et 0,331 %/h sur la pire fenetre de train.
+A 0,20 %/h il ecarte les stablecoins sans effleurer un actif reel, et il ne
+depend d'aucune liste ecrite a la main — USD1USDT est 6e par volume et n'y figure pas.
+"""
+
+FENETRE_VOLUME_JOURS = 30
+"""Le classement porte sur les 30 derniers jours du train, jamais au-dela."""
+
+
+def univers_du_fold(
+    volume_store,
+    volatilites: dict[str, float],
+    fold,
+    candidats: list[str],
+    taille: int = 60,
+    plancher_vol_pct_h: float = PLANCHER_VOL_PCT_H,
+) -> list[str]:
+    """Univers du fold : les `taille` plus liquides du TRAIN, au-dessus du plancher.
+
+    Aucune information posterieure a `fold.train_fin_ms` n'entre ici. Trier par
+    la liquidite d'aujourd'hui vaut +15,3 %/an d'information du futur (mesure :
+    ex-ante -8,086 %/mois contre post-hoc -6,893 %/mois, t = 1,99).
+    """
+    debut = fold.train_fin_ms - FENETRE_VOLUME_JOURS * 86_400_000
+    classables: list[tuple[float, str]] = []
+    for pair in candidats:
+        if volatilites.get(pair, 0.0) < plancher_vol_pct_h:
+            continue
+        try:
+            classables.append((volume_store.moyenne_sur(pair, debut, fold.train_fin_ms), pair))
+        except (ValueError, FileNotFoundError):
+            # Pas de volume sur la fenetre du train : la paire n'est pas
+            # classable a cet instant. Ce n'est pas un zero, c'est une absence.
+            continue
+    if not classables:
+        raise ValueError(
+            f"aucune paire classable au fold {fold.index} parmi {len(candidats)} candidats"
+        )
+    classables.sort(key=lambda x: -x[0])
+    return [pair for _, pair in classables[:taille]]

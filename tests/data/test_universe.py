@@ -7,6 +7,7 @@ from tbot.data.universe import (
     a_assez_d_historique,
     selectionner_univers,
     selectionner_univers_avec_historique,
+    univers_du_fold,
 )
 
 
@@ -226,3 +227,61 @@ def test_les_deux_ancres_presentes_ne_declenchent_rien():
         client, debut_ms=10_000, taille=3, journal=lambda *_: None
     )
     assert "BTCUSDT" in univers and "ETHUSDT" in univers
+
+
+# --- Correction 2 : univers reconstruit a chaque fold, sur le volume du train ---
+
+
+def test_l_univers_est_trie_par_volume_du_train(tmp_path):
+    from tbot.data.volume import VolumeStore
+    from tbot.validation.folds import JOUR_MS, Fold
+
+    vs = VolumeStore(tmp_path)
+    for pair, vol in (("A/USDT", 10.0), ("B/USDT", 300.0), ("C/USDT", 50.0)):
+        vs.ecrire(pair, [(j * JOUR_MS, vol) for j in range(120)])
+    fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 120 * JOUR_MS)
+    vols = {"A/USDT": 1.0, "B/USDT": 1.0, "C/USDT": 1.0}
+    assert univers_du_fold(vs, vols, fold, ["A/USDT", "B/USDT", "C/USDT"], taille=2) == [
+        "B/USDT",
+        "C/USDT",
+    ]
+
+
+def test_une_paire_sous_le_plancher_de_volatilite_est_ecartee(tmp_path):
+    """USD1USDT est 6e par volume et dans aucune liste ecrite a la main."""
+    from tbot.data.volume import VolumeStore
+    from tbot.validation.folds import JOUR_MS, Fold
+
+    vs = VolumeStore(tmp_path)
+    for pair in ("STABLE/USDT", "VRAI/USDT"):
+        vs.ecrire(pair, [(j * JOUR_MS, 1000.0) for j in range(120)])
+    fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 120 * JOUR_MS)
+    vols = {"STABLE/USDT": 0.01, "VRAI/USDT": 0.9}
+    assert univers_du_fold(vs, vols, fold, ["STABLE/USDT", "VRAI/USDT"], taille=2) == [
+        "VRAI/USDT"
+    ]
+
+
+def test_une_paire_sans_volume_sur_le_train_est_ecartee_sans_planter(tmp_path):
+    from tbot.data.volume import VolumeStore
+    from tbot.validation.folds import JOUR_MS, Fold
+
+    vs = VolumeStore(tmp_path)
+    vs.ecrire("VIEUX/USDT", [(0, 1000.0)])
+    vs.ecrire("BON/USDT", [(j * JOUR_MS, 500.0) for j in range(120)])
+    fold = Fold(0, 60 * JOUR_MS, 90 * JOUR_MS, 91 * JOUR_MS, 120 * JOUR_MS)
+    vols = {"VIEUX/USDT": 1.0, "BON/USDT": 1.0}
+    assert univers_du_fold(vs, vols, fold, ["VIEUX/USDT", "BON/USDT"], taille=2) == [
+        "BON/USDT"
+    ]
+
+
+def test_un_univers_de_fold_vide_est_refuse(tmp_path):
+    from tbot.data.volume import VolumeStore
+    from tbot.validation.folds import JOUR_MS, Fold
+
+    vs = VolumeStore(tmp_path)
+    vs.ecrire("STABLE/USDT", [(j * JOUR_MS, 1000.0) for j in range(120)])
+    fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 120 * JOUR_MS)
+    with pytest.raises(ValueError, match="aucune paire"):
+        univers_du_fold(vs, {"STABLE/USDT": 0.01}, fold, ["STABLE/USDT"], taille=2)

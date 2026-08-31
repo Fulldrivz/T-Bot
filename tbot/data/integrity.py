@@ -158,8 +158,19 @@ class DataQualityReport:
     reporte. Mesure sur les donnees reelles : 16,73 % en moyenne, 47,44 % sur BNT."""
 
     def raise_if_unusable(
-        self, min_heures: float = 100.0, min_jours: int = 30, max_taux_mort: float = 0.05
+        self, min_heures: float = 100.0, min_jours: int = 30, max_taux_mort: float = 0.30
     ) -> None:
+        """Leve UnusableData si le dataset ne permet pas de produire un chiffre.
+
+        max_taux_mort=0.30 vient de la distribution mesuree sur les 80 paires
+        de l'univers : min 0,0 % (BNB), mediane 13,2 %, max 47,4 % (BNT). A 5 %,
+        le seuil aurait ecarte les deux tiers de l'univers (27/80 gardees) pour
+        une raison sans rapport avec l'exploitabilite reelle des donnees : depuis
+        que les bougies mortes coupent les segments dans segmenter(), elles
+        reduisent deja heures_continues, qui est le vrai filtre de continuite.
+        Ce seuil n'est qu'un signal lisible pour les paires majoritairement
+        mortes (BNT et consorts), pas une deuxieme barre de continuite.
+        """
         problemes = []
         if self.heures_continues < min_heures:
             problemes.append(

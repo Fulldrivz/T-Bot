@@ -50,10 +50,21 @@ def evaluer(barrieres: Barrieres, entry_px: float, bougie: Candle) -> tuple[str,
     Convention gelee : si les deux barrieres sont dans la meme bougie, le stop
     l'emporte. On ne sait pas dans quel ordre le prix les a touchees, et retenir
     la plus favorable serait s'offrir un resultat.
+
+    Le fill n'est JAMAIS meilleur que ce que la bougie permet. Un gap qui ouvre
+    sous le stop (open < sl) ne peut pas remplir a sl : ce prix n'a jamais ete
+    cote. Cote stop, le fill est donc min(sl, bougie.open) — jamais plus haut
+    que l'ouverture. Cote take-profit, la meme logique voudrait un plafond a
+    l'ouverture pour un gap au-dessus du TP, mais s'attribuer ce meilleur prix
+    serait le biais optimiste symetrique : le TP reste fixe a sa barriere.
     """
     tp, sl = barrieres.prix(entry_px)
     if bougie.low <= sl:
-        return SORTIE_SL, sl
+        # Un gap qui OUVRE sous le stop remplit a l'ouverture, pas a la barriere :
+        # 99 n'a jamais ete cote dans une bougie dont la plage est 89-91. Mesure de
+        # l'ecart avant correction : 8 a 10 % du prix d'entree, toujours en faveur
+        # du bot. Le fill n'est jamais meilleur que ce que la bougie permet.
+        return SORTIE_SL, min(sl, bougie.open)
     if bougie.high >= tp:
         return SORTIE_TP, tp
     return None

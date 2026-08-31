@@ -49,3 +49,26 @@ def test_un_stop_nul_ou_negatif_est_refuse():
         Barrieres(tp_pct=2.0, sl_pct=0.0)
     with pytest.raises(ValueError):
         Barrieres(tp_pct=2.0, sl_pct=-1.0)
+
+
+def test_un_gap_sous_le_stop_remplit_a_l_ouverture_et_non_a_la_barriere():
+    """99 n'a jamais ete cote dans une bougie dont la plage est 89-91 : 8 a 10 %
+    du prix d'entree escamotes a chaque sortie en gap, toujours en faveur du bot."""
+    b = Barrieres(tp_pct=2.0, sl_pct=1.0)
+    gap = Candle(open_time_ms=0, open=90.0, high=91.0, low=89.0, close=90.5, volume=1.0)
+    raison, prix = evaluer(b, 100.0, gap)
+    assert raison == SORTIE_SL
+    assert prix == pytest.approx(90.0), f"fill a {prix}, jamais cote dans [89, 91]"
+
+
+def test_un_stop_touche_sans_gap_remplit_bien_a_la_barriere():
+    b = Barrieres(tp_pct=2.0, sl_pct=1.0)
+    normale = Candle(open_time_ms=0, open=100.0, high=101.0, low=98.5, close=99.5, volume=1.0)
+    assert evaluer(b, 100.0, normale) == (SORTIE_SL, pytest.approx(99.0))
+
+
+def test_un_gap_au_dessus_du_take_profit_ne_s_attribue_pas_le_cadeau():
+    """Le biais optimiste symetrique : on ne reclame jamais mieux que la barriere."""
+    b = Barrieres(tp_pct=2.0, sl_pct=1.0)
+    gap = Candle(open_time_ms=0, open=110.0, high=112.0, low=109.0, close=111.0, volume=1.0)
+    assert evaluer(b, 100.0, gap) == (SORTIE_TP, pytest.approx(102.0))

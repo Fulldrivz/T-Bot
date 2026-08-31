@@ -304,3 +304,23 @@ def test_un_taux_de_bougies_mortes_excessif_bloque():
     )
     with pytest.raises(UnusableData, match="bougies sans transaction"):
         r.raise_if_unusable(min_heures=0.0, min_jours=0, max_taux_mort=0.05)
+
+
+def test_au_seuil_par_defaut_une_paire_mediane_passe_et_bnt_est_bloque():
+    """Distribution mesuree sur les 80 paires : mediane 13,2 %, max 47,4 % (BNT).
+    Le defaut 0.30 ne doit pas ecarter l'univers median, seulement les paires
+    majoritairement mortes."""
+    mediane = DataQualityReport(
+        pair="ETH/USDT", n_bougies=1000, n_segments=5, heures_continues=20000.0,
+        couverture=1.0, jours_distincts=700, n_doublons=0,
+        plus_long_segment_minutes=50000.0, taux_bougies_mortes=0.132,
+    )
+    mediane.raise_if_unusable(min_heures=0.0, min_jours=0)
+
+    bnt = DataQualityReport(
+        pair="BNT/USDT", n_bougies=1000, n_segments=5, heures_continues=20000.0,
+        couverture=1.0, jours_distincts=700, n_doublons=0,
+        plus_long_segment_minutes=50000.0, taux_bougies_mortes=0.4744,
+    )
+    with pytest.raises(UnusableData, match="bougies sans transaction"):
+        bnt.raise_if_unusable(min_heures=0.0, min_jours=0)

@@ -254,6 +254,35 @@ def test_un_rejet_de_debit_arrete_le_run_et_n_ecarte_aucune_paire(tmp_path):
         )
 
 
+def test_aucune_requete_ne_part_apres_le_premier_rejet_de_debit(tmp_path):
+    """Le critere est binaire : a un seul thread, exactement UNE requete part.
+
+    Sans sentinelle, le pool depile la file pendant que le thread principal
+    remonte l'exception, et une requete supplementaire part pendant le ban.
+    """
+    store = KlineStore(tmp_path)
+
+    class ClientBanni:
+        def __init__(self):
+            self.emises: list[str] = []
+
+        def get_klines(self, symbole, interval, start_ms, limit=1000):
+            self.emises.append(symbole)
+            raise RateLimited(429, 120.0)
+
+    client = ClientBanni()
+    univers = [f"P{i:02d}USDT" for i in range(60)]
+    with pytest.raises(RateLimited):
+        telecharger_univers(
+            univers, store, debut_ms=0,
+            fabrique_client=lambda: client, max_workers=1,
+            min_heures=0.0, min_jours=0,
+        )
+    assert len(client.emises) == 1, (
+        f"{len(client.emises)} requetes emises pendant le rejet de debit, attendu 1"
+    )
+
+
 def test_une_interruption_annule_les_taches_restantes(tmp_path):
     """`shutdown(wait=True)` — le defaut — viderait la file entiere avant de
     propager : sur un run de 3 h, un Ctrl-C rendrait la main a la fin."""

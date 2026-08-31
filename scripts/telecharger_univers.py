@@ -191,6 +191,33 @@ def _traiter_symbole(
     return ResultatPaire(symbole, pair, _ligne_rapport(rapport), None)
 
 
+class Sentinelle:
+    """Memorise le premier rejet de debit et condamne les taches suivantes.
+
+    Sans elle, le pool continue de depiler la file pendant que le thread
+    principal remonte l'exception : des requetes partent APRES le 429 —
+    mesure : 2 au lieu de 1 sur un univers de 60 paires a un seul thread.
+    C'est exactement ce que le garde-fou doit empecher, puisque chaque
+    requete emise pendant un rejet fait escalader Binance vers un ban.
+    """
+
+    def __init__(self):
+        self._verrou = threading.Lock()
+        self._rejet: RateLimited | None = None
+
+    def verifier(self) -> None:
+        """Leve si le run est deja condamne, avant toute requete reseau."""
+        with self._verrou:
+            rejet = self._rejet
+        if rejet is not None:
+            raise rejet
+
+    def signaler(self, rejet: RateLimited) -> None:
+        with self._verrou:
+            if self._rejet is None:
+                self._rejet = rejet
+
+
 class ClientsParThread:
     """Fabrique paresseuse : un BinanceClient par thread, jamais partage.
 
@@ -257,11 +284,17 @@ def telecharger_univers(
     mono-thread — aucun verrou a tenir, aucune ecriture concurrente.
     """
     clients = ClientsParThread(fabrique_client)
+    sentinelle = Sentinelle()
 
     def travail(symbole: str) -> ResultatPaire:
-        return _traiter_symbole(
-            clients.client(), store, symbole, debut_ms, min_heures, min_jours
-        )
+        sentinelle.verifier()
+        try:
+            return _traiter_symbole(
+                clients.client(), store, symbole, debut_ms, min_heures, min_jours
+            )
+        except RateLimited as rejet:
+            sentinelle.signaler(rejet)
+            raise
 
     resultats: list[ResultatPaire] = []
     executeur = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="klines")

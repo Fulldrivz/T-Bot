@@ -4,6 +4,11 @@ Remplace le test de concentration a 25 %, mesure comme inerte la ou il devrait
 mordre (la part attendue du meilleur trade a n=80 est de 5,3 a 15,0 %, le seuil
 ne mord que sous n≈10) et destructeur ailleurs (57 a 73 % des strategies
 reellement rentables rejetees a n=80).
+
+`longueur_bloc` est obligatoire, sans defaut (correction 1, ronde 1) : elle est
+propagee telle quelle aux trois appels de `borne_basse`, pour que le retrait du
+meilleur bloc ou de la queue reste coherent avec la meme structure de
+dependance temporelle que la mesure complete.
 """
 
 import math
@@ -24,6 +29,7 @@ class Robustesse:
 
 def jackknife_de_bloc(
     d_par_jour: dict[int, float],
+    longueur_bloc: int,
     alpha: float = 0.05,
     part_queue: float = 0.05,
     n_tirages: int = 20_000,
@@ -40,9 +46,9 @@ def jackknife_de_bloc(
             f"serie trop courte : {len(d_par_jour)} blocs pour en retirer {n_queue}"
         )
     tries = sorted(d_par_jour.items(), key=lambda kv: kv[1])
-    complet = borne_basse(d_par_jour, alpha, n_tirages, graine)
-    sans_meilleur = borne_basse(dict(tries[:-1]), alpha, n_tirages, graine)
-    sans_queue = borne_basse(dict(tries[:-n_queue]), alpha, n_tirages, graine)
+    complet = borne_basse(d_par_jour, longueur_bloc, alpha, n_tirages, graine)
+    sans_meilleur = borne_basse(dict(tries[:-1]), longueur_bloc, alpha, n_tirages, graine)
+    sans_queue = borne_basse(dict(tries[:-n_queue]), longueur_bloc, alpha, n_tirages, graine)
     return Robustesse(
         complet=complet,
         sans_meilleur=sans_meilleur,

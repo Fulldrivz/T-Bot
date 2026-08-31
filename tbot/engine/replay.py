@@ -75,9 +75,14 @@ def _faute_de_contrat(intent: Intent, pair_du_segment: str) -> str | None:
     return None
 
 
-def _decision_id(segment: Segment, pair: str, ts_ms: int) -> str:
-    """Identifiant unique d'une decision, porte par le segment qui l'a produite."""
-    return f"{segment.id}:{pair}:{ts_ms}"
+def _decision_id(segment: Segment, pair: str, ts_ms: int, run_id: str) -> str:
+    """Identifiant unique d'une decision, portant la variante par le run_id.
+
+    Sans le run_id, deux variantes du meme fold peuvent produire le meme
+    identifiant relatif au segment et a l'instant de decision, et la seconde
+    ecriture violerait l'index unique (run_id, decision_id[, action]).
+    """
+    return f"{run_id}|{segment.id}:{pair}:{ts_ms}"
 
 
 def _ouvrir(
@@ -88,10 +93,12 @@ def _ouvrir(
     Renvoie True si ouverte. prix_fill est fourni par l'appelant : cette
     fonction ne lit plus vue.now.close, qui serait un look-ahead d'une barre.
     """
-    decision_id = _decision_id(segment, intent.pair, vue.now.open_time_ms)
+    decision_id = _decision_id(segment, intent.pair, vue.now.open_time_ms, ctx["ledger"].run_id)
 
     faute = _faute_de_contrat(intent, segment.pair)
     if faute is not None:
+        # Un rejet n'engage rien : la ligne de journal precede toujours, sans risque
+        # de divergence puisqu'aucune ecriture de ledger ne peut la contredire.
         ctx["journal"].enregistrer(
             decision_id, intent.pair, vue.now.open_time_ms, ACTION_REJET, faute,
             {"prix": prix_fill},
@@ -113,12 +120,20 @@ def _ouvrir(
         )
         return False
 
+    # Ordre inverse de SP2 pour une entree ACCEPTEE : le ledger d'abord, le journal
+    # ensuite. Un rejet n'engage rien, donc journal-d'abord reste juste pour les deux
+    # rejets ci-dessus. Mais ici, un journal-d'abord suivi d'un echec de record_entry
+    # laissait une ligne "entry" fantome sans trade — une trace sans capital ET une
+    # divergence entre les deux sources, exactement le mode de divergence du systeme
+    # precedent. L'ordre ledger-d'abord peut laisser un trade sans trace si le journal
+    # echoue apres coup, mais jamais de ligne fantome : entre les deux incoherences,
+    # on garde celle qui ne fabrique rien.
+    ctx["ledger"].record_entry(
+        decision_id, intent.pair, qty, prix_fill, ctx["spread_bps"], vue.now.open_time_ms
+    )
     ctx["journal"].enregistrer(
         decision_id, intent.pair, vue.now.open_time_ms, ACTION_ENTREE, intent.raison,
         {"qty": qty, "prix": prix_fill},
-    )
-    ctx["ledger"].record_entry(
-        decision_id, intent.pair, qty, prix_fill, ctx["spread_bps"], vue.now.open_time_ms
     )
     ctx["ouverte"] = {
         "decision_id": decision_id,
@@ -166,14 +181,14 @@ def _traiter_barre(ctx: dict, segment: Segment, strategie: Strategy, vue: Bounde
         return
     if ctx["ouverte"] is not None or ctx["en_attente"] is not None:
         ctx["journal"].enregistrer(
-            _decision_id(segment, intent.pair, vue.now.open_time_ms),
+            _decision_id(segment, intent.pair, vue.now.open_time_ms, ctx["ledger"].run_id),
             intent.pair, vue.now.open_time_ms, ACTION_REJET,
             "position deja ouverte ou entree deja en attente",
         )
         return
     if i + 1 >= n:
         ctx["journal"].enregistrer(
-            _decision_id(segment, intent.pair, vue.now.open_time_ms),
+            _decision_id(segment, intent.pair, vue.now.open_time_ms, ctx["ledger"].run_id),
             intent.pair, vue.now.open_time_ms, ACTION_REJET,
             "aucune ouverture suivante disponible : intention non executable",
         )

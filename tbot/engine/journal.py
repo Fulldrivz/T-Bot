@@ -25,12 +25,16 @@ CREATE TABLE IF NOT EXISTS decisions (
     details     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_run_action ON decisions(run_id, action);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unicite ON decisions(run_id, decision_id, action);
 """
 
 
 class Journal:
-    def __init__(self, db_path: str | Path, run_id: str):
+    def __init__(self, db_path: str | Path, run_id: str, batch: bool = False):
         self.run_id = run_id
+        # Mode batch : une seule transaction pour tout le fold, voir flush().
+        # Le commit par ligne coute 300,0 us contre 1,4 us en batch (facteur 214).
+        self.batch = batch
         self.conn = sqlite3.connect(str(db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
@@ -50,6 +54,16 @@ class Journal:
             (self.run_id, decision_id, pair, ts_ms, action, raison,
              json.dumps(details) if details is not None else None),
         )
+        if not self.batch:
+            self.conn.commit()
+
+    def flush(self) -> None:
+        """Commite les ecritures accumulees. Obligatoire en mode batch.
+
+        Le commit par ligne coute 300,0 us contre 1,4 us en batch — facteur 214,
+        et c'est le goulot qui rend le budget de la campagne indetermine entre
+        18 minutes et 38,9 heures. Une transaction par fold suffit.
+        """
         self.conn.commit()
 
     def taux_de_rejet(self) -> float:

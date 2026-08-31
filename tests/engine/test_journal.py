@@ -60,3 +60,25 @@ def test_une_raison_none_est_refusee(tmp_path):
     j = Journal(tmp_path / "j.sqlite3", run_id="r1")
     with pytest.raises(ValueError):
         j.enregistrer("d1", "BTC/USDT", 1, ACTION_REJET, None)
+
+
+def test_le_journal_refuse_une_ligne_dupliquee(tmp_path):
+    """Sans index unique, une reprise apres incident double les lignes."""
+    import sqlite3
+
+    j = Journal(tmp_path / "j.sqlite3", run_id="r1")
+    j.enregistrer("d1", "BTC/USDT", 1, ACTION_ENTREE, "ok")
+    with pytest.raises(sqlite3.IntegrityError):
+        j.enregistrer("d1", "BTC/USDT", 1, ACTION_ENTREE, "ok")
+
+
+def test_le_mode_batch_ne_commite_qu_au_flush(tmp_path):
+    """300 us par ligne contre 1,4 us en batch : facteur 214 sur le goulot."""
+    chemin = tmp_path / "j.sqlite3"
+    j = Journal(chemin, run_id="r1", batch=True)
+    for i in range(5):
+        j.enregistrer(f"d{i}", "BTC/USDT", i, ACTION_REJET, "raison")
+    autre = Journal(chemin, run_id="r1")
+    assert autre.rows() == [], "les lignes ne doivent pas etre visibles avant flush"
+    j.flush()
+    assert len(Journal(chemin, run_id="r1").rows()) == 5

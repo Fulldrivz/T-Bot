@@ -388,7 +388,33 @@ def test_deux_segments_de_la_meme_paire_ne_collisionnent_pas_dans_un_meme_ledger
     ids = [r["decision_id"] for r in led.raw_rows()]
     assert len(ids) == 2
     assert len(set(ids)) == 2, f"collision de decision_id : {ids}"
-    assert ids[0].startswith(fold_a.id) and ids[1].startswith(fold_b.id)
+    # decision_id est desormais prefixe par le run_id ("{run_id}|{segment.id}:...") :
+    # le segment.id n'est donc plus en tete de chaine, mais reste present.
+    assert fold_a.id in ids[0] and fold_b.id in ids[1]
+
+
+def test_deux_variantes_du_meme_fold_ne_collisionnent_pas(tmp_path):
+    """Sans le run_id dans l'identifiant, la 2e variante leve IntegrityError.
+
+    Correction de spec : le run_id ne porte PAS la paire. Le S2.2 impose un
+    regime portefeuille (K positions simultanees toutes paires confondues) :
+    un portefeuille est un seul ledger par (fold, variante), sinon la
+    contrainte de K n'est pas applicable et open_notional reste incalculable.
+    Le format retenu est {fold}:{variante}:{spread} ; la paire vit dans la
+    colonne `pair` de chaque ligne du ledger, ou elle suffit.
+    """
+    seg = segment(20)
+    for variante in ("12h_v_2_1", "12h_v_3_3"):
+        led = Ledger(tmp_path / "l.sqlite3", run_id=f"0:{variante}:5",
+                     capital_base=1000.0, fee_bps=10.0)
+        jrn = Journal(tmp_path / "j.sqlite3", run_id=f"0:{variante}:5")
+        replay(seg, StrategieUneFois(), led, jrn)
+    total = sum(
+        len(Ledger(tmp_path / "l.sqlite3", run_id=f"0:{v}:5",
+                   capital_base=1000.0, fee_bps=10.0).raw_rows())
+        for v in ("12h_v_2_1", "12h_v_3_3")
+    )
+    assert total == 2
 
 
 def test_une_intention_sur_une_autre_paire_que_le_segment_est_refusee(tmp_path):

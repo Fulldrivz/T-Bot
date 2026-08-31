@@ -11,6 +11,7 @@ import pytest
 
 from scripts.telecharger_univers import (
     CONCURRENCE,
+    RateLimited,
     rendre_rapport,
     telecharger_paire,
     telecharger_univers,
@@ -185,4 +186,98 @@ def test_le_plafond_de_concurrence_reste_tres_en_dessous_du_budget_binance():
     requetes_par_minute = CONCURRENCE * 60
     assert requetes_par_minute * 2 <= 600, (
         f"CONCURRENCE={CONCURRENCE} consomme {requetes_par_minute * 2} unites/min"
+    )
+
+
+class ClientCassant(ClientFactice):
+    """Sert normalement, sauf pour les symboles qui doivent lever."""
+
+    def __init__(self, fin_ms: int, pannes: dict, page: int = 3):
+        super().__init__(fin_ms=fin_ms, page=page)
+        self.pannes = pannes
+        self.servis: list[str] = []
+
+    def get_klines(self, symbole, interval, start_ms, limit=1000):
+        self.servis.append(symbole)
+        if symbole in self.pannes:
+            raise self.pannes[symbole]
+        return super().get_klines(symbole, interval, start_ms, limit)
+
+
+def _fin():
+    return 6 * INTERVALLE_MS
+
+
+def test_une_panne_technique_est_distinguee_d_une_exclusion_legitime(tmp_path):
+    """Confondre les deux ferait passer une coupure reseau sur 60 paires pour
+    un succes assorti d'un rapport vide."""
+    store = KlineStore(tmp_path)
+    client = ClientCassant(_fin(), pannes={"BBBUSDT": ConnectionError("reseau coupe")})
+    resultats = telecharger_univers(
+        ["AAAUSDT", "BBBUSDT"], store, debut_ms=0,
+        fabrique_client=lambda: client, max_workers=1,
+        min_heures=0.0, min_jours=0,
+    )
+    par_symbole = {r.symbole: r for r in resultats}
+    assert par_symbole["BBBUSDT"].technique is True
+    assert par_symbole["AAAUSDT"].technique is False
+    assert par_symbole["AAAUSDT"].ligne is not None
+
+    rapport = rendre_rapport(resultats)
+    assert "## Echecs techniques (1)" in rapport
+    assert "reseau coupe" in rapport
+
+
+def test_une_exclusion_legitime_ne_va_pas_dans_les_echecs_techniques(tmp_path):
+    store = KlineStore(tmp_path)
+    client = ClientFactice(_fin())
+    resultats = telecharger_univers(
+        ["AAAUSDT"], store, debut_ms=0,
+        fabrique_client=lambda: client, max_workers=1,
+        min_heures=99999.0, min_jours=99999,
+    )
+    assert resultats[0].technique is False
+    rapport = rendre_rapport(resultats)
+    assert "## Paires ecartees (1)" in rapport
+    assert "Echecs techniques" not in rapport
+
+
+def test_un_rejet_de_debit_arrete_le_run_et_n_ecarte_aucune_paire(tmp_path):
+    """Continuer a emettre pendant un 429 fait escalader Binance vers un ban."""
+    store = KlineStore(tmp_path)
+    client = ClientCassant(_fin(), pannes={"AAAUSDT": RateLimited(429, 120.0)})
+    with pytest.raises(RateLimited):
+        telecharger_univers(
+            ["AAAUSDT", "BBBUSDT", "CCCUSDT"], store, debut_ms=0,
+            fabrique_client=lambda: client, max_workers=1,
+            min_heures=0.0, min_jours=0,
+        )
+
+
+def test_une_interruption_annule_les_taches_restantes(tmp_path):
+    """`shutdown(wait=True)` — le defaut — viderait la file entiere avant de
+    propager : sur un run de 3 h, un Ctrl-C rendrait la main a la fin."""
+    store = KlineStore(tmp_path)
+    demarrees: list[str] = []
+    verrou = threading.Lock()
+
+    class ClientLent(ClientFactice):
+        def get_klines(self, symbole, interval, start_ms, limit=1000):
+            with verrou:
+                demarrees.append(symbole)
+            if symbole == "AAAUSDT":
+                raise KeyboardInterrupt("ctrl-c")
+            time.sleep(0.05)
+            return super().get_klines(symbole, interval, start_ms, limit)
+
+    client = ClientLent(_fin())
+    univers = [f"{c}USDT" for c in ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF")]
+    with pytest.raises(KeyboardInterrupt):
+        telecharger_univers(
+            univers, store, debut_ms=0,
+            fabrique_client=lambda: client, max_workers=1,
+            min_heures=0.0, min_jours=0,
+        )
+    assert len(demarrees) < len(univers), (
+        f"toutes les paires ont demarre malgre l'interruption : {demarrees}"
     )

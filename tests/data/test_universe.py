@@ -198,3 +198,31 @@ def test_le_journal_compte_les_candidats_examines_et_ecartes():
     joint = " ".join(messages)
     assert "2 candidats examines" in joint
     assert "1 ecarte" in joint
+
+
+def test_une_ancre_absente_de_l_univers_eligible_est_une_anomalie():
+    """Sans ce garde-fou, l'univers se construisait silencieusement sans BTC.
+
+    249 symboles USDT sont en statut BREAK sur Binance : une ancre peut
+    disparaitre d'exchangeInfo. La spec 7.3 en fait un benchmark obligatoire,
+    donc son absence est une anomalie de l'exchange, pas un motif de continuer.
+    """
+    client = ClientKlines(
+        premieres={"ETHUSDT": 0, "AAAUSDT": 0},
+        symboles=["ETHUSDT", "AAAUSDT"],
+    )
+    with pytest.raises(ValueError, match="ancres absentes"):
+        selectionner_univers_avec_historique(
+            client, debut_ms=10_000, taille=2, journal=lambda *_: None
+        )
+
+
+def test_les_deux_ancres_presentes_ne_declenchent_rien():
+    client = ClientKlines(
+        premieres={"BTCUSDT": 0, "ETHUSDT": 0, "AAAUSDT": 0},
+        symboles=["BTCUSDT", "ETHUSDT", "AAAUSDT"],
+    )
+    univers = selectionner_univers_avec_historique(
+        client, debut_ms=10_000, taille=3, journal=lambda *_: None
+    )
+    assert "BTCUSDT" in univers and "ETHUSDT" in univers

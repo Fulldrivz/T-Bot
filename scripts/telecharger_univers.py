@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tbot.core.types import Candle  # noqa: E402
-from tbot.data.binance_client import BinanceClient  # noqa: E402
+from tbot.data.binance_client import BinanceClient, RateLimited  # noqa: E402
 from tbot.data.integrity import (  # noqa: E402
     DataQualityReport,
     UnusableData,
@@ -142,12 +142,20 @@ def telecharger_paire(client: BinanceClient, store: KlineStore, symbole: str, de
 
 @dataclass(frozen=True)
 class ResultatPaire:
-    """Issue d'une paire. Exactement un de `ligne` / `echec` est renseigne."""
+    """Issue d'une paire. Exactement un de `ligne` / `echec` est renseigne.
+
+    `technique` separe les deux natures d'echec. Une exclusion legitime
+    (historique insuffisant) est normale et attendue ; une panne technique
+    (reseau, integrite, parsing) est anormale et doit rendre le run non nul.
+    Les confondre ferait passer une coupure reseau sur 60 paires pour un
+    succes assorti d'un rapport vide.
+    """
 
     symbole: str
     pair: str
     ligne: str | None
     echec: str | None
+    technique: bool = False
 
 
 def _ligne_rapport(r: DataQualityReport) -> str:
@@ -205,16 +213,25 @@ class ClientsParThread:
 
 
 def _recolter(symbole: str, future) -> ResultatPaire:
-    """Un echec de paire est consigne dans le rapport, jamais avale ni fatal.
+    """Une panne de paire devient un ECHEC TECHNIQUE, jamais une exclusion.
 
-    `BaseException` (KeyboardInterrupt, SystemExit) n'est pas rattrapee : une
-    interruption doit arreter le run, pas devenir une ligne de rapport.
+    `RateLimited` n'est deliberement pas rattrapee : continuer a emettre
+    pendant un rejet de debit fait escalader Binance du 429 vers un
+    bannissement. `BaseException` (KeyboardInterrupt, SystemExit) ne l'est
+    pas davantage — une interruption arrete le run, elle ne devient pas une
+    ligne de rapport.
     """
     try:
         return future.result()
+    except RateLimited:
+        raise
     except Exception as erreur:
         return ResultatPaire(
-            symbole, _nom_paire(symbole), None, f"{type(erreur).__name__}: {erreur}"
+            symbole,
+            _nom_paire(symbole),
+            None,
+            f"{type(erreur).__name__}: {erreur}",
+            technique=True,
         )
 
 
@@ -247,26 +264,43 @@ def telecharger_univers(
         )
 
     resultats: list[ResultatPaire] = []
-    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="klines") as executeur:
+    executeur = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="klines")
+    try:
         futures = [executeur.submit(travail, symbole) for symbole in univers]
         for symbole, future in zip(univers, futures, strict=True):
             resultats.append(_recolter(symbole, future))
             if sur_resultat is not None:
                 sur_resultat(resultats)
+    except BaseException:
+        # Le gestionnaire de contexte appellerait `shutdown(wait=True)`, qui
+        # vide la file entiere avant de propager : sur un run de 3 h, un Ctrl-C
+        # a la 10e minute ne rendrait la main qu'a la fin.
+        executeur.shutdown(wait=False, cancel_futures=True)
+        raise
+    executeur.shutdown(wait=True)
     return resultats
 
 
-def _section_ecartees(ecartees: list[str]) -> list[str]:
-    if not ecartees:
+def _section(titre: str, entrees: list[str]) -> list[str]:
+    if not entrees:
         return []
-    return ["", f"## Paires ecartees ({len(ecartees)})", ""] + ecartees
+    return ["", f"## {titre} ({len(entrees)})", ""] + entrees
 
 
 def rendre_rapport(resultats: list[ResultatPaire]) -> str:
+    """Deux sections distinctes : une exclusion normale ne se lit pas comme une panne."""
     lignes = list(ENTETE_RAPPORT)
-    ecartees = [f"- {r.pair} : {r.echec}" for r in resultats if r.ligne is None]
+    ecartees = [
+        f"- {r.pair} : {r.echec}" for r in resultats if r.ligne is None and not r.technique
+    ]
+    pannes = [f"- {r.pair} : {r.echec}" for r in resultats if r.technique]
     lignes += [r.ligne for r in resultats if r.ligne is not None]
-    return "\n".join(lignes + _section_ecartees(ecartees)) + "\n"
+    corps = (
+        lignes
+        + _section("Paires ecartees", ecartees)
+        + _section("Echecs techniques", pannes)
+    )
+    return "\n".join(corps) + "\n"
 
 
 def _univers_prefiltre(client: BinanceClient) -> list[str]:
@@ -301,11 +335,14 @@ def main() -> int:
     resultats = telecharger_univers(univers, store, debut_ms, sur_resultat=sur_resultat)
     rapport.write_text(rendre_rapport(resultats))
     retenues = sum(1 for r in resultats if r.ligne is not None)
+    pannes = sum(1 for r in resultats if r.technique)
     print(
         f"\nRapport ecrit: {rapport} — {retenues} paires retenues, "
-        f"{len(resultats) - retenues} ecartees"
+        f"{len(resultats) - retenues - pannes} ecartees, {pannes} echecs techniques"
     )
-    return 0
+    # Code non nul des que l'univers demande n'est pas integralement livre :
+    # un rapport partiel ne doit jamais se lire comme un succes.
+    return 1 if pannes or retenues < len(univers) else 0
 
 
 if __name__ == "__main__":

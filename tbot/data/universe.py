@@ -123,6 +123,13 @@ def selectionner_univers_avec_historique(
     `taille` paires eligibles sont reunies.
     """
     eligibles = _candidats_eligibles(client)
+    absentes = [a for a in ANCRES if a not in eligibles]
+    if absentes:
+        raise ValueError(
+            f"ancres absentes de l'univers eligible : {absentes}. BTC et ETH sont les "
+            "benchmarks obligatoires (spec 7.3) ; leur absence est une anomalie de "
+            "l'exchange, pas un motif de construire l'univers sans elles."
+        )
     retenus = _ancres_obligatoires(eligibles, taille)
     _verifier_ancres(client, retenus, debut_ms)
 

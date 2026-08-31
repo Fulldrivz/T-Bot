@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from tbot.data.binance_client import BinanceClient, ParseRejected, RateLimited
+from tbot.data.binance_client import (
+    TENTATIVES_MAX,
+    BinanceClient,
+    ParseRejected,
+    RateLimited,
+)
 from tbot.data.debit import LIMITEUR_PARTAGE, POIDS_EXCHANGE_INFO, POIDS_KLINES
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "klines_btcusdt_1m.json"
@@ -302,3 +307,76 @@ def test_un_client_sans_limiteur_explicite_rejoint_le_limiteur_partage():
     """Le budget se compte par IP : le defaut doit etre partage, pas prive."""
     assert BinanceClient().limiteur is LIMITEUR_PARTAGE
     assert BinanceClient().limiteur is BinanceClient().limiteur
+
+
+def _brancher_sequence(monkeypatch, sequence):
+    """Sert les elements l'un apres l'autre : exception levee, callable appele."""
+    restants = list(sequence)
+    tentatives: list[str] = []
+
+    def faux_urlopen(requete, **kwargs):
+        tentatives.append(requete.full_url)
+        element = restants.pop(0)
+        if isinstance(element, BaseException):
+            raise element
+        return element()
+
+    monkeypatch.setattr("urllib.request.urlopen", faux_urlopen)
+    return tentatives
+
+
+def _reponse_klines():
+    corps = json.dumps([[1, "1.0", "2.0", "0.5", "1.5", "10", 2, "0", 1, "0", "0", "0"]])
+    return lambda: ReponseFactice(corps.encode())
+
+
+def test_une_coupure_de_connexion_est_reprise_et_comptee(monkeypatch):
+    """Le defaut mesure en production : 11 paires tentees, 11 mortes sur
+    'Connection reset by peer' apres 20 a 400 requetes, zero paire terminee.
+    Une paire demande ~1000 requetes : sans reprise, aucune ne peut aboutir."""
+    client = BinanceClient(pause_s=0.0, backoff_initial_s=0.0)
+    tentatives = _brancher_sequence(
+        monkeypatch,
+        [
+            ConnectionResetError(54, "Connection reset by peer"),
+            ConnectionResetError(54, "Connection reset by peer"),
+            _reponse_klines(),
+        ],
+    )
+    bougies = client.get_klines("BTCUSDT", "1m", 0)
+    assert len(bougies) == 1
+    assert len(tentatives) == 3
+    assert client.reprises["ConnectionResetError"] == 2
+
+
+def test_une_coupure_persistante_finit_par_lever(monkeypatch):
+    client = BinanceClient(pause_s=0.0, backoff_initial_s=0.0)
+    tentatives = _brancher_sequence(
+        monkeypatch, [ConnectionResetError(54, "reset")] * TENTATIVES_MAX
+    )
+    with pytest.raises(ConnectionResetError):
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert len(tentatives) == TENTATIVES_MAX
+    assert client.reprises["ConnectionResetError"] == TENTATIVES_MAX
+
+
+def test_un_rejet_de_debit_n_est_jamais_repris(monkeypatch):
+    """Reessayer pendant un 429 est exactement ce qui fait escalader vers un ban."""
+    client = BinanceClient(pause_s=0.0, backoff_initial_s=0.0)
+    tentatives = _brancher_sequence(
+        monkeypatch, [_erreur_http(429, {"Retry-After": "120"})]
+    )
+    with pytest.raises(RateLimited):
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert len(tentatives) == 1, "une seule tentative : un ban ne se retente pas"
+    assert client.reprises == {}
+
+
+def test_une_erreur_http_serveur_n_est_pas_reprise(monkeypatch):
+    """Un 5xx signifie que Binance deleste : le marteler aggrave."""
+    client = BinanceClient(pause_s=0.0, backoff_initial_s=0.0)
+    tentatives = _brancher_sequence(monkeypatch, [_erreur_http(500)])
+    with pytest.raises(urllib.error.HTTPError):
+        client.get_klines("BTCUSDT", "1m", 0)
+    assert len(tentatives) == 1
+    assert client.reprises == {}

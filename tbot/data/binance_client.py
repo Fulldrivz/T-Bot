@@ -5,6 +5,7 @@ choisi : 100% des messages jetes a un `return` sans exception, donc
 `connected = True` pendant 41 jours.
 """
 
+import http.client
 import json
 import ssl
 import time
@@ -42,6 +43,23 @@ class ParseRejected(Exception):
     """Un payload n'a pas pu etre parse. Jamais avale silencieusement."""
 
 
+ERREURS_TRANSITOIRES = (
+    urllib.error.URLError,
+    ConnectionError,
+    TimeoutError,
+    http.client.HTTPException,
+)
+"""Pannes reseau passageres. Une paire demande ~1000 requetes sequentielles ;
+sans reprise, un seul reset TCP la tue entierement. Mesure sur un run reel :
+11 paires tentees, 11 mortes sur `Connection reset by peer` apres 20 a 400
+requetes reussies, zero paire terminee."""
+
+TENTATIVES_MAX = 5
+BACKOFF_INITIAL_S = 0.5
+"""Attente doublee a chaque reprise : 0,5 / 1 / 2 / 4 s, soit 7,5 s au pire
+avant d'abandonner une requete."""
+
+
 class RateLimited(Exception):
     """Binance a refuse la requete pour depassement de debit (429) ou bannissement (418).
 
@@ -69,6 +87,7 @@ class BinanceClient:
         self,
         base_url: str = "https://api.binance.com",
         pause_s: float = 0.12,
+        backoff_initial_s: float = BACKOFF_INITIAL_S,
         limiteur=None,
     ):
         self.base_url = base_url.rstrip("/")
@@ -77,6 +96,10 @@ class BinanceClient:
         """Limiteur de poids. Partage par defaut : le budget se compte par IP."""
         self.ssl_context = ssl.create_default_context(cafile=certifi.where())
         self.rejets: dict[str, int] = {}
+        self.backoff_initial_s = backoff_initial_s
+        self.reprises: dict[str, int] = {}
+        """Reprises reseau par motif. Seule trace qu'un flux a du etre repris :
+        la jeter rendrait invisible une degradation progressive du reseau."""
         self.poids_utilise: int | None = None
         """Dernier X-MBX-USED-WEIGHT-1M lu. None tant qu'aucune reponse n'en porte."""
 
@@ -154,13 +177,48 @@ class BinanceClient:
         le chemin d'erreur, exactement quand elle est indispensable (30 appels en
         erreur passaient en 0,030 s, soit 986 req/s contre un plafond de 8,3).
         """
-        self.limiteur.reserver(poids)
         url = f"{self.base_url}{chemin}"
         if params:
             # urlencode, jamais une concatenation : '币安人生USDT' existe en statut
             # TRADING sur exchangeInfo et faisait planter la requete sur
             # UnicodeEncodeError avant d'atteindre le reseau.
             url = f"{url}?{urllib.parse.urlencode(params)}"
+
+        for tentative in range(1, TENTATIVES_MAX + 1):
+            self.limiteur.reserver(poids)
+            try:
+                return self._emettre(url)
+            except RateLimited:
+                # Jamais de reprise sur un rejet de debit : reessayer, c'est
+                # exactement ce qui fait escalader Binance vers un bannissement.
+                raise
+            except urllib.error.HTTPError:
+                # Aucune reprise sur une reponse HTTP : un 4xx est une faute de
+                # requete, et un 5xx signifie que Binance deleste — le marteler
+                # aggrave. Seules les pannes de CONNEXION sont reprises.
+                raise
+            except ERREURS_TRANSITOIRES as erreur:
+                if not self._reprendre(type(erreur).__name__, tentative):
+                    raise
+            finally:
+                time.sleep(self.pause_s)
+        raise AssertionError("boucle de reprise sortie sans resultat ni exception")
+
+    def _reprendre(self, motif: str, tentative: int) -> bool:
+        """Compte la reprise sous un motif nomme et attend. Faux si epuise.
+
+        Le controle est rendu a l'appelant plutot qu'un `raise` nu : celui-ci
+        fonctionne depuis une fonction appelee dans un `except`, mais dependre
+        de l'etat d'exception implicite rend le chemin d'erreur illisible.
+        """
+        self.reprises[motif] = self.reprises.get(motif, 0) + 1
+        if tentative >= TENTATIVES_MAX:
+            return False
+        time.sleep(self.backoff_initial_s * (2 ** (tentative - 1)))
+        return True
+
+    def _emettre(self, url: str):
+        """Une tentative unique. La conversion 429/418 -> RateLimited vit ici."""
         requete = urllib.request.Request(url, headers={"User-Agent": "tbot/0.1"})
         try:
             with urllib.request.urlopen(
@@ -175,8 +233,6 @@ class BinanceClient:
             if erreur.code in CODES_REJET_DEBIT:
                 raise RateLimited(erreur.code, self._retry_after(erreur.headers)) from erreur
             raise
-        finally:
-            time.sleep(self.pause_s)
 
     def get_klines(
         self, symbol: str, interval: str, start_ms: int, limit: int = 1000

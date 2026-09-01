@@ -10,8 +10,15 @@ est truquee des le depart :
 - `buy_and_hold` est REBALANCE (sinon il derive vers la concentration sur les
   gagnants et cesse d'etre equipondere) et paie les memes couts que la
   strategie via `round_trip_cost` : le seul endroit du systeme qui en calcule un.
+  Chaque transaction reelle (entree, sortie, jambe d'un rebalancement) ne paie
+  qu'UNE jambe, `round_trip_cost(N) / 2` : cette division est licite car
+  `round_trip_cost(N)/2 == N*fee/1e4 + N*spread/2e4`, exactement les frais
+  pleins de cette jambe plus la moitie du spread. Facturer l'aller-retour
+  complet a la fois a l'entree et a la sortie surfacturerait le B&H, donc
+  affaiblirait la barre que la strategie doit franchir — un biais dans le
+  MAUVAIS sens, puisque c'est cette barre qui garde l'argent reel.
 - `long_aleatoire` sort par les memes barrieres que la strategie et paie son
-  PnL via `pnl_net` : le seul endroit qui en calcule un.
+  PnL via `pnl_net` (de vrais allers-retours) : le seul endroit qui en calcule un.
 - Aucune des quatre ne passe par `position_size` : elles deploient 100 % du
   capital, la comparaison avec une strategie plafonnee se normalise en
   pourcentage du notionnel des deux cotes, pas au niveau de ces courbes.
@@ -75,7 +82,9 @@ def _rebalancer(
         cible = poids * mtm_total
         volume = abs(cible - valeur_actuelle)
         if volume > 0:
-            cout += round_trip_cost(volume, spread_bps, fee_bps)
+            # Un rebalancement vend le surpondere et achete le sous-pondere :
+            # chaque paire n'echange qu'UNE jambe, pas un aller-retour.
+            cout += round_trip_cost(volume, spread_bps, fee_bps) / 2
         qty[paire] = cible / prix
     return cout
 
@@ -87,12 +96,15 @@ def buy_and_hold(
     spread_bps: float,
     rebalance_jours: int = 30,
 ) -> Courbe:
-    """Equiponderation a l'entree, rebalancee, couts factures des deux cotes.
+    """Equiponderation a l'entree, rebalancee, une jambe payee par transaction.
 
-    Le cout d'aller-retour est facture une fois a l'entree et une fois a la
-    sortie (liquidation implicite en fin de fenetre), via `round_trip_cost` -
-    le seul endroit du systeme qui calcule un cout. Chaque rebalancement
-    facture le volume effectivement echange pour revenir a l'equiponderation.
+    Une jambe (`round_trip_cost(N) / 2`) est facturee a l'entree, une jambe a
+    la sortie (liquidation implicite en fin de fenetre), et une jambe par
+    volume rebalance — jamais un aller-retour complet a chaque bout, ce qui
+    doublerait le cout reel d'une detention et affaiblirait a tort la barre
+    que la strategie doit franchir. `round_trip_cost` reste le seul endroit
+    du systeme qui calcule un cout ; la division par deux est la decomposition
+    lineaire exacte d'une jambe, pas une reimplementation.
     Aucun appel a `position_size` : 100 % du capital est deploye.
     """
     paires = sorted(prix_par_paire)
@@ -102,7 +114,8 @@ def buy_and_hold(
     poids = 1.0 / len(paires)
     entree = jours[0]
     qty = {p: poids / prix_par_paire[p][entree] for p in paires}
-    cout_cumule = sum(round_trip_cost(poids, spread_bps, fee_bps) for _ in paires)
+    # Une jambe par paire a l'entree (achat) : voir le docstring du module.
+    cout_cumule = sum(round_trip_cost(poids, spread_bps, fee_bps) / 2 for _ in paires)
 
     equity: dict[int, float] = {}
     for i, jour in enumerate(jours):
@@ -114,8 +127,10 @@ def buy_and_hold(
         equity[jour] = mtm - cout_cumule
 
     dernier = jours[-1]
+    # Une jambe par paire a la sortie (liquidation implicite) : idem.
     cout_sortie = sum(
-        round_trip_cost(qty[p] * prix_par_paire[p][dernier], spread_bps, fee_bps) for p in paires
+        round_trip_cost(qty[p] * prix_par_paire[p][dernier], spread_bps, fee_bps) / 2
+        for p in paires
     )
     equity[dernier] -= cout_sortie
     return Courbe("buy_and_hold", equity)

@@ -1,0 +1,517 @@
+"""Tests du lanceur : les gardes qui rendent les regles contraignantes.
+
+Aucune campagne reelle ici. Les marches sont synthetiques et seedes, les
+bougies sont JOURNALIERES (le lanceur ne suppose aucun pas de temps : il
+agrege ce que le magasin porte), et les grilles sont factices, dans `tmp_path`.
+La vraie `data/grille_gelee.json` n'existe pas encore — le gel est un geste
+humain — et aucun test ne doit dependre de son existence.
+"""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from scripts.lancer_campagne import (
+    ALPHA_PLANCHER,
+    BASELINES,
+    charger_grille,
+    code_de_sortie,
+    consigner_verdict,
+    declaration_ex_ante,
+    empreinte_donnees,
+    lancer,
+    longueur_bloc_jours,
+    mesures_de_grille,
+    porte_complete,
+    series_journalieres,
+    sha_git_courant,
+    verifier_avant_run,
+)
+from tbot.core.types import Candle
+from tbot.data.klines import KlineStore
+from tbot.engine.barrieres import Barrieres
+from tbot.engine.replay import Intent
+from tbot.validation.bootstrap import PuissanceInsuffisante
+from tbot.validation.folds import JOUR_MS, Fold
+from tbot.validation.registre import Registre, hash_grille
+
+BARRIERES = Barrieres(2.0, 1.0)
+TRAIN_J, EMBARGO_J, TEST_J = 130, 2, 60
+"""130 jours de train : `_volatilite_horaire_pct` echantillonne une bougie sur
+60 et en exige trois, sinon la paire n'est pas classable et l'univers du fold
+est vide."""
+
+
+def bougies_journalieres(n: int, graine: int, prix_initial: float = 100.0) -> list[Candle]:
+    """Marche geometrique seede, une bougie par jour, prix strictement positifs."""
+    rng = np.random.default_rng(graine)
+    cloture = prix_initial * np.exp(np.cumsum(rng.normal(0.0, 0.012, n)))
+    ouverture = np.concatenate(([prix_initial], cloture[:-1]))
+    haut = np.maximum(ouverture, cloture) * 1.008
+    bas = np.minimum(ouverture, cloture) * 0.992
+    return [
+        Candle(i * JOUR_MS, float(ouverture[i]), float(haut[i]),
+               float(bas[i]), float(cloture[i]), 1000.0 + graine)
+        for i in range(n)
+    ]
+
+
+def preparer_marche(racine: Path, paires: int, n_jours: int) -> Path:
+    """BTC/USDT toujours presente : c'est le seuil economique de la porte."""
+    magasin = Path(racine) / "klines"
+    store = KlineStore(magasin)
+    store.ecrire("BTC/USDT", bougies_journalieres(n_jours, 1))
+    for k in range(paires - 1):
+        store.ecrire(f"P{k:02d}/USDT", bougies_journalieres(n_jours, k + 2))
+    return magasin
+
+
+def folds_de_test(n: int = 2) -> list[Fold]:
+    folds = []
+    for k in range(n):
+        train_debut = k * 20 * JOUR_MS
+        train_fin = train_debut + TRAIN_J * JOUR_MS
+        test_debut = train_fin + EMBARGO_J * JOUR_MS
+        folds.append(Fold(k, train_debut, train_fin, test_debut, test_debut + TEST_J * JOUR_MS))
+    return folds
+
+
+def grille_factice(n: int = 2) -> dict:
+    variantes = [
+        {"nom": f"12h-tp{2 + i}-2c1", "horizon_ms": 12 * 3600_000,
+         "tp_pct": 2.0 + i, "sl_pct": 1.0 + i / 2.0}
+        for i in range(n)
+    ]
+    return {"variantes": variantes, "hash_grille": hash_grille(variantes)}
+
+
+def mesures_factices(grille: dict) -> list[dict]:
+    return [{"nom": v["nom"], "sigma": 1.375, "n": 5000} for v in grille["variantes"]]
+
+
+class StrategieRythmee:
+    """Emet une intention une interrogation sur trois. Assez de trades pour que
+    `long_aleatoire` ait un `n_trades`, pas assez pour saturer chaque pas."""
+
+    def __init__(self, periode: int = 3) -> None:
+        self.periode = periode
+        self._pas = 0
+
+    def reset(self) -> None:
+        self._pas = 0
+
+    def decider(self, vue) -> Intent | None:
+        self._pas += 1
+        if self._pas % self.periode:
+            return None
+        return Intent(vue.pair, BARRIERES, "test : rythmee")
+
+
+def serie(valeurs: list[float], depart: int = 0) -> dict[int, float]:
+    return {(depart + i) * JOUR_MS: v for i, v in enumerate(valeurs)}
+
+
+def excedents_gagnants(n: int = 60) -> dict[str, dict[int, float]]:
+    """Quatre excedents journaliers constants et positifs : la porte s'ouvre."""
+    return {nom: serie([0.001] * n) for nom in BASELINES}
+
+
+# --------------------------------------------------------------------------
+# Les quatre tests du brief, verbatim.
+# --------------------------------------------------------------------------
+
+
+def test_le_lanceur_refuse_une_grille_hors_registre(tmp_path):
+    """Sans cette verification, « la grille est gelee » n'est qu'une intention."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer("hash_gele", 0.025, "en cours", "sha", "d")
+    with pytest.raises(ValueError, match="grille"):
+        verifier_avant_run(registre, hash_execute="autre_hash")
+
+
+def test_la_declaration_ex_ante_marque_les_variantes_sous_puissantes():
+    """Une variante dont la porte statistique depasse la porte economique
+    ne doit jamais voir son echec lu comme une absence d'edge."""
+    lignes = declaration_ex_ante(
+        variantes=[{"nom": "12h_2:1", "sigma": 1.375, "n": 100},
+                   {"nom": "1h_2:1", "sigma": 0.914, "n": 5000}],
+        alpha=0.00833, edge_economique=0.412,
+    )
+    par_nom = {l["nom"]: l for l in lignes}  # noqa: E741 — test du brief, verbatim
+    assert par_nom["12h_2:1"]["sous_puissante"] is True
+    assert par_nom["1h_2:1"]["sous_puissante"] is False
+
+
+def test_le_verdict_zero_sur_n_est_final(tmp_path):
+    """Trois continuations legitimes, et trois seulement. Aucune 9e variante."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    consigner_verdict(registre, hash_grille="h", alpha=0.025, retenues={},
+                      sha_git="sha", hash_donnees="d")
+    derniere = registre.campagnes()[-1]
+    assert derniere["verdict"].startswith("0/")
+
+
+def test_le_budget_alpha_decroit_apres_une_campagne(tmp_path):
+    registre = Registre(tmp_path / "registre.jsonl")
+    avant = registre.alpha_disponible()
+    consigner_verdict(registre, "h", avant, {}, "sha", "d")
+    assert registre.alpha_disponible() < avant
+
+
+# --------------------------------------------------------------------------
+# Les gardes : grille absente, grille retouchee, registre vide, budget epuise.
+# --------------------------------------------------------------------------
+
+
+def test_une_grille_absente_refuse_le_run(tmp_path):
+    """Le gel est un geste humain : tant qu'il n'a pas eu lieu, rien ne tourne."""
+    with pytest.raises(FileNotFoundError, match="gelee"):
+        charger_grille(tmp_path / "grille_gelee.json")
+
+
+def test_une_grille_retouchee_ne_passe_pas_son_propre_hash(tmp_path):
+    """Editer le JSON a la main sans recalculer le hash est le contournement
+    le plus simple : il doit etre le premier refuse."""
+    grille = grille_factice()
+    grille["variantes"][0]["tp_pct"] = 99.0
+    chemin = tmp_path / "grille_gelee.json"
+    chemin.write_text(json.dumps(grille))
+    with pytest.raises(ValueError, match="hash"):
+        charger_grille(chemin)
+
+
+def test_une_grille_gelee_intacte_se_charge(tmp_path):
+    grille = grille_factice()
+    chemin = tmp_path / "grille_gelee.json"
+    chemin.write_text(json.dumps(grille))
+    assert charger_grille(chemin)["hash_grille"] == grille["hash_grille"]
+
+
+def test_un_registre_vide_refuse_le_run(tmp_path):
+    """Aucune declaration de grille : il n'y a rien contre quoi verifier."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    with pytest.raises(ValueError):
+        verifier_avant_run(registre, "un_hash")
+
+
+def test_le_budget_epuise_refuse_le_run(tmp_path):
+    """Trois campagnes, et trois seulement : la quatrieme n'est pas une campagne
+    moins puissante, c'est une variante de plus sur les memes donnees."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer("h", 0.0, "grille gelee", "sha", "d")
+    for _ in range(3):
+        alpha = verifier_avant_run(registre, "h")
+        assert alpha >= ALPHA_PLANCHER
+        consigner_verdict(registre, "h", alpha, {"v": False}, "sha", "d")
+    with pytest.raises(ValueError, match="budget"):
+        verifier_avant_run(registre, "h")
+
+
+def test_le_budget_disponible_est_celui_du_registre(tmp_path):
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer("h", 0.0, "grille gelee", "sha", "d")
+    assert verifier_avant_run(registre, "h") == registre.alpha_disponible()
+
+
+# --------------------------------------------------------------------------
+# La declaration ex ante.
+# --------------------------------------------------------------------------
+
+
+def test_la_declaration_rend_l_effet_detectable_en_regard_de_l_edge_requis():
+    ligne = declaration_ex_ante(
+        [{"nom": "v", "sigma": 1.0, "n": 400}], alpha=0.00625, edge_economique=0.5
+    )[0]
+    assert ligne["edge_economique"] == 0.5
+    assert 0.0 < ligne["edge_minimal_detectable"] < 0.5
+    assert ligne["sous_puissante"] is False
+
+
+def test_la_declaration_refuse_une_grille_vide():
+    with pytest.raises(ValueError, match="aucune variante"):
+        declaration_ex_ante([], alpha=0.00625, edge_economique=0.5)
+
+
+def test_une_variante_sans_mesure_leve_plutot_que_de_supposer_un_sigma():
+    with pytest.raises(KeyError):
+        declaration_ex_ante([{"nom": "v", "n": 400}], alpha=0.00625, edge_economique=0.5)
+
+
+def test_les_mesures_absentes_de_la_grille_levent():
+    """Sans sigma ni n, la declaration ex ante ne s'imprime pas — et c'est elle
+    qui dit AVANT le run laquelle des variantes est sous-puissante."""
+    with pytest.raises(ValueError, match="mesure"):
+        mesures_de_grille(grille_factice())
+
+
+def test_les_mesures_doivent_couvrir_toutes_les_variantes():
+    grille = grille_factice(2)
+    grille["mesures"] = [{"nom": grille["variantes"][0]["nom"], "sigma": 1.0, "n": 10}]
+    with pytest.raises(ValueError, match="mesures"):
+        mesures_de_grille(grille)
+
+
+def test_les_mesures_completes_sont_rendues():
+    grille = grille_factice(2)
+    grille["mesures"] = mesures_factices(grille)
+    assert len(mesures_de_grille(grille)) == 2
+
+
+# --------------------------------------------------------------------------
+# La porte complete (etape 7).
+# --------------------------------------------------------------------------
+
+
+def test_la_porte_s_ouvre_quand_les_quatre_baselines_sont_battues():
+    resultat = porte_complete(
+        excedents_gagnants(), rendement_net=0.01, alpha=0.00625,
+        longueur_bloc=2, n_tirages=200,
+    )
+    assert resultat["passe"] is True
+    assert resultat["echecs"] == []
+
+
+def test_une_seule_baseline_non_battue_ferme_la_porte():
+    """Conjonction : le test intersection-union n'accorde aucune moyenne."""
+    excedents = excedents_gagnants()
+    excedents["cash"] = serie([-0.001] * 60)
+    resultat = porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+    assert resultat["passe"] is False
+    assert resultat["echecs"] == ["excedent_cash"]
+
+
+def test_chaque_condition_qui_echoue_est_nommee():
+    """Jamais un booleen agrege muet : on doit savoir CE QUI a echoue."""
+    excedents = excedents_gagnants()
+    excedents["cash"] = serie([-0.001] * 60)
+    excedents["buy_and_hold"] = serie([-0.001] * 60)
+    resultat = porte_complete(excedents, -0.02, 0.00625, 2, n_tirages=200)
+    assert resultat["echecs"] == [
+        "excedent_buy_and_hold", "excedent_cash", "rendement_absolu_net"
+    ]
+
+
+def test_un_rendement_absolu_negatif_ferme_la_porte():
+    """Un bot a -10 % bat un buy-and-hold a -78 % : la porte exige aussi le zero."""
+    resultat = porte_complete(excedents_gagnants(), -0.10, 0.00625, 2, n_tirages=200)
+    assert resultat["passe"] is False
+    assert "rendement_absolu_net" in resultat["echecs"]
+
+
+def test_le_seuil_economique_btc_est_affiche_et_declare_non_teste():
+    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2, n_tirages=200)
+    assert resultat["seuil_economique_btc"] == pytest.approx(0.001 * 60)
+    assert resultat["seuil_economique_btc_teste"] is False
+
+
+def test_le_seuil_economique_btc_ne_bloque_jamais():
+    """Point-estime declare non teste : il s'affiche, il ne ferme pas la porte.
+    Seule la borne basse contre BTC est opposable."""
+    excedents = excedents_gagnants()
+    excedents["buy_and_hold_btc"] = serie([-0.001] * 60)
+    resultat = porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+    assert resultat["seuil_economique_btc"] < 0
+    assert "seuil_economique_btc" not in resultat["echecs"]
+    assert resultat["echecs"] == ["excedent_buy_and_hold_btc"]
+
+
+def test_la_porte_refuse_une_baseline_manquante():
+    """Une baseline absente affaiblirait la conjonction en silence."""
+    excedents = excedents_gagnants()
+    del excedents["long_aleatoire"]
+    with pytest.raises(ValueError, match="long_aleatoire"):
+        porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+
+
+def test_la_porte_leve_plutot_que_de_conclure_sur_une_serie_sous_puissante():
+    """L'echec statistique d'une serie trop dependante n'est PAS une absence
+    d'edge : il doit remonter comme tel, jamais comme un refus ordinaire."""
+    excedents = excedents_gagnants(40)
+    excedents["cash"] = serie([i * 0.001 for i in range(40)])
+    with pytest.raises(PuissanceInsuffisante):
+        porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+
+
+# --------------------------------------------------------------------------
+# Le verdict consigne, et le code de sortie.
+# --------------------------------------------------------------------------
+
+
+def test_le_verdict_compte_les_retenues_sur_le_total(tmp_path):
+    registre = Registre(tmp_path / "registre.jsonl")
+    consigner_verdict(registre, "h", 0.025, {"a": True, "b": False, "c": False}, "sha", "d")
+    assert registre.campagnes()[-1]["verdict"].startswith("1/3")
+
+
+def test_le_verdict_nomme_les_variantes_sous_puissantes(tmp_path):
+    """Marquee, jamais retiree : retirer reviendrait a modifier la grille gelee."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    consigner_verdict(registre, "h", 0.025, {"a": False, "b": False}, "sha", "d",
+                      sous_puissantes=["b"])
+    verdict = registre.campagnes()[-1]["verdict"]
+    assert verdict.startswith("0/2")
+    assert "sous-puissante" in verdict
+    assert "b" in verdict
+
+
+def test_le_verdict_consigne_porte_le_sha_git_et_le_hash_de_donnees(tmp_path):
+    registre = Registre(tmp_path / "registre.jsonl")
+    consigner_verdict(registre, "hg", 0.0125, {"a": False}, "abc123", "def456")
+    ligne = registre.campagnes()[-1]
+    assert (ligne["sha_git"], ligne["hash_donnees"], ligne["hash_grille"]) == (
+        "abc123", "def456", "hg"
+    )
+    assert ligne["alpha_consomme"] == 0.0125
+
+
+def test_le_verdict_est_append_only(tmp_path):
+    """Immuable : une seconde campagne ajoute une ligne, elle n'en corrige aucune."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    consigner_verdict(registre, "h", 0.025, {"a": False}, "sha", "d")
+    consigner_verdict(registre, "h", 0.0125, {"a": True}, "sha", "d")
+    verdicts = [c["verdict"] for c in registre.campagnes()]
+    assert [v[:3] for v in verdicts] == ["0/1", "1/1"]
+
+
+def test_le_code_de_sortie_est_nul_quand_une_variante_est_retenue():
+    assert code_de_sortie({"a": True, "b": False}) == 0
+
+
+def test_le_code_de_sortie_est_non_nul_sur_un_verdict_zero_sur_n():
+    """« 0 sur N » est un resultat honnete — et un echec pour l'appelant."""
+    assert code_de_sortie({"a": False, "b": False}) != 0
+
+
+def test_le_code_de_sortie_est_non_nul_sans_aucune_variante():
+    assert code_de_sortie({}) != 0
+
+
+# --------------------------------------------------------------------------
+# Les series journalieres et l'empreinte des donnees.
+# --------------------------------------------------------------------------
+
+
+def test_les_series_journalieres_agregent_une_bougie_par_jour(tmp_path):
+    racine = preparer_marche(tmp_path, paires=2, n_jours=20)
+    fold = Fold(0, 0, 5 * JOUR_MS, 6 * JOUR_MS, 16 * JOUR_MS)
+    prix, bougies = series_journalieres(racine, ["BTC/USDT", "P00/USDT"], fold)
+    assert sorted(prix) == ["BTC/USDT", "P00/USDT"]
+    assert len(prix["BTC/USDT"]) == 10
+    assert set(bougies["BTC/USDT"]) == set(prix["BTC/USDT"])
+
+
+def test_une_paire_incomplete_est_ecartee_plutot_que_completee(tmp_path):
+    """Un jour sans bougie n'est pas un prix a inventer : la paire sort du
+    benchmark, et l'ecart est declare."""
+    magasin = tmp_path / "klines"
+    store = KlineStore(magasin)
+    store.ecrire("BTC/USDT", bougies_journalieres(20, 1))
+    trouees = [b for b in bougies_journalieres(20, 2) if b.open_time_ms != 8 * JOUR_MS]
+    store.ecrire("P00/USDT", trouees)
+    fold = Fold(0, 0, 5 * JOUR_MS, 6 * JOUR_MS, 16 * JOUR_MS)
+    prix, _ = series_journalieres(magasin, ["BTC/USDT", "P00/USDT"], fold)
+    assert sorted(prix) == ["BTC/USDT"]
+
+
+def test_aucune_paire_survivante_leve(tmp_path):
+    racine = preparer_marche(tmp_path, paires=2, n_jours=20)
+    fold = Fold(0, 0, 5 * JOUR_MS, 40 * JOUR_MS, 50 * JOUR_MS)
+    with pytest.raises(ValueError, match="aucune paire"):
+        series_journalieres(racine, ["BTC/USDT", "P00/USDT"], fold)
+
+
+def test_l_empreinte_des_donnees_change_avec_les_donnees(tmp_path):
+    racine = preparer_marche(tmp_path, paires=2, n_jours=20)
+    avant = empreinte_donnees(racine)
+    KlineStore(racine).ecrire("P01/USDT", bougies_journalieres(20, 9))
+    assert empreinte_donnees(racine) != avant
+
+
+def test_l_empreinte_refuse_un_magasin_vide(tmp_path):
+    (tmp_path / "vide").mkdir()
+    with pytest.raises(FileNotFoundError):
+        empreinte_donnees(tmp_path / "vide")
+
+
+def test_le_sha_git_est_mesure_au_moment_du_run():
+    sha = sha_git_courant()
+    assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
+
+
+def test_la_longueur_de_bloc_couvre_l_horizon_et_l_embargo():
+    """Spec S7.3 : max(1 jour, horizon + embargo), l'embargo valant lui-meme
+    l'horizon plus une barre."""
+    assert longueur_bloc_jours(3600_000) == 1
+    assert longueur_bloc_jours(12 * 3600_000) == 2
+    assert longueur_bloc_jours(72 * 3600_000) == 7
+
+
+# --------------------------------------------------------------------------
+# L'enchainement complet.
+# --------------------------------------------------------------------------
+
+
+def test_le_lanceur_enchaine_les_neuf_etapes(tmp_path, capsys):
+    """La declaration ex ante s'imprime AVANT tout run, et le verdict est
+    consigne au registre avec le rapport humain a cote."""
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    grille = grille_factice()
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_grille"], 0.0, "grille gelee", "sha0", "d0")
+    code = lancer(
+        racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+        grille=grille, mesures=mesures_factices(grille),
+        strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        sortie=tmp_path, n_tirages=200,
+    )
+    texte = capsys.readouterr().out
+    assert texte.index("[2/9]") < texte.index("[3/9]") < texte.index("[8/9]")
+    assert "sous_puissante" in texte or "sous-puissante" in texte
+    derniere = registre.campagnes()[-1]
+    assert derniere["hash_grille"] == grille["hash_grille"]
+    assert "/" in derniere["verdict"]
+    rapport = tmp_path / f"campagne_{grille['hash_grille']}.md"
+    assert rapport.exists()
+    assert "Romano-Wolf" in rapport.read_text()
+    assert code == code_de_sortie(
+        dict.fromkeys([v["nom"] for v in grille["variantes"]], False)
+    ) or code == 0
+
+
+def test_le_lanceur_imprime_la_conduite_ecrite_sur_zero_sur_n(tmp_path, capsys):
+    """Ecrite AVANT de connaitre le resultat, sinon la neuvieme variante
+    devient irresistible."""
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    grille = grille_factice(1)
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_grille"], 0.0, "grille gelee", "sha0", "d0")
+    code = lancer(
+        racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+        grille=grille, mesures=mesures_factices(grille),
+        strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        sortie=tmp_path, n_tirages=200,
+    )
+    texte = capsys.readouterr().out
+    if registre.campagnes()[-1]["verdict"].startswith("0/"):
+        assert code != 0
+        assert "CONDUITE ECRITE" in texte
+        assert "tranche de reserve" in texte
+
+
+def test_le_lanceur_refuse_avant_de_calculer_quoi_que_ce_soit(tmp_path, capsys):
+    """La garde de grille passe AVANT `executer` : rien ne doit avoir tourne."""
+    racine = preparer_marche(tmp_path, paires=2, n_jours=220)
+    grille = grille_factice()
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer("un_autre_hash", 0.0, "grille gelee", "sha0", "d0")
+    with pytest.raises(ValueError, match="grille"):
+        lancer(
+            racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+            grille=grille, mesures=mesures_factices(grille),
+            strategie_fabrique=StrategieRythmee, folds=folds_de_test(1),
+            sortie=tmp_path, n_tirages=200,
+        )
+    assert not (tmp_path / "bases").exists()
+    assert len(registre.campagnes()) == 1

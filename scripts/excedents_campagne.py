@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Les excedents journaliers d'une campagne, contre les quatre baselines.
+
+Separe de `lancer_campagne` parce que ce sont deux questions distinctes : ici
+« quels chiffres la campagne produit-elle, jour par jour », la-bas « que
+decide-t-on de ces chiffres ». La porte, les gardes et le verdict restent au
+lanceur ; ce module ne decide de rien.
+
+Deux contraintes d'ordre y sont gelees :
+  - les baselines raisonnent au JOUR, le magasin porte le pas natif : les
+    series sont agregees par jour calendaire, et une paire trouee est ECARTEE,
+    jamais completee par un prix voisin ;
+  - `long_aleatoire` se calcule APRES la strategie du MEME fold, son
+    `n_trades` venant d'elle : comparer a nombre d'operations egal, pas a
+    capital egal.
+"""
+
+import math
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tbot.core.costs import FEE_BPS_DEFAUT  # noqa: E402
+from tbot.core.ledger import Ledger  # noqa: E402
+from tbot.core.types import Candle  # noqa: E402
+from tbot.data.colonnes import FenetreVide, PaireColonnes, charger, fenetre  # noqa: E402
+from tbot.validation import baselines, campagne  # noqa: E402
+from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold  # noqa: E402
+
+BASELINES = ("buy_and_hold", "buy_and_hold_btc", "cash", "long_aleatoire")
+"""Les quatre lignes de reference, exigees EN CONJONCTION par la porte. Le test
+intersection-union ne demande aucune correction de multiplicite entre elles —
+mais il n'accorde aucune moyenne non plus : trois sur quatre ne vaut rien."""
+
+PAIRE_BTC = "BTC/USDT"
+"""Ancre obligatoire (S7.3) : quatrieme baseline ET seuil economique."""
+
+
+def longueur_bloc_jours(horizon_ms: int) -> int:
+    """S7.3 : max(1 jour, horizon + embargo), l'embargo valant lui-meme
+    l'horizon plus une barre (`folds.decouper`)."""
+    return max(1, math.ceil((2 * horizon_ms + INTERVALLE_MS) / JOUR_MS))
+
+
+def _agreger_par_jour(colonnes: PaireColonnes, jours: list[int]) -> dict[int, Candle] | None:
+    """Une bougie par jour calendaire. None des qu'un jour n'a aucune bougie :
+    un jour sans cotation n'est pas un jour a completer, et une paire completee
+    fausserait le benchmark en silence."""
+    ts = colonnes.open_time_ms
+    out: dict[int, Candle] = {}
+    for jour in jours:
+        m = (ts >= jour) & (ts < jour + JOUR_MS)
+        if not m.any():
+            return None
+        out[jour] = Candle(
+            open_time_ms=jour, open=float(colonnes.open[m][0]),
+            high=float(colonnes.high[m].max()), low=float(colonnes.low[m].min()),
+            close=float(colonnes.close[m][-1]), volume=float(colonnes.volume[m].sum()),
+        )
+    return out
+
+
+def series_journalieres(
+    racine_klines: Path, paires: list[str], fold: Fold
+) -> tuple[dict[str, dict[int, float]], dict[str, dict[int, Candle]]]:
+    """Prix et bougies journaliers de la fenetre de TEST, par paire.
+
+    Une paire absente du test, ou trouee, est ECARTEE et l'ecart est declare —
+    jamais completee. Aucune paire survivante leve : un benchmark vide ne se
+    remplace pas par un zero.
+    """
+    jours = list(range(fold.test_debut_ms, fold.test_fin_ms, JOUR_MS))
+    prix, bougies, ecartees = {}, {}, []
+    for pair in paires:
+        try:
+            colonnes = fenetre(charger(racine_klines, pair), fold.test_debut_ms, fold.test_fin_ms)
+        except FenetreVide:
+            # Absence de cotation sur la fenetre : condition de marche, pas un bug.
+            ecartees.append(pair)
+            continue
+        par_jour = _agreger_par_jour(colonnes, jours)
+        if par_jour is None:
+            ecartees.append(pair)
+            continue
+        bougies[pair] = par_jour
+        prix[pair] = {j: c.close for j, c in par_jour.items()}
+    if ecartees:
+        print(f"      fold {fold.index} : {len(ecartees)} paire(s) ecartee(s), cotation "
+              f"incomplete : {', '.join(sorted(ecartees))}")
+    if not prix:
+        raise ValueError(f"aucune paire cotee sur toute la fenetre de test du fold {fold.index}")
+    return prix, bougies
+
+
+def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> tuple[baselines.Courbe, int]:
+    """Equity journaliere de la strategie, et son nombre de trades.
+
+    Batie sur les trades FERMES, attribues a leur jour de sortie : une position
+    encore ouverte ne se valorise pas au prix d'une autre minute. La cloture de
+    fold les ferme toutes, donc le dernier point porte le resultat complet.
+    Rendue en multiple du capital de depart, comme les quatre baselines.
+    """
+    ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT)
+    jours = list(range(fold.test_debut_ms, fold.test_fin_ms, JOUR_MS))
+    pnl_par_jour = dict.fromkeys(jours, 0.0)
+    lignes = ledger.raw_rows()
+    for ligne in lignes:
+        if ligne["exit_ts_ms"] is None:
+            raise ValueError(
+                f"position {ligne['decision_id']!r} jamais fermee dans {run_id!r} : une "
+                "equity journaliere ne se calcule pas sur un trade sans sortie"
+            )
+        indice = (int(ligne["exit_ts_ms"]) - fold.test_debut_ms) // JOUR_MS
+        pnl_par_jour[jours[min(max(indice, 0), len(jours) - 1)]] += float(ligne["pnl"])
+    equity, cumul = {}, campagne.CAPITAL_BASE
+    for jour in jours:
+        cumul += pnl_par_jour[jour]
+        equity[jour] = cumul / campagne.CAPITAL_BASE
+    return baselines.Courbe("strategie", equity), len(lignes)
+
+
+def excedents_du_fold(
+    courbe, prix: dict, bougies: dict, fold: Fold, variante, n_trades: int, graine: int
+) -> dict[str, dict[int, float]]:
+    """Les quatre baselines du fold, et l'excedent journalier contre chacune."""
+    if PAIRE_BTC not in prix:
+        raise KeyError(
+            f"{PAIRE_BTC} absente du fold {fold.index} : le seuil economique et la "
+            "quatrieme baseline sont l'ancre obligatoire de la spec S7.3"
+        )
+    if n_trades <= 0:
+        raise ValueError(
+            f"{variante.nom!r} n'a ouvert aucun trade au fold {fold.index} : la baseline "
+            "aleatoire se compare a nombre d'operations egal, et zero n'en est pas un"
+        )
+    quatre = [
+        baselines.cash(fold),
+        baselines.buy_and_hold(prix, fold, FEE_BPS_DEFAUT, variante.spread_bps),
+        baselines.buy_and_hold_btc(prix[PAIRE_BTC], fold, FEE_BPS_DEFAUT, variante.spread_bps),
+        baselines.long_aleatoire(bougies, fold, variante.barrieres, n_trades,
+                                 FEE_BPS_DEFAUT, variante.spread_bps, graine),
+    ]
+    return {c.nom: baselines.excedent(courbe, c) for c in quatre}
+
+
+def excedents_de_variante(marches, racine_bases, folds, variante, resultats, graine):
+    """Excedents journaliers agreges sur tous les folds, et le rendement S6.3.
+
+    Le rendement rendu est celui sur NOTIONNEL deploye, moyenne des folds :
+    rapporte au capital de depart, il vaudrait 56x le chiffre qui autorise
+    l'engagement d'argent reel.
+    """
+    excedents: dict[str, dict[int, float]] = {nom: {} for nom in BASELINES}
+    for fold in folds:
+        prix, bougies = marches[fold.index]
+        courbe, n_trades = courbe_strategie(
+            Path(racine_bases) / "ledger.sqlite", campagne.run_id_de(fold.index, variante), fold
+        )
+        for nom, d in excedents_du_fold(courbe, prix, bougies, fold, variante, n_trades,
+                                        graine + fold.index).items():
+            excedents[nom].update(d)
+    return excedents, sum(r.rendement_sur_notionnel for r in resultats.values()) / len(resultats)

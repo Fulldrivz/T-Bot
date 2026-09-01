@@ -79,6 +79,9 @@ def _rebalancer(
     for paire in paires:
         prix = prix_par_paire[paire][jour]
         valeur_actuelle = qty[paire] * prix
+        # Convention : on rebalance vers le mtm BRUT, les couts restant en
+        # deduction separee (cout_cumule). Neutre en valeur au bit pres ici,
+        # et le biais de second ordre va vers un benchmark plus fort.
         cible = poids * mtm_total
         volume = abs(cible - valeur_actuelle)
         if volume > 0:
@@ -155,7 +158,18 @@ def _simuler_un_trade(
     spread_bps: float,
     pnl_par_jour: dict[int, float],
 ) -> None:
-    """Un tirage : paire et jour d'entree uniformes, sortie a la premiere barriere touchee."""
+    """Un tirage : paire et jour d'entree uniformes.
+
+    Sortie a la premiere barriere touchee ; si aucune ne l'est jamais avant la
+    fin de la fenetre, LIQUIDATION FORCEE au close du dernier jour, via
+    `pnl_net` (l'entree voulue plus la sortie forcee : un vrai aller-retour,
+    comme la liquidation implicite de `buy_and_hold`). Sans cette sortie
+    forcee, un trade jamais resolu disparaissait sans PnL ni cout, comme s'il
+    n'avait jamais existe : dans une fenetre baissiere ca SURESTIME la
+    baseline (biais cote sur, la barre est trop dure a franchir) ; dans une
+    fenetre haussiere ca la SOUS-ESTIME et AFFAIBLIT la barre - le sens
+    dangereux, puisque c'est cette barre qui garde l'argent reel.
+    """
     paire = paires[int(rng.integers(len(paires)))]
     bougies = prix_par_paire[paire]
     idx_entree = int(rng.integers(len(jours) - 1))
@@ -173,6 +187,8 @@ def _simuler_un_trade(
         _, exit_px = resultat
         pnl_par_jour[jour] += pnl_net(entry_px, exit_px, qty, fee_bps, spread_bps)
         return
+    dernier = jours[-1]
+    pnl_par_jour[dernier] += pnl_net(entry_px, bougies[dernier].close, qty, fee_bps, spread_bps)
 
 
 def long_aleatoire(

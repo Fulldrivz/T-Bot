@@ -1,6 +1,7 @@
 import pytest
 
 from tbot.core.costs import round_trip_cost
+from tbot.core.ledger import pnl_net
 from tbot.core.types import Candle
 from tbot.engine.barrieres import Barrieres
 from tbot.validation.baselines import Courbe, buy_and_hold, cash, excedent, long_aleatoire
@@ -24,6 +25,26 @@ def bougies_tendance(n_jours: int, taux: float = 0.05) -> dict[int, Candle]:
     for j in range(n_jours):
         valeur = 100.0 * (1.0 + taux) ** j
         out[j * JOUR_MS] = Candle(j * JOUR_MS, valeur, valeur, valeur, valeur, 1.0)
+    return out
+
+
+def bougies_plates_puis_chute(
+    n_jours: int, valeur: float = 100.0, chute: float = 95.0
+) -> dict[int, Candle]:
+    """Bougies constantes, sauf le tout dernier jour qui chute d'un coup.
+
+    Avec sl_pct=50 dans le test, ni le plateau ni la chute ne touchent
+    jamais de barriere : aucune sortie ne se declenche avant la fin de la
+    fenetre. Le plateau couvre tous les jours d'entree possibles (le dernier
+    jour ne peut jamais etre tire comme entree), donc le prix d'entree est
+    TOUJOURS `valeur`, quel que soit le tirage aleatoire de la date - ce qui
+    rend le PnL attendu calculable sans deviner ce que `rng` tire.
+    """
+    out = {
+        j * JOUR_MS: Candle(j * JOUR_MS, valeur, valeur, valeur, valeur, 1.0)
+        for j in range(n_jours - 1)
+    }
+    out[(n_jours - 1) * JOUR_MS] = Candle((n_jours - 1) * JOUR_MS, chute, chute, chute, chute, 1.0)
     return out
 
 
@@ -123,3 +144,28 @@ def test_n_trades_non_positif_est_refuse():
     barrieres = Barrieres(tp_pct=2.0, sl_pct=1.0)
     with pytest.raises(ValueError, match="n_trades"):
         long_aleatoire({"A/USDT": {}}, FOLD, barrieres, 0, 10.0, 5.0, 0)
+
+
+
+def test_un_trade_jamais_sorti_par_barriere_est_liquide_de_force_au_dernier_close():
+    """Ronde 2 : sans liquidation forcee, un trade qui ne touche jamais de
+    barriere disparaissait sans PnL ni cout, comme s'il n'avait jamais
+    existe (mesure du relecteur : equity finale exactement 1.0 malgre 20
+    trades nominalement ouverts, sur une fenetre baissiere qui ne touche
+    jamais un SL a 50 %). Prix constant sur tout le plateau d'entree possible,
+    seul le dernier jour chute : le prix d'entree est independant du tirage
+    de la date, donc l'attendu est une expression exacte, pas une constante
+    devinee."""
+    entry_px, dernier_close = 100.0, 95.0
+    fee_bps, spread_bps = 10.0, 5.0
+    prix = {"A/USDT": bougies_plates_puis_chute(20, entry_px, dernier_close)}
+    barrieres = Barrieres(tp_pct=2.0, sl_pct=50.0)
+    c = long_aleatoire(
+        prix, FOLD, barrieres, n_trades=1, fee_bps=fee_bps, spread_bps=spread_bps, graine=0
+    )
+
+    qty = 1.0 / entry_px
+    attendu = 1.0 + pnl_net(entry_px, dernier_close, qty, fee_bps, spread_bps)
+    final = c.equity_par_jour[max(c.equity_par_jour)]
+    assert final < 1.0, f"equity finale {final} : le trade force n'a ni perdu ni paye ses couts"
+    assert final == pytest.approx(attendu)

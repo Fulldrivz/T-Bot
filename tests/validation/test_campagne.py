@@ -23,6 +23,7 @@ from tbot.validation.campagne import (
 )
 from tbot.validation.folds import Fold
 from tbot.validation.journal_campagne import MOTIF_CENSURE, JournalSature
+from tbot.validation.marche_du_fold import TAILLE_UNIVERS_FOLD, paires_du_fold
 
 MINUTE_MS = 60_000
 TRAIN_MIN, EMBARGO_MIN, TEST_MIN = 600, 60, 600
@@ -448,3 +449,66 @@ def test_une_barriere_atteinte_sur_une_bougie_morte_ne_ferme_rien(tmp_path):
     morts = [t for t in _trades(tmp_path / "bases")
              if t["pair"] == "P00/USDT" and t["exit_ts_ms"] == 700 * MINUTE_MS]
     assert not morts, f"sortie remplie sur une bougie a volume nul : {morts}"
+
+
+def marche_a_volumes_decroissants(racine: Path, volumes: dict[str, float], n: int) -> None:
+    """Un marche ou l'ordre ALPHABETIQUE est l'inverse de l'ordre par volume.
+
+    Meme serie de prix pour toutes les paires (meme graine) : seul le volume
+    les distingue, donc seule la regle d'ordre peut expliquer qui est trade.
+    """
+    store = KlineStore(Path(racine) / "klines")
+    for pair, volume in volumes.items():
+        store.ecrire(pair, [
+            Candle(b.open_time_ms, b.open, b.high, b.low, b.close, volume)
+            for b in bougies_de_marche(n, graine=1)
+        ])
+
+
+VOLUMES_CROISES = {"AAA/USDT": 10.0, "MMM/USDT": 1_000.0, "ZZZ/USDT": 100_000.0}
+"""Ordre alphabetique AAA < MMM < ZZZ, ordre par volume ZZZ > MMM > AAA."""
+
+
+def test_la_paire_au_plus_gros_volume_train_est_interrogee_la_premiere(tmp_path):
+    """Le classement par volume du train decide de QUI est trade, pas l'alphabet.
+
+    Mesure du panel sur les 105 paires reelles, a k_max=3 : la campagne tradait
+    1MBABYDOGE/USDT, 1000SATS/USDT et 1INCH/USDT — la tete de l'alphabet — et
+    JAMAIS BTC/USDT, premiere par volume et 52e alphabetiquement. `k_max` borne
+    la capacite, la boucle casse des qu'elle est epuisee : l'ordre EST la regle
+    d'allocation.
+    """
+    marche_a_volumes_decroissants(tmp_path, VOLUMES_CROISES, n=2000)
+    assert paires_du_fold(tmp_path / "klines", folds_de_test(1)[0]) == [
+        "ZZZ/USDT", "MMM/USDT", "AAA/USDT"
+    ]
+    executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bases", k_max=1)
+    tradees = {t["pair"] for t in _trades(tmp_path / "bases")}
+    assert tradees == {"ZZZ/USDT"}, f"paires tradees : {sorted(tradees)}"
+
+
+def test_une_paire_hors_du_top_n_n_est_jamais_tradee(tmp_path):
+    """La troncature `classables[:taille]` doit retirer quelque chose.
+
+    Avec `taille=len(trains)` elle n'enlevait rien : l'univers du fold valait
+    « toutes les paires stockees classables », donc l'univers du telechargement.
+    """
+    marche_a_volumes_decroissants(tmp_path, VOLUMES_CROISES, n=2000)
+    fold = folds_de_test(1)[0]
+    assert paires_du_fold(tmp_path / "klines", fold, taille=2) == ["ZZZ/USDT", "MMM/USDT"]
+    executer(tmp_path / "klines", [fold], variantes_de_test(1),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bases", k_max=3)
+    tradees = {t["pair"] for t in _trades(tmp_path / "bases")}
+    assert tradees == set(VOLUMES_CROISES), "le fixture doit trader les 3 paires a taille pleine"
+
+
+def test_l_univers_du_fold_est_tronque_au_nombre_de_la_spec(tmp_path):
+    """Spec S4 : « le design en trie 60 parmi ~450 ». Le defaut est ce 60."""
+    volumes = {f"P{k:03d}/USDT": float(1000 - k) for k in range(70)}
+    marche_a_volumes_decroissants(tmp_path, volumes, n=2000)
+    univers = paires_du_fold(tmp_path / "klines", folds_de_test(1)[0])
+    assert len(univers) == TAILLE_UNIVERS_FOLD
+    assert univers[0] == "P000/USDT" and "P060/USDT" not in univers

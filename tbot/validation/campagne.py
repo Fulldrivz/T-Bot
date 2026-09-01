@@ -91,10 +91,16 @@ def run_id_de(fold_index: int, variante: Variante) -> str:
 
 
 def _executer_un_fold(
-    marche: MarcheAligne, fold: Fold, variante: Variante, strategie: StrategiePortefeuille,
-    racine_bases: Path, k_max: int, plafond_journal_octets: int,
+    marche: MarcheAligne, ordre: list[str], fold: Fold, variante: Variante,
+    strategie: StrategiePortefeuille, racine_bases: Path, k_max: int,
+    plafond_journal_octets: int,
 ) -> ResultatFold:
-    """Rejoue un couple (fold, variante) et rend son verdict."""
+    """Rejoue un couple (fold, variante) et rend son verdict.
+
+    `ordre` est l'univers du fold CLASSE PAR VOLUME DU TRAIN, tel que
+    `paires_du_fold` le rend. Il traverse l'orchestrateur intact jusqu'a
+    l'etape de decision : c'est lui qui decide quelles paires sont servies
+    quand `k_max` borne la capacite."""
     run_id = run_id_de(fold.index, variante)
     chemin_journal = racine_bases / "journal.sqlite"
     ctx = {
@@ -103,6 +109,7 @@ def _executer_un_fold(
         "journal": Journal(chemin_journal, run_id, batch=True),
         "chemin_journal": chemin_journal, "plafond_journal_octets": plafond_journal_octets,
         "ouvertes": {}, "en_attente": {}, "indice": 0, "dernier_vivant": {},
+        "ordre": list(ordre),
     }
     strategie.reset()
     axe = marche.horodatages()
@@ -160,10 +167,14 @@ def executer(
     racine_bases.mkdir(parents=True, exist_ok=True)
 
     for fold in folds:
-        marche = marche_du_fold(racine_klines, paires_du_fold(racine_klines, fold), fold)
+        # L'univers du fold est classe par volume du train : cet ordre est
+        # SERVI au moteur, il n'est pas informatif. Le retrier alphabetiquement
+        # jetterait la selection que `paires_du_fold` vient de faire.
+        paires = paires_du_fold(racine_klines, fold)
+        marche = marche_du_fold(racine_klines, paires, fold)
         for variante in variantes:
             resultats[variante.nom][fold.index] = _executer_un_fold(
-                marche, fold, variante, strategie_fabrique(variante), racine_bases, k_max,
-                plafond_journal_octets,
+                marche, paires, fold, variante, strategie_fabrique(variante), racine_bases,
+                k_max, plafond_journal_octets,
             )
     return resultats

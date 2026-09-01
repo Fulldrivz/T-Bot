@@ -228,10 +228,19 @@ def _ouvrir_si_possible(ctx: dict, indice: int, prix: dict, fin: int) -> None:
     une intention est une position a l'ouverture suivante, et l'omettre
     laisserait k_max + len(en_attente) positions coexister. Chaque paire
     interrogee produit une ligne de journal, entree ou rejet ; celles que la
-    capacite epuisee laisse de cote sont declarees en bloc (censure)."""
+    capacite epuisee laisse de cote sont declarees en bloc (censure).
+
+    L'ORDRE d'interrogation est celui de l'univers du fold — le classement PAR
+    VOLUME DU TRAIN — et jamais l'ordre alphabetique. La capacite ne decroit
+    que sur une intention ACCEPTEE et la boucle casse des qu'elle est epuisee :
+    l'ordre decide donc de QUI est trade. Mesure du panel sur les donnees
+    reelles, a k_max=3 : la campagne tradait 1MBABYDOGE, 1000SATS et 1INCH, et
+    JAMAIS BTC/USDT — premiere par volume, 52e alphabetiquement. Elle jugeait
+    la strategie sur des micro-caps choisies par leur nom, en leur facturant le
+    spread MEDIAN de l'univers."""
     capacite = ctx["k_max"] - len(ctx["ouvertes"]) - len(ctx["en_attente"])
     ts = _ts(ctx, indice)
-    disponibles = sorted(prix)
+    disponibles = [p for p in ctx["ordre"] if p in prix]
     examinees = 0
     for pair in disponibles:
         if capacite <= 0:

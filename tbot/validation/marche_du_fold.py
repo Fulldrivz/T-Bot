@@ -19,6 +19,18 @@ from tbot.validation.folds import Fold
 BARRES_PAR_HEURE = 60
 """Bougies 1 minute : le pas de la volatilite horaire du filtre d'univers."""
 
+TAILLE_UNIVERS_FOLD = 60
+"""Nombre de paires retenues par fold, le chiffre de la spec S4 : « la mesure
+porte sur 60 paires deja pre-filtrees, le design en trie 60 parmi ~450 ». C'est
+aussi le defaut de `univers_du_fold` et de `selectionner_univers`.
+
+Passer `taille=len(trains)` rendait la troncature `classables[:taille]` INERTE :
+le classement par volume du train n'avait alors aucun effet de selection, et
+l'univers effectif etait celui du telechargement (105 fichiers parquet choisis
+par ordre alphabetique et anciennete), pas celui du fold. Mesure sur les
+donnees reelles : 95 paires classables contre 60 retenues.
+"""
+
 
 def _copie(c: PaireColonnes) -> PaireColonnes:
     """Detache les colonnes de leur tableau d'origine.
@@ -81,12 +93,22 @@ def _train_du_fold(racine: Path, pair: str, fold: Fold) -> PaireColonnes | None:
     return _copie(train)
 
 
-def paires_du_fold(racine_klines: Path, fold: Fold) -> list[str]:
-    """Les paires du fold, classees sur le volume du TRAIN, jamais au-dela.
+def paires_du_fold(
+    racine_klines: Path, fold: Fold, taille: int = TAILLE_UNIVERS_FOLD
+) -> list[str]:
+    """Les `taille` paires les plus liquides du TRAIN, DANS CET ORDRE.
 
-    `taille` vaut le nombre de candidats classables : aucun nombre de paires
-    n'est ecrit en dur, l'orchestrateur travaille sur ce que l'univers du fold
-    lui donne — 72 paires utilisables sur les donnees reelles, pas 60.
+    Deux contrats, pas un :
+      - SELECTION : la troncature `classables[:taille]` retire reellement les
+        paires hors du top-N. Avec `taille=len(trains)` elle ne retirait rien,
+        et le §4 (« l'univers est reconstruit a chaque fold sur le volume quote
+        des 30 derniers jours du train ») n'etait tenu par personne.
+      - ORDRE : la liste rendue est classee par volume decroissant, et cet
+        ordre est celui que l'orchestrateur sert au moteur. Le jeter pour un
+        `sorted()` alphabetique faisait juger la strategie sur les trois
+        premieres paires de l'alphabet — mesure sur les donnees reelles, a
+        k_max=3 : 1MBABYDOGE, 1000SATS et 1INCH tradees, BTC/USDT jamais,
+        alors qu'elle est premiere par volume et 52e alphabetiquement.
     """
     candidats = KlineStore(racine_klines).paires_disponibles()
     if not candidats:
@@ -104,7 +126,7 @@ def paires_du_fold(racine_klines: Path, fold: Fold) -> list[str]:
             volatilites[pair] = vol
 
     return univers_du_fold(
-        _VolumeDesColonnes(trains), volatilites, fold, sorted(trains), taille=len(trains)
+        _VolumeDesColonnes(trains), volatilites, fold, sorted(trains), taille=taille
     )
 
 

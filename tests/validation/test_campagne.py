@@ -1,0 +1,207 @@
+import json
+import sqlite3
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tbot.core.types import Candle
+from tbot.data.colonnes import PaireColonnes
+from tbot.data.klines import INTERVALLE_MS, KlineStore
+from tbot.engine.barrieres import Barrieres
+from tbot.engine.replay import Intent
+from tbot.validation.campagne import Variante, effet_minimal_detectable, executer, run_id_de
+from tbot.validation.folds import Fold
+
+MINUTE_MS = 60_000
+TRAIN_MIN, EMBARGO_MIN, TEST_MIN = 600, 60, 600
+BARRIERES = Barrieres(2.0, 1.0)
+
+
+def bougies_de_marche(n: int, graine: int) -> list[Candle]:
+    """Marche aleatoire multiplicatif, ~1 %/h de volatilite.
+
+    Au-dessus du plancher de 0,20 %/h d'`univers_du_fold`, donc les paires
+    sont classables ; assez mobile pour que des barrieres a 2 % / 1 % soient
+    reellement touchees dans une fenetre de test de 600 minutes.
+    """
+    rng = np.random.default_rng(graine)
+    prix = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.0013, size=n + 1)))
+    return [
+        Candle(
+            open_time_ms=i * INTERVALLE_MS,
+            open=float(o), high=float(max(o, c)) * 1.0005, low=float(min(o, c)) * 0.9995,
+            close=float(c), volume=1000.0 + graine,
+        )
+        for i, (o, c) in enumerate(zip(prix[:-1], prix[1:], strict=True))
+    ]
+
+
+def preparer_marche(racine: Path, paires: int, n_bougies: int) -> None:
+    store = KlineStore(Path(racine) / "klines")
+    for k in range(paires):
+        store.ecrire(f"P{k:02d}/USDT", bougies_de_marche(n_bougies, graine=k + 1))
+
+
+def folds_de_test(n: int) -> list[Fold]:
+    folds = []
+    for k in range(n):
+        train_debut = k * TRAIN_MIN * MINUTE_MS
+        train_fin = train_debut + TRAIN_MIN * MINUTE_MS
+        test_debut = train_fin + EMBARGO_MIN * MINUTE_MS
+        folds.append(
+            Fold(k, train_debut, train_fin, test_debut, test_debut + TEST_MIN * MINUTE_MS)
+        )
+    return folds
+
+
+def variantes_de_test(n: int) -> list[Variante]:
+    return [Variante(f"v{k}_2h", 2 * 3600_000, Barrieres(2.0 + k, 1.0), 5.0) for k in range(n)]
+
+
+class StrategieToujours:
+    """Emet une intention sur chaque paire interrogee : sature k_max."""
+
+    def reset(self) -> None:
+        return None
+
+    def decider(self, vue: PaireColonnes) -> Intent:
+        return Intent(vue.pair, BARRIERES, "test : toujours")
+
+
+class StrategieUneFois:
+    """Une seule entree par fold. `reset()` doit la rearmer, sinon le fold 1
+    n'ouvrirait jamais et l'isolation ne serait pas observable."""
+
+    def __init__(self) -> None:
+        self._fait = False
+
+    def reset(self) -> None:
+        self._fait = False
+
+    def decider(self, vue: PaireColonnes) -> Intent | None:
+        if self._fait:
+            return None
+        self._fait = True
+        return Intent(vue.pair, BARRIERES, "test : une fois")
+
+
+def _trades(racine_bases: Path) -> list[dict]:
+    conn = sqlite3.connect(Path(racine_bases) / "ledger.sqlite")
+    conn.row_factory = sqlite3.Row
+    lignes = [dict(r) for r in conn.execute("SELECT * FROM trades")]
+    conn.close()
+    if not lignes:
+        raise AssertionError("aucun trade enregistre : la campagne n'a rien execute")
+    return lignes
+
+
+def _equity_par_entree(racine_bases: Path) -> dict[str, float]:
+    """L'equity a laquelle le plafond portefeuille a ete oppose, par entree."""
+    conn = sqlite3.connect(Path(racine_bases) / "journal.sqlite")
+    lignes = conn.execute(
+        "SELECT decision_id, details FROM decisions WHERE action = 'entry'"
+    ).fetchall()
+    conn.close()
+    return {decision_id: json.loads(details)["equity"] for decision_id, details in lignes}
+
+
+def _pics_par_run(racine_bases: Path) -> dict[str, tuple[int, float]]:
+    """(positions simultanees max, exposition max) par run.
+
+    Balayage chronologique, ENTREES avant SORTIES a horodatage egal : c'est
+    l'ordre du moteur — un remplissage precede les fermetures du meme pas —
+    donc celui qui donne le vrai pic, jamais un pic sous-estime par une
+    fermeture comptee trop tot.
+
+    Le NUMERATEUR de l'exposition vient du ledger seul : c'est la somme des
+    notionnels effectivement ouverts a cet instant, reconstruite des
+    horodatages, jamais la valeur que l'orchestrateur a cru avoir. Le
+    denominateur est l'equity du moment, relevee au journal, parce que le
+    plafond de 75 % porte sur l'equity et non sur le capital de depart : des
+    le premier trade ferme les deux different, et normaliser par le capital
+    de depart transformerait cette derive en fausse violation (mesure :
+    0,7513 pour un plafond respecte a 0,7500).
+    """
+    par_run: dict[str, list[dict]] = {}
+    for t in _trades(racine_bases):
+        par_run.setdefault(t["run_id"], []).append(t)
+    equites = _equity_par_entree(racine_bases)
+
+    pics: dict[str, tuple[int, float]] = {}
+    for run, lignes in par_run.items():
+        evenements = [(t["entry_ts_ms"], 0, 1, t["notional"], t["decision_id"]) for t in lignes]
+        evenements += [
+            (t["exit_ts_ms"], 1, -1, t["notional"], t["decision_id"])
+            for t in lignes if t["exit_ts_ms"] is not None
+        ]
+        evenements.sort(key=lambda e: (e[0], e[1]))
+        ouvertes = pic_ouvertes = 0
+        notionnel = pic_exposition = 0.0
+        for _, _, delta, montant, decision_id in evenements:
+            ouvertes += delta
+            notionnel += delta * montant
+            pic_ouvertes = max(pic_ouvertes, ouvertes)
+            if delta > 0:
+                # Le notionnel ne bouge qu'aux entrees et aux sorties, et une
+                # sortie ne peut que l'abaisser : le pic est toujours atteint
+                # juste apres une entree, la ou le plafond vient d'etre oppose.
+                pic_exposition = max(pic_exposition, notionnel / equites[decision_id])
+        pics[run] = (pic_ouvertes, pic_exposition)
+    return pics
+
+
+def max_positions_simultanees(racine_bases: Path) -> int:
+    return max(n for n, _ in _pics_par_run(racine_bases).values())
+
+
+def exposition_max(racine_bases: Path) -> float:
+    """Notionnel ouvert maximal, en fraction de l'equity du moment."""
+    return max(e for _, e in _pics_par_run(racine_bases).values())
+
+
+def capitaux_initiaux_par_fold(racine_bases: Path) -> list[float]:
+    return [c for _, c in sorted({(t["run_id"], t["capital_base"]) for t in _trades(racine_bases)})]
+
+
+def test_le_run_id_distingue_fold_et_variante_mais_pas_la_paire():
+    """Un portefeuille est UN ledger : sinon k_max ne peut pas etre applique."""
+    v = Variante("12h_2:1", 12 * 3600_000, Barrieres(2.0, 1.0), 5.0)
+    assert run_id_de(0, v) != run_id_de(1, v)
+    assert "USDT" not in run_id_de(0, v)
+
+
+def test_le_nombre_de_positions_simultanees_est_borne(tmp_path):
+    """K = 3 a 5 : c'est le regime retenu au S2.2, et il n'est applicable
+    que si toutes les paires avancent en pas de temps synchronise."""
+    preparer_marche(tmp_path, paires=10, n_bougies=2000)
+    executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+             strategie_fabrique=lambda: StrategieToujours(),
+             racine_bases=tmp_path / "bases", k_max=3)
+    assert max_positions_simultanees(tmp_path / "bases") <= 3
+
+
+def test_l_open_notional_reel_est_propage(tmp_path):
+    """Code en dur a 0.0, le plafond portefeuille de 75 % n'est JAMAIS opposant."""
+    preparer_marche(tmp_path, paires=10, n_bougies=2000)
+    executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+             strategie_fabrique=lambda: StrategieToujours(),
+             racine_bases=tmp_path / "bases", k_max=5)
+    assert exposition_max(tmp_path / "bases") <= 0.75 + 1e-9
+
+
+def test_les_folds_sont_isoles(tmp_path):
+    preparer_marche(tmp_path, paires=3, n_bougies=5000)
+    executer(tmp_path / "klines", folds_de_test(3), variantes_de_test(1),
+             strategie_fabrique=lambda: StrategieUneFois(),
+             racine_bases=tmp_path / "bases")
+    assert len(set(capitaux_initiaux_par_fold(tmp_path / "bases"))) == 1
+
+
+def test_l_effet_minimal_detectable_croit_quand_alpha_baisse():
+    assert effet_minimal_detectable(1.0, 100, 0.05) < effet_minimal_detectable(1.0, 100, 0.00625)
+
+
+def test_l_effet_minimal_detectable_decroit_en_racine_de_n():
+    a = effet_minimal_detectable(1.0, 100, 0.05)
+    assert effet_minimal_detectable(1.0, 400, 0.05) == pytest.approx(a / 2, rel=0.02)

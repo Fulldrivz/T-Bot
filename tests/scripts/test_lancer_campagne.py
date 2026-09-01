@@ -427,13 +427,18 @@ def test_le_code_de_sortie_est_non_nul_sans_aucune_variante():
 # --------------------------------------------------------------------------
 
 
-def test_les_series_journalieres_agregent_une_bougie_par_jour(tmp_path):
+def test_les_series_journalieres_rendent_les_clotures_et_le_pas_natif(tmp_path):
+    """Deux granularites, et c'est voulu : les baselines de DETENTION raisonnent
+    au jour (clotures), `long_aleatoire` evalue des BARRIERES et recoit donc la
+    serie au pas natif du magasin — S7.1, « le meme moteur »."""
     racine = preparer_marche(tmp_path, paires=2, n_jours=20)
     fold = Fold(0, 0, 5 * JOUR_MS, 6 * JOUR_MS, 16 * JOUR_MS)
-    prix, bougies = series_journalieres(racine, ["BTC/USDT", "P00/USDT"], fold)
-    assert sorted(prix) == ["BTC/USDT", "P00/USDT"]
+    prix, minutes = series_journalieres(racine, ["BTC/USDT", "P00/USDT"], fold)
+    assert sorted(prix) == sorted(minutes) == ["BTC/USDT", "P00/USDT"]
     assert len(prix["BTC/USDT"]) == 10
-    assert set(bougies["BTC/USDT"]) == set(prix["BTC/USDT"])
+    # Le magasin de ce test porte une bougie par jour : le pas natif y coincide
+    # avec le jour, et la serie couvre exactement la fenetre de test.
+    assert list(minutes["BTC/USDT"].open_time_ms) == sorted(prix["BTC/USDT"])
 
 
 def test_une_paire_incomplete_est_ecartee_plutot_que_completee(tmp_path):

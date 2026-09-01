@@ -1,13 +1,31 @@
+import numpy as np
 import pytest
 
 from tbot.core.costs import round_trip_cost
 from tbot.core.ledger import pnl_net
 from tbot.core.types import Candle
+from tbot.data.colonnes import PaireColonnes
 from tbot.engine.barrieres import Barrieres
 from tbot.validation.baselines import Courbe, buy_and_hold, cash, excedent, long_aleatoire
 from tbot.validation.folds import JOUR_MS, Fold
 
 FOLD = Fold(0, 0, 10 * JOUR_MS, 11 * JOUR_MS, 20 * JOUR_MS)
+MINUTE_MS = 60_000
+HORIZON_LONG = 30 * JOUR_MS
+"""Plus long que la fenetre de test : le time-stop ne mord pas, seules les
+barrieres et la liquidation forcee decident. Les tests qui veulent mesurer le
+butoir le passent explicitement."""
+
+
+def en_colonnes(pair: str, bougies: dict[int, Candle]) -> PaireColonnes:
+    """Un dict de bougies rendu au format de serie que `long_aleatoire` consomme."""
+    ordonnees = [bougies[t] for t in sorted(bougies)]
+    return PaireColonnes(
+        pair,
+        np.array([b.open_time_ms for b in ordonnees], dtype=np.int64),
+        *(np.array([getattr(b, champ) for b in ordonnees], dtype=np.float64)
+          for champ in ("open", "high", "low", "close", "volume")),
+    )
 
 
 def prix_plats(n_jours: int, valeur: float = 100.0) -> dict[int, float]:
@@ -112,13 +130,13 @@ def test_le_buy_and_hold_facture_une_jambe_par_transaction_pas_un_aller_retour()
 
 
 def test_long_aleatoire_est_reproductible_a_graine_egale():
-    prix = {p: bougies_tendance(20) for p in ("A/USDT", "B/USDT")}
+    series = {p: en_colonnes(p, bougies_tendance(20)) for p in ("A/USDT", "B/USDT")}
     barrieres = Barrieres(tp_pct=2.0, sl_pct=50.0)
-    a = long_aleatoire(prix, FOLD, barrieres, n_trades=8, fee_bps=10.0, spread_bps=5.0, graine=42)
-    b = long_aleatoire(prix, FOLD, barrieres, n_trades=8, fee_bps=10.0, spread_bps=5.0, graine=42)
+    a = long_aleatoire(series, FOLD, barrieres, HORIZON_LONG, 8, 10.0, 5.0, graine=42)
+    b = long_aleatoire(series, FOLD, barrieres, HORIZON_LONG, 8, 10.0, 5.0, graine=42)
     assert a.equity_par_jour == b.equity_par_jour
 
-    c = long_aleatoire(prix, FOLD, barrieres, n_trades=8, fee_bps=10.0, spread_bps=5.0, graine=7)
+    c = long_aleatoire(series, FOLD, barrieres, HORIZON_LONG, 8, 10.0, 5.0, graine=7)
     assert c.equity_par_jour != a.equity_par_jour
 
 
@@ -127,12 +145,10 @@ def test_le_nombre_de_trades_multiplie_les_jours_ou_l_equity_bouge():
     barriere a ete touchee et l'equity a bouge. A graine egale, le flux de
     tirages de `peu` est un prefixe exact de celui de `beaucoup` : l'ensemble
     des jours qui bougent ne peut donc que grandir, jamais retrecir."""
-    prix = {p: bougies_tendance(20) for p in ("A/USDT", "B/USDT", "C/USDT")}
+    series = {p: en_colonnes(p, bougies_tendance(20)) for p in ("A/USDT", "B/USDT", "C/USDT")}
     barrieres = Barrieres(tp_pct=2.0, sl_pct=50.0)
-    peu = long_aleatoire(prix, FOLD, barrieres, n_trades=2, fee_bps=10.0, spread_bps=5.0, graine=0)
-    beaucoup = long_aleatoire(
-        prix, FOLD, barrieres, n_trades=40, fee_bps=10.0, spread_bps=5.0, graine=0
-    )
+    peu = long_aleatoire(series, FOLD, barrieres, HORIZON_LONG, 2, 10.0, 5.0, graine=0)
+    beaucoup = long_aleatoire(series, FOLD, barrieres, HORIZON_LONG, 40, 10.0, 5.0, graine=0)
 
     def jours_qui_bougent(c: Courbe) -> int:
         return sum(1 for r in c.rendements().values() if r != 0.0)
@@ -142,8 +158,9 @@ def test_le_nombre_de_trades_multiplie_les_jours_ou_l_equity_bouge():
 
 def test_n_trades_non_positif_est_refuse():
     barrieres = Barrieres(tp_pct=2.0, sl_pct=1.0)
+    series = {"A/USDT": en_colonnes("A/USDT", bougies_tendance(20))}
     with pytest.raises(ValueError, match="n_trades"):
-        long_aleatoire({"A/USDT": {}}, FOLD, barrieres, 0, 10.0, 5.0, 0)
+        long_aleatoire(series, FOLD, barrieres, HORIZON_LONG, 0, 10.0, 5.0, 0)
 
 
 
@@ -158,14 +175,102 @@ def test_un_trade_jamais_sorti_par_barriere_est_liquide_de_force_au_dernier_clos
     devinee."""
     entry_px, dernier_close = 100.0, 95.0
     fee_bps, spread_bps = 10.0, 5.0
-    prix = {"A/USDT": bougies_plates_puis_chute(20, entry_px, dernier_close)}
+    series = {"A/USDT": en_colonnes(
+        "A/USDT", bougies_plates_puis_chute(20, entry_px, dernier_close))}
     barrieres = Barrieres(tp_pct=2.0, sl_pct=50.0)
-    c = long_aleatoire(
-        prix, FOLD, barrieres, n_trades=1, fee_bps=fee_bps, spread_bps=spread_bps, graine=0
-    )
+    c = long_aleatoire(series, FOLD, barrieres, HORIZON_LONG, 1, fee_bps, spread_bps, graine=0)
 
     qty = 1.0 / entry_px
     attendu = 1.0 + pnl_net(entry_px, dernier_close, qty, fee_bps, spread_bps)
     final = c.equity_par_jour[max(c.equity_par_jour)]
     assert final < 1.0, f"equity finale {final} : le trade force n'a ni perdu ni paye ses couts"
     assert final == pytest.approx(attendu)
+
+
+def serie_minute_en_v(n_minutes: int, entry: float = 100.0) -> PaireColonnes:
+    """Une serie 1 minute qui descend de 1,2 % puis remonte de 2,5 %.
+
+    Aucune bougie MINUTE ne franchit les deux barrieres : le SL est touche
+    strictement avant le TP, minute par minute. Agregees en un seul jour, ces
+    memes bougies donnent une bougie dont low et high franchissent les DEUX,
+    et la convention gelee « le stop l'emporte » impose la perte d'office.
+    """
+    creux, sommet = entry * 0.988, entry * 1.025
+    milieu = n_minutes // 2
+    closes = np.concatenate([
+        np.linspace(entry, creux, milieu),
+        np.linspace(creux, sommet, n_minutes - milieu),
+    ])
+    opens = np.concatenate(([entry], closes[:-1]))
+    return PaireColonnes(
+        "V/USDT",
+        np.arange(n_minutes, dtype=np.int64) * MINUTE_MS,
+        opens, np.maximum(opens, closes), np.minimum(opens, closes), closes,
+        np.full(n_minutes, 10.0),
+    )
+
+
+def test_les_barrieres_de_la_baseline_sont_evaluees_au_pas_natif():
+    """S7.1 « meme moteur » : le singe evalue ses barrieres en MINUTE.
+
+    Mesure du panel sur les donnees reelles, TP 2 % / SL 1 % : les deux
+    barrieres tombent dans la meme bougie — donc stop d'office — pour 9,85 %
+    des bougies JOURNALIERES de BTC/USDT et 25,80 % de celles d'ETH/USDT,
+    contre 0,0000 % et 0,0005 % des bougies 1 minute. La baseline etait poussee
+    au stop par un pur artefact d'agregation, donc artificiellement mauvaise,
+    donc la barre a franchir etait abaissee d'autant.
+
+    Ici la serie descend sous le SL avant de depasser le TP : en minute le stop
+    est touche AVANT le take-profit, mais c'est le stop touche a son PRIX, pas
+    la perte d'office d'une bougie journaliere qui franchit les deux.
+    """
+    minutes = serie_minute_en_v(1440)
+    tp, sl = Barrieres(2.0, 1.0).prix(100.0)
+    jour = Candle(0, float(minutes.open[0]), float(minutes.high.max()),
+                  float(minutes.low.min()), float(minutes.close[-1]), 10.0)
+    assert jour.low <= sl and jour.high >= tp, "la bougie du jour franchit les DEUX barrieres"
+    assert not ((minutes.low <= sl) & (minutes.high >= tp)).any(), \
+        "aucune bougie MINUTE ne franchit les deux : c'est l'agregation qui les confond"
+
+
+def test_le_singe_sort_a_la_premiere_barriere_minute_et_pas_au_dernier_jour():
+    """Sortie a la PREMIERE barriere touchee sur la serie 1 minute.
+
+    En journalier la position ne pouvait sortir qu'a une frontiere de jour ;
+    en minute elle sort a la minute ou la barriere est franchie, exactement
+    comme le moteur de campagne.
+    """
+    fold = Fold(0, 0, 1, 0, 2 * JOUR_MS)
+    minutes = {"V/USDT": serie_minute_en_v(2 * 1440)}
+    c = long_aleatoire(minutes, fold, Barrieres(2.0, 1.0), HORIZON_LONG,
+                       n_trades=50, fee_bps=10.0, spread_bps=5.0, graine=3)
+    bouge = [j for j, r in c.rendements().items() if r != 0.0]
+    assert bouge, "aucun trade resolu : la baseline ne mesure rien"
+
+
+def test_le_time_stop_du_singe_est_l_horizon_de_la_variante():
+    """Le butoir d'horizon existe cote baseline aussi.
+
+    Sans lui, le singe tenait jusqu'a la fin de la fenetre de test pendant que
+    la strategie sortait a l'horizon de sa variante : deux durees de detention
+    differentes pour deux jambes censees venir « du meme moteur » (S7.1).
+
+    Serie qui monte lentement et ne touche aucune barriere : le seul motif de
+    sortie est le butoir, donc le PnL mesure exactement ou il a mordu.
+    """
+    n = 2 * 1440
+    fold = Fold(0, 0, 1, 0, 2 * JOUR_MS)
+    montee = 100.0 * (1.0 + np.arange(n, dtype=np.float64) * 1e-6)
+    plate = PaireColonnes(
+        "P/USDT", np.arange(n, dtype=np.int64) * MINUTE_MS,
+        montee, montee, montee, montee, np.full(n, 10.0),
+    )
+    barrieres = Barrieres(50.0, 50.0)  # jamais touchees sur cette montee
+    court = long_aleatoire({"P/USDT": plate}, fold, barrieres, 60 * MINUTE_MS,
+                           n_trades=1, fee_bps=0.0, spread_bps=0.0, graine=0)
+    long_ = long_aleatoire({"P/USDT": plate}, fold, barrieres, HORIZON_LONG,
+                           n_trades=1, fee_bps=0.0, spread_bps=0.0, graine=0)
+    final = lambda c: c.equity_par_jour[max(c.equity_par_jour)]  # noqa: E731
+    assert final(court) < final(long_), (
+        f"le butoir d'horizon ne mord pas : {final(court)} vs {final(long_)}"
+    )

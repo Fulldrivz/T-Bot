@@ -17,8 +17,16 @@ est truquee des le depart :
   complet a la fois a l'entree et a la sortie surfacturerait le B&H, donc
   affaiblirait la barre que la strategie doit franchir — un biais dans le
   MAUVAIS sens, puisque c'est cette barre qui garde l'argent reel.
-- `long_aleatoire` sort par les memes barrieres que la strategie et paie son
-  PnL via `pnl_net` (de vrais allers-retours) : le seul endroit qui en calcule un.
+- `long_aleatoire` sort par les memes barrieres que la strategie, SUR LE MEME
+  PAS DE TEMPS (la serie 1 minute, pas une bougie par jour), avec le meme
+  butoir d'horizon, et paie son PnL via `pnl_net` (de vrais allers-retours) :
+  le seul endroit qui en calcule un. Sur une bougie JOURNALIERE, TP et SL
+  tombent tres souvent dans la meme bougie et la convention gelee « le stop
+  l'emporte » impose alors la perte d'office — mesure sur les donnees reelles,
+  TP 2 % / SL 1 % : 9,85 % des jours pour BTC/USDT et 25,80 % pour ETH/USDT,
+  contre 0,0000 % et 0,0005 % des bougies 1 minute. La baseline etait donc
+  poussee au stop par un pur artefact d'agregation, ce qui ABAISSAIT la barre
+  que la strategie doit franchir — le sens dangereux.
 - Aucune des quatre ne passe par `position_size` : elles deploient 100 % du
   capital, la comparaison avec une strategie plafonnee se normalise en
   pourcentage du notionnel des deux cotes, pas au niveau de ces courbes.
@@ -32,6 +40,7 @@ import numpy as np
 from tbot.core.costs import round_trip_cost
 from tbot.core.ledger import pnl_net
 from tbot.core.types import Candle
+from tbot.data.colonnes import PaireColonnes
 from tbot.engine.barrieres import Barrieres, evaluer
 from tbot.validation.folds import JOUR_MS, Fold
 
@@ -147,54 +156,103 @@ def buy_and_hold_btc(
     return Courbe("buy_and_hold_btc", c.equity_par_jour)
 
 
+def _bougie_de(serie: PaireColonnes, i: int) -> Candle:
+    """La i-eme bougie de la serie, materialisee pour `evaluer`."""
+    return Candle(
+        open_time_ms=int(serie.open_time_ms[i]), open=float(serie.open[i]),
+        high=float(serie.high[i]), low=float(serie.low[i]),
+        close=float(serie.close[i]), volume=float(serie.volume[i]),
+    )
+
+
+def _premiere_barriere(
+    serie: PaireColonnes, entry_px: float, barrieres: Barrieres, depart: int
+) -> int | None:
+    """Indice de la PREMIERE bougie qui franchit une barriere, ou None.
+
+    Le balayage est vectorise, mais la decision reste `evaluer` : ce pre-tri ne
+    dit QUE ou regarder — quelle barriere l'emporte et a quel prix le fill se
+    fait restent le fait du seul module qui en decide. Materialiser un `Candle`
+    par minute pour l'interroger couterait des millions d'objets par fold.
+    """
+    tp, sl = barrieres.prix(entry_px)
+    touchees = (serie.low[depart:] <= sl) | (serie.high[depart:] >= tp)
+    if not touchees.any():
+        return None
+    return depart + int(np.argmax(touchees))
+
+
+def _sortie(
+    serie: PaireColonnes, depart: int, entry_px: float, barrieres: Barrieres, horizon_ms: int
+) -> tuple[int, float]:
+    """(indice, prix) de la sortie : barriere, sinon time-stop, sinon liquidation.
+
+    Meme ordre que le moteur de campagne : la barre d'entree est DEJA evaluee
+    pour ses barrieres (le moteur remplit puis evalue au meme pas), et a barre
+    egale la barriere l'emporte sur le butoir d'horizon. Le time-stop sort a
+    l'OUVERTURE de la premiere barre a `horizon_ms` ou plus de l'entree, comme
+    `_fermer_les_touchees`.
+
+    Si ni barriere ni horizon n'est atteint avant la fin de la fenetre :
+    LIQUIDATION FORCEE au close de la derniere bougie, via `pnl_net` (un vrai
+    aller-retour, comme la liquidation implicite de `buy_and_hold`). Sans elle,
+    un trade jamais resolu disparaissait sans PnL ni cout, comme s'il n'avait
+    jamais existe : dans une fenetre haussiere ca SOUS-ESTIME la baseline et
+    AFFAIBLIT la barre — le sens dangereux, puisque c'est cette barre qui garde
+    l'argent reel.
+    """
+    n = len(serie)
+    entree_ts = int(serie.open_time_ms[depart])
+    barriere = _premiere_barriere(serie, entry_px, barrieres, depart)
+    butoir = int(np.searchsorted(serie.open_time_ms, entree_ts + horizon_ms, side="left"))
+    if barriere is not None and (butoir >= n or barriere <= butoir):
+        touche = evaluer(barrieres, entry_px, _bougie_de(serie, barriere))
+        if touche is None:
+            raise ValueError(
+                f"desaccord entre le balayage et `evaluer` a la barre {barriere} : "
+                "le pre-tri ne doit designer que des bougies reellement touchees"
+            )
+        return barriere, touche[1]
+    if butoir < n:
+        return butoir, float(serie.open[butoir])
+    return n - 1, float(serie.close[n - 1])
+
+
 def _simuler_un_trade(
-    prix_par_paire: dict[str, dict[int, Candle]],
+    minutes: dict[str, PaireColonnes],
     paires: list[str],
     jours: list[int],
     barrieres: Barrieres,
+    horizon_ms: int,
     rng: np.random.Generator,
     notional: float,
     fee_bps: float,
     spread_bps: float,
     pnl_par_jour: dict[int, float],
 ) -> None:
-    """Un tirage : paire et jour d'entree uniformes.
+    """Un tirage : paire et instant d'entree uniformes sur la fenetre de test.
 
-    Sortie a la premiere barriere touchee ; si aucune ne l'est jamais avant la
-    fin de la fenetre, LIQUIDATION FORCEE au close du dernier jour, via
-    `pnl_net` (l'entree voulue plus la sortie forcee : un vrai aller-retour,
-    comme la liquidation implicite de `buy_and_hold`). Sans cette sortie
-    forcee, un trade jamais resolu disparaissait sans PnL ni cout, comme s'il
-    n'avait jamais existe : dans une fenetre baissiere ca SURESTIME la
-    baseline (biais cote sur, la barre est trop dure a franchir) ; dans une
-    fenetre haussiere ca la SOUS-ESTIME et AFFAIBLIT la barre - le sens
-    dangereux, puisque c'est cette barre qui garde l'argent reel.
+    L'instant est tire sur la serie 1 MINUTE — « instants tires uniformement
+    sur la fenetre de test » (S7.1) — et l'entree se fait a l'OUVERTURE de
+    cette barre, comme un fill du moteur. La derniere barre n'est jamais tiree :
+    une entree sans barre suivante n'a pas de sortie observable.
     """
-    paire = paires[int(rng.integers(len(paires)))]
-    bougies = prix_par_paire[paire]
-    idx_entree = int(rng.integers(len(jours) - 1))
-    entree = jours[idx_entree]
-    if entree not in bougies:
-        raise KeyError(f"aucune bougie pour {paire!r} au jour {entree}")
-    entry_px = bougies[entree].close
+    serie = minutes[paires[int(rng.integers(len(paires)))]]
+    depart = int(rng.integers(len(serie) - 1))
+    entry_px = float(serie.open[depart])
     qty = notional / entry_px
-    for jour in jours[idx_entree + 1 :]:
-        if jour not in bougies:
-            raise KeyError(f"aucune bougie pour {paire!r} au jour {jour}")
-        resultat = evaluer(barrieres, entry_px, bougies[jour])
-        if resultat is None:
-            continue
-        _, exit_px = resultat
-        pnl_par_jour[jour] += pnl_net(entry_px, exit_px, qty, fee_bps, spread_bps)
-        return
-    dernier = jours[-1]
-    pnl_par_jour[dernier] += pnl_net(entry_px, bougies[dernier].close, qty, fee_bps, spread_bps)
+    indice, exit_px = _sortie(serie, depart, entry_px, barrieres, horizon_ms)
+    ecoule = (int(serie.open_time_ms[indice]) - jours[0]) // JOUR_MS
+    pnl_par_jour[jours[min(max(ecoule, 0), len(jours) - 1)]] += pnl_net(
+        entry_px, exit_px, qty, fee_bps, spread_bps
+    )
 
 
 def long_aleatoire(
-    prix_par_paire: dict[str, dict[int, Candle]],
+    minutes: dict[str, PaireColonnes],
     fold: Fold,
     barrieres: Barrieres,
+    horizon_ms: int,
     n_trades: int,
     fee_bps: float,
     spread_bps: float,
@@ -209,22 +267,33 @@ def long_aleatoire(
     seuls la fenetre de test et les prix (deja disponibles au fold) alimentent
     le tirage — mais une contrainte de comparabilite : comparer a nombre
     d'operations egal, pas a capital egal, et pas via `position_size`.
+
+    `minutes` porte la serie au PAS NATIF du magasin, et `horizon_ms` celui de
+    la variante : c'est ce que le S7.1 appelle « le meme moteur ». Evaluer ces
+    memes barrieres sur une bougie par jour forcait le stop dans 9,85 % (BTC) a
+    25,80 % (ETH) des entrees par pur artefact d'agregation.
     """
-    paires = sorted(prix_par_paire)
+    paires = sorted(minutes)
     if not paires:
         raise ValueError("aucune paire disponible pour le tirage aleatoire")
     if n_trades <= 0:
         raise ValueError(f"n_trades doit etre strictement positif, recu {n_trades}")
+    if horizon_ms <= 0:
+        raise ValueError(f"horizon_ms doit etre strictement positif, recu {horizon_ms}")
     jours = _jours_test(fold)
     if len(jours) < 2:
         raise ValueError("fenetre de test trop courte pour un tirage aleatoire")
+    for pair in paires:
+        if len(minutes[pair]) < 2:
+            raise ValueError(f"{pair!r} n'a qu'une bougie sur la fenetre de test : "
+                             "aucune sortie n'y est observable")
 
     rng = np.random.default_rng(graine)
     notional = 1.0 / n_trades
     pnl_par_jour = dict.fromkeys(jours, 0.0)
     for _ in range(n_trades):
         _simuler_un_trade(
-            prix_par_paire, paires, jours, barrieres, rng,
+            minutes, paires, jours, barrieres, horizon_ms, rng,
             notional, fee_bps, spread_bps, pnl_par_jour,
         )
 

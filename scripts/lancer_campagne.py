@@ -31,14 +31,13 @@ from scripts.excedents_campagne import (  # noqa: E402
     empreinte_donnees,
     excedents_de_variante,
     longueur_bloc_jours,
-    series_journalieres,
     sha_git_courant,
+    univers_commun,
 )
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.validation import bootstrap, campagne, jackknife, romano_wolf  # noqa: E402
 from tbot.validation.folds import Fold, decouper  # noqa: E402
 from tbot.validation.journal_campagne import JournalSature  # noqa: E402
-from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
 from tbot.validation.registre import Registre, hash_gel, hash_grille  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
@@ -325,12 +324,17 @@ def lancer(
     declaration = declaration_ex_ante(scellees, alpha, edge_economique)
     print("[2/9] " + _rendre_declaration(declaration, alpha))
     variantes = variantes_de_grille(grille, spread_bps)
-    print(f"[3/9] campagne : {len(variantes)} variante(s) x {len(folds)} fold(s)")
+    # L'univers commun est arrete AVANT la campagne : la strategie et les
+    # quatre baselines portent sur les MEMES paires, ou le S5.6 ne neutralise
+    # plus rien. `excedents_de_variante` refuse ensuite tout trade hors univers.
+    marches = {f.index: univers_commun(racine_klines, f) for f in folds}
+    print(f"[3/9] campagne : {len(variantes)} variante(s) x {len(folds)} fold(s), "
+          f"univers commun de {min(len(m[0]) for m in marches.values())} a "
+          f"{max(len(m[0]) for m in marches.values())} paires")
     resultats = campagne.executer(racine_klines, folds, variantes, strategie_fabrique,
-                                  racine_bases, k_max)
+                                  racine_bases, k_max,
+                                  univers_par_fold={f.index: marches[f.index][0] for f in folds})
     print("[4/9] quatre baselines et excedents journaliers")
-    marches = {f.index: series_journalieres(racine_klines, paires_du_fold(racine_klines, f), f)
-               for f in folds}
     excedents, rendements = {}, {}
     for variante in variantes:
         excedents[variante.nom], rendements[variante.nom] = excedents_de_variante(

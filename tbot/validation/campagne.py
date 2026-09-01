@@ -146,6 +146,7 @@ def executer(
     racine_klines: Path, folds: Iterable[Fold], variantes: Iterable[Variante],
     strategie_fabrique: Callable[[Variante], StrategiePortefeuille], racine_bases: Path,
     k_max: int = 3, plafond_journal_octets: int = PLAFOND_JOURNAL_OCTETS_DEFAUT,
+    univers_par_fold: dict[int, list[str]] | None = None,
 ) -> dict[str, dict[int, ResultatFold]]:
     """Rejoue toutes les variantes sur tous les folds, au niveau portefeuille.
 
@@ -154,7 +155,13 @@ def executer(
     rappelee a chaque fois, AVEC la variante — c'est ainsi qu'une strategie
     sait sous quelles barrieres et quel horizon elle tourne, et le moteur
     refuse ensuite toute intention qui s'en ecarterait.
-    `plafond_journal_octets` s'oppose a chaque fold."""
+    `plafond_journal_octets` s'oppose a chaque fold.
+
+    `univers_par_fold` impose l'univers, DEJA classe par volume : c'est par la
+    que le pilote sert le MEME univers a la strategie et aux baselines. Le
+    laisser a None fait recalculer `paires_du_fold`, ce qui convient a un usage
+    isole mais laisserait les deux cotes de la barre diverger dans le harnais —
+    mesure : 13 trades sur une paire que le benchmark avait ecartee."""
     racine_klines, racine_bases = Path(racine_klines), Path(racine_bases)
     variantes = list(variantes)
     if k_max <= 0:
@@ -170,7 +177,10 @@ def executer(
         # L'univers du fold est classe par volume du train : cet ordre est
         # SERVI au moteur, il n'est pas informatif. Le retrier alphabetiquement
         # jetterait la selection que `paires_du_fold` vient de faire.
-        paires = paires_du_fold(racine_klines, fold)
+        paires = (paires_du_fold(racine_klines, fold) if univers_par_fold is None
+                  else list(univers_par_fold[fold.index]))
+        if not paires:
+            raise ValueError(f"univers vide au fold {fold.index} : rien a rejouer")
         marche = marche_du_fold(racine_klines, paires, fold)
         for variante in variantes:
             resultats[variante.nom][fold.index] = _executer_un_fold(

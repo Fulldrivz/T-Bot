@@ -8,12 +8,18 @@ humain — et aucun test ne doit dependre de son existence.
 """
 
 import json
+import sqlite3
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from scripts import lancer_campagne
+from scripts.excedents_campagne import (
+    excedents_de_variante,
+    series_journalieres,
+    univers_commun,
+)
 from scripts.lancer_campagne import (
     ALPHA_PLANCHER,
     BASELINES,
@@ -27,7 +33,6 @@ from scripts.lancer_campagne import (
     longueur_bloc_jours,
     mesures_de_grille,
     porte_complete,
-    series_journalieres,
     sha_git_courant,
     verifier_avant_run,
 )
@@ -627,3 +632,72 @@ def test_le_marquage_sous_puissante_depend_bien_des_mesures_scellees():
     lire = lambda g: declaration_ex_ante(g["mesures"], 0.0125, 0.5)[0]["sous_puissante"]  # noqa: E731
     assert lire(honnete) is False
     assert lire(truquee) is True
+
+
+# --------------------------------------------------------------------------
+# Un seul univers par fold, servi aux DEUX cotes de la barre (S4 / S5.6).
+# --------------------------------------------------------------------------
+
+
+def marche_avec_une_paire_trouee(tmp_path, jour_manquant: int = 150) -> Path:
+    """BTC et AAA completes, BBB amputee d'un jour calendaire DANS le test."""
+    magasin = tmp_path / "klines"
+    store = KlineStore(magasin)
+    store.ecrire("BTC/USDT", bougies_journalieres(220, 1))
+    store.ecrire("AAA/USDT", bougies_journalieres(220, 2))
+    store.ecrire("BBB/USDT", [
+        b for b in bougies_journalieres(220, 3) if b.open_time_ms != jour_manquant * JOUR_MS
+    ])
+    return magasin
+
+
+FOLD_TROUE = Fold(0, 0, 130 * JOUR_MS, 132 * JOUR_MS, 192 * JOUR_MS)
+
+
+def test_l_univers_commun_ecarte_la_paire_trouee_avant_la_campagne(tmp_path):
+    """Les paires que `series_journalieres` ecarte sortent de l'univers AVANT
+    le rejeu, pas apres : sinon la strategie les trade et le benchmark non.
+
+    Mesure du panel avant correction, meme fixture : « univers de la STRATEGIE
+    ['AAA/USDT', 'BBB/USDT', 'BTC/USDT'] » contre « univers du BENCHMARK
+    ['AAA/USDT', 'BTC/USDT'] », et 13 trades sur BBB/USDT, hors de l'univers
+    sur lequel les quatre baselines etaient calculees.
+    """
+    magasin = marche_avec_une_paire_trouee(tmp_path)
+    univers, prix, bougies = univers_commun(magasin, FOLD_TROUE)
+    assert "BBB/USDT" not in univers
+    assert set(univers) == set(prix) == set(bougies)
+
+
+def test_aucun_trade_hors_de_l_univers_des_baselines(tmp_path):
+    """Fail-closed si l'ecart persiste : la campagne complete ne doit trader
+    aucune paire absente du benchmark, et le pilote refuse si elle le fait."""
+    magasin = marche_avec_une_paire_trouee(tmp_path)
+    grille = grille_factice(1)
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_gel"], 0.0, "grille gelee", "sha0", "d0")
+    lancer(
+        racine_klines=magasin, racine_bases=tmp_path / "bases", registre=registre,
+        grille=grille, strategie_fabrique=StrategieRythmee, folds=[FOLD_TROUE],
+        sortie=tmp_path, n_tirages=200,
+    )
+    conn = sqlite3.connect(tmp_path / "bases" / "ledger.sqlite")
+    tradees = {r[0] for r in conn.execute("SELECT DISTINCT pair FROM trades")}
+    conn.close()
+    assert tradees and "BBB/USDT" not in tradees, f"paires tradees : {sorted(tradees)}"
+
+
+def test_un_trade_hors_univers_refuse_le_verdict(tmp_path):
+    """La garde est opposee la ou les deux cotes se rencontrent, pas en amont :
+    un univers force plus large que celui des baselines doit LEVER."""
+    magasin = marche_avec_une_paire_trouee(tmp_path)
+    variante = campagne_mod.Variante("v", 12 * 3600_000, BARRIERES, 5.0)
+    campagne_mod.executer(
+        magasin, [FOLD_TROUE], [variante], strategie_fabrique=StrategieRythmee,
+        racine_bases=tmp_path / "bases", k_max=3,
+        univers_par_fold={0: ["BTC/USDT", "AAA/USDT", "BBB/USDT"]},
+    )
+    marches = {0: univers_commun(magasin, FOLD_TROUE)}
+    with pytest.raises(ValueError, match="hors de l'univers"):
+        excedents_de_variante(marches, tmp_path / "bases", [FOLD_TROUE], variante,
+                              {0: None}, graine=0)

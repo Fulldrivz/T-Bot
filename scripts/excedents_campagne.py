@@ -30,6 +30,7 @@ from tbot.core.types import Candle  # noqa: E402
 from tbot.data.colonnes import FenetreVide, PaireColonnes, charger, fenetre  # noqa: E402
 from tbot.validation import baselines, campagne  # noqa: E402
 from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold  # noqa: E402
+from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
 
 RACINE_PROJET = Path(__file__).resolve().parent.parent
 KLINES = RACINE_PROJET / "data" / "klines"
@@ -121,8 +122,37 @@ def series_journalieres(
     return prix, bougies
 
 
-def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> tuple[baselines.Courbe, int]:
-    """Equity journaliere de la strategie, et son nombre de trades.
+def univers_commun(
+    racine_klines: Path, fold: Fold
+) -> tuple[list[str], dict[str, dict[int, float]], dict[str, dict[int, Candle]]]:
+    """L'UNIQUE univers du fold, servi a la strategie ET aux baselines.
+
+    `paires_du_fold` classe par volume du train, `series_journalieres` ecarte
+    ensuite les paires dont la fenetre de test est trouee. L'intersection est
+    calculee ICI, une fois, AVANT la campagne — et c'est elle qui part des deux
+    cotes de la barre.
+
+    Sans ce point unique, la strategie tradait les paires que le benchmark
+    avait ecartees (mesure : 13 trades sur une paire absente du benchmark), ce
+    qui casse exactement l'argument de neutralisation du biais de survie du
+    S5.6 : il « ne tient que si strategie et benchmark portent sur la MEME
+    fenetre ». Les paires ecartees sont celles qui s'interrompent — halte,
+    migration, delisting — donc typiquement les pires : leur retrait renforce
+    le benchmark, mais laisser la strategie les jouer compte tout gain qu'elle
+    en tire sans contrepartie.
+
+    L'ordre par volume est PRESERVE par la filtration : c'est lui qui decide
+    quelles paires sont servies quand `k_max` borne la capacite.
+    """
+    paires = paires_du_fold(racine_klines, fold)
+    prix, bougies = series_journalieres(racine_klines, paires, fold)
+    return [p for p in paires if p in prix], prix, bougies
+
+
+def courbe_strategie(
+    chemin_ledger: Path, run_id: str, fold: Fold
+) -> tuple[baselines.Courbe, int, set[str]]:
+    """Equity journaliere de la strategie, son nombre de trades, ses paires.
 
     Batie sur les trades FERMES, attribues a leur jour de sortie : une position
     encore ouverte ne se valorise pas au prix d'une autre minute. La cloture de
@@ -145,7 +175,8 @@ def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> tuple[base
     for jour in jours:
         cumul += pnl_par_jour[jour]
         equity[jour] = cumul / campagne.CAPITAL_BASE
-    return baselines.Courbe("strategie", equity), len(lignes)
+    return (baselines.Courbe("strategie", equity), len(lignes),
+            {str(ligne["pair"]) for ligne in lignes})
 
 
 def excedents_du_fold(
@@ -178,13 +209,24 @@ def excedents_de_variante(marches, racine_bases, folds, variante, resultats, gra
     Le rendement rendu est celui sur NOTIONNEL deploye, moyenne des folds :
     rapporte au capital de depart, il vaudrait 56x le chiffre qui autorise
     l'engagement d'argent reel.
+
+    `marches[index] = (univers, prix, bougies)` — l'univers voyage AVEC les
+    prix pour que la garde d'univers commun soit opposee la ou les deux cotes
+    de la barre se rencontrent, et non dans un appelant qui pourrait l'oublier.
     """
     excedents: dict[str, dict[int, float]] = {nom: {} for nom in BASELINES}
     for fold in folds:
-        prix, bougies = marches[fold.index]
-        courbe, n_trades = courbe_strategie(
+        univers, prix, bougies = marches[fold.index]
+        courbe, n_trades, tradees = courbe_strategie(
             Path(racine_bases) / "ledger.sqlite", campagne.run_id_de(fold.index, variante), fold
         )
+        hors_univers = sorted(tradees - set(univers))
+        if hors_univers:
+            raise ValueError(
+                f"{variante.nom!r} au fold {fold.index} a trade {hors_univers}, hors de "
+                "l'univers sur lequel les baselines sont calculees — un seul univers par "
+                "fold, servi aux deux cotes de la barre (S4/S5.6), ou aucun verdict"
+            )
         for nom, d in excedents_du_fold(courbe, prix, bougies, fold, variante, n_trades,
                                         graine + fold.index).items():
             excedents[nom].update(d)

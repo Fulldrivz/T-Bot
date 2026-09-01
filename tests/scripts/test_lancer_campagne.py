@@ -25,6 +25,7 @@ from scripts.lancer_campagne import (
     BASELINES,
     CONDUITE_ECRITE,
     EDGE_BORNE_BASSE_PCT,
+    SPREAD_BPS_DEFAUT,
     charger_grille,
     code_de_sortie,
     consigner_verdict,
@@ -38,6 +39,7 @@ from scripts.lancer_campagne import (
     verifier_avant_run,
 )
 from scripts.parametriser_grille import geler, grille_a_balayer
+from tbot.core.costs import FEE_BPS_DEFAUT, PLANCHER_COUT_PCT, round_trip_cost
 from tbot.core.types import Candle
 from tbot.data.klines import KlineStore
 from tbot.engine.barrieres import Barrieres
@@ -782,3 +784,24 @@ def test_la_borne_basse_par_trade_pondere_par_le_NOMBRE_de_trades():
     resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2, edges, n_tirages=400)
     assert resultat["edge_moyen_net_par_trade"] < 0.0
     assert "edge_moyen_net_par_trade" in resultat["echecs"]
+
+
+def test_le_cout_du_verdict_atteint_le_plancher_de_la_spec():
+    """S1.3 : l'edge brut par trade doit depasser 0,27 % l'aller-retour.
+
+    Mesure du panel avant correction : la passe de gel facturait
+    PLANCHER_COUT_PCT = 0,27 %, la campagne qui juge la grille gelee 0,2500 %
+    — 0,02 point de % d'ecart par aller-retour, 8,0 % du cout facture, soit
+    toute la marge de slippage que la spec avait ajoutee pour proteger la barre.
+    """
+    aller_retour_pct = round_trip_cost(1.0, SPREAD_BPS_DEFAUT, FEE_BPS_DEFAUT) * 100.0
+    assert aller_retour_pct == pytest.approx(PLANCHER_COUT_PCT)
+    assert aller_retour_pct >= PLANCHER_COUT_PCT
+
+
+def test_le_spread_facture_est_celui_des_variantes_de_grille():
+    """Un unique point d'injection : le spread entre par la `Variante` et
+    alimente la strategie ET les baselines, jamais deux modeles cote a cote."""
+    grille = grille_factice(2)
+    variantes = lancer_campagne.variantes_de_grille(grille)
+    assert {v.spread_bps for v in variantes} == {SPREAD_BPS_DEFAUT}

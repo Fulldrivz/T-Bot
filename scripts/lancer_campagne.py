@@ -76,7 +76,21 @@ gels compris : apres la declaration de gel et CAMPAGNES_MAX - 1 verdicts il rest
 cette valeur, et en dessous la suivante serait une variante de plus, pas une campagne.
 Corollaire : une continuation qui RE-GELE consomme un cran, il n'en reste alors que deux."""
 
-SPREAD_BPS_DEFAUT = 5.0
+SPREAD_BPS_DEFAUT = 7.0
+"""Spread facture par la campagne, en bps. Avec FEE_BPS_DEFAUT = 10, l'aller-retour vaut
+2 x 10 + 7 = 27 bps = 0,27 %, soit exactement PLANCHER_COUT_PCT — le plancher du S1.3.
+
+Le plancher MESURE vaut 0,2504 % (0,20 % de frais + 0,0504 % de spread median) ; la spec
+l'arrondit vers le haut a 0,27 % « pour couvrir un slippage jamais mesure ». A 5,0 bps la
+campagne facturait 0,2500 % l'aller-retour, c'est-a-dire le spread median NU : la marge de
+slippage que la spec avait ajoutee pour proteger la barre etait perdue entre la passe de gel
+(qui facture bien 0,27 %) et la campagne qui juge la grille gelee — 0,02 point de % par
+aller-retour, 8,0 % du cout facture.
+
+Le sous-facturage n'est pas symetrique : une strategie sous barrieres tourne bien plus vite
+qu'un buy-and-hold, donc facturer moins abaisse la barre d'autant plus que la strategie trade —
+exactement le cote que la marge existe pour proteger. Et les paires reellement tradees ont un
+spread plus large que la mediane, jamais plus etroit."""
 
 
 def charger_grille(chemin: Path = GRILLE_GELEE) -> dict:

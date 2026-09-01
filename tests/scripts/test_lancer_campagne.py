@@ -24,6 +24,7 @@ from scripts.lancer_campagne import (
     ALPHA_PLANCHER,
     BASELINES,
     CONDUITE_ECRITE,
+    EDGE_BORNE_BASSE_PCT,
     charger_grille,
     code_de_sortie,
     consigner_verdict,
@@ -150,6 +151,12 @@ def serie(valeurs: list[float], depart: int = 0) -> dict[int, float]:
 def excedents_gagnants(n: int = 60) -> dict[str, dict[int, float]]:
     """Quatre excedents journaliers constants et positifs : la porte s'ouvre."""
     return {nom: serie([0.001] * n) for nom in BASELINES}
+
+
+def edges_gagnants(n: int = 60, edge_pct: float = 0.8) -> dict[int, list[float]]:
+    """Trois trades par jour a edge constant : moyenne et borne basse valent
+    `edge_pct`, donc les deux seuils du S7.5 (0,5 % et 0,3 %) sont franchis."""
+    return {i * JOUR_MS: [edge_pct] * 3 for i in range(n)}
 
 
 # --------------------------------------------------------------------------
@@ -301,7 +308,7 @@ def test_les_mesures_completes_sont_rendues():
 def test_la_porte_s_ouvre_quand_les_quatre_baselines_sont_battues():
     resultat = porte_complete(
         excedents_gagnants(), rendement_net=0.01, alpha=0.00625,
-        longueur_bloc=2, n_tirages=200,
+        longueur_bloc=2, edges_par_jour=edges_gagnants(), n_tirages=200,
     )
     assert resultat["passe"] is True
     assert resultat["echecs"] == []
@@ -311,7 +318,8 @@ def test_une_seule_baseline_non_battue_ferme_la_porte():
     """Conjonction : le test intersection-union n'accorde aucune moyenne."""
     excedents = excedents_gagnants()
     excedents["cash"] = serie([-0.001] * 60)
-    resultat = porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+    resultat = porte_complete(excedents, 0.01, 0.00625, 2, edges_gagnants(),
+                              n_tirages=200)
     assert resultat["passe"] is False
     assert resultat["echecs"] == ["excedent_cash"]
 
@@ -321,7 +329,8 @@ def test_chaque_condition_qui_echoue_est_nommee():
     excedents = excedents_gagnants()
     excedents["cash"] = serie([-0.001] * 60)
     excedents["buy_and_hold"] = serie([-0.001] * 60)
-    resultat = porte_complete(excedents, -0.02, 0.00625, 2, n_tirages=200)
+    resultat = porte_complete(excedents, -0.02, 0.00625, 2, edges_gagnants(),
+                              n_tirages=200)
     assert resultat["echecs"] == [
         "excedent_buy_and_hold", "excedent_cash", "rendement_absolu_net"
     ]
@@ -329,13 +338,15 @@ def test_chaque_condition_qui_echoue_est_nommee():
 
 def test_un_rendement_absolu_negatif_ferme_la_porte():
     """Un bot a -10 % bat un buy-and-hold a -78 % : la porte exige aussi le zero."""
-    resultat = porte_complete(excedents_gagnants(), -0.10, 0.00625, 2, n_tirages=200)
+    resultat = porte_complete(excedents_gagnants(), -0.10, 0.00625, 2,
+                              edges_gagnants(), n_tirages=200)
     assert resultat["passe"] is False
     assert "rendement_absolu_net" in resultat["echecs"]
 
 
 def test_le_seuil_economique_btc_est_affiche_et_declare_non_teste():
-    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2, n_tirages=200)
+    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2,
+                              edges_gagnants(), n_tirages=200)
     assert resultat["seuil_economique_btc"] == pytest.approx(0.001 * 60)
     assert resultat["seuil_economique_btc_teste"] is False
 
@@ -345,7 +356,8 @@ def test_le_seuil_economique_btc_ne_bloque_jamais():
     Seule la borne basse contre BTC est opposable."""
     excedents = excedents_gagnants()
     excedents["buy_and_hold_btc"] = serie([-0.001] * 60)
-    resultat = porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+    resultat = porte_complete(excedents, 0.01, 0.00625, 2, edges_gagnants(),
+                              n_tirages=200)
     assert resultat["seuil_economique_btc"] < 0
     assert "seuil_economique_btc" not in resultat["echecs"]
     assert resultat["echecs"] == ["excedent_buy_and_hold_btc"]
@@ -356,7 +368,7 @@ def test_la_porte_refuse_une_baseline_manquante():
     excedents = excedents_gagnants()
     del excedents["long_aleatoire"]
     with pytest.raises(ValueError, match="long_aleatoire"):
-        porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+        porte_complete(excedents, 0.01, 0.00625, 2, edges_gagnants(), n_tirages=200)
 
 
 def test_la_porte_leve_plutot_que_de_conclure_sur_une_serie_sous_puissante():
@@ -365,7 +377,7 @@ def test_la_porte_leve_plutot_que_de_conclure_sur_une_serie_sous_puissante():
     excedents = excedents_gagnants(40)
     excedents["cash"] = serie([i * 0.001 for i in range(40)])
     with pytest.raises(PuissanceInsuffisante):
-        porte_complete(excedents, 0.01, 0.00625, 2, n_tirages=200)
+        porte_complete(excedents, 0.01, 0.00625, 2, edges_gagnants(), n_tirages=200)
 
 
 # --------------------------------------------------------------------------
@@ -706,3 +718,67 @@ def test_un_trade_hors_univers_refuse_le_verdict(tmp_path):
     with pytest.raises(ValueError, match="hors de l'univers"):
         excedents_de_variante(marches, tmp_path / "bases", [FOLD_TROUE], variante,
                               {0: None}, graine=0)
+
+
+# --------------------------------------------------------------------------
+# Les deux seuils economiques du S7.5, opposes par la porte.
+# --------------------------------------------------------------------------
+
+
+def test_un_edge_moyen_sous_le_demi_pourcent_ferme_la_porte():
+    """S7.5 : « edge moyen net >= 0,5 %/trade ». Le seuil n'etait oppose nulle part.
+
+    `EDGE_ECONOMIQUE_PCT` ne servait qu'a la declaration ex ante, et la porte ne
+    testait que quatre bornes basses d'excedent JOURNALIER contre zero : une
+    variante a edge positif mais derisoire — bien sous le plancher de cout de
+    0,27 % l'aller-retour du S1.3 — la franchissait.
+    """
+    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2,
+                              edges_gagnants(edge_pct=0.4), n_tirages=200)
+    assert resultat["passe"] is False
+    assert "edge_moyen_net_par_trade" in resultat["echecs"]
+    assert resultat["edge_moyen_net_par_trade"] == pytest.approx(0.4)
+
+
+def test_une_borne_basse_d_edge_sous_trois_dixiemes_ferme_la_porte():
+    """S7.5 : « borne basse unilaterale > 0,3 % ». Une moyenne au-dessus de 0,5 %
+    ne suffit pas si l'intervalle descend sous 0,3 % — c'est le second seuil, et
+    il est exige EN MEME TEMPS que le premier."""
+    rng = np.random.default_rng(4)
+    bruyants = {i * JOUR_MS: [float(v) for v in rng.normal(0.6, 4.0, 3)] for i in range(60)}
+    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2, bruyants, n_tirages=400)
+    assert resultat["borne_basse_edge_par_trade"] <= EDGE_BORNE_BASSE_PCT
+    assert "borne_basse_edge_par_trade" in resultat["echecs"]
+    assert resultat["passe"] is False
+
+
+def test_les_deux_seuils_du_S7_5_sont_nommes_dans_les_echecs():
+    """Jamais un booleen agrege : on doit savoir LAQUELLE des deux a manque."""
+    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2,
+                              edges_gagnants(edge_pct=0.05), n_tirages=200)
+    assert set(resultat["echecs"]) == {"edge_moyen_net_par_trade", "borne_basse_edge_par_trade"}
+
+
+def test_zero_trade_n_est_pas_un_edge_nul():
+    """Aucune operation ne demontre aucun edge : les deux conditions echouent,
+    nommees, sans qu'un bootstrap soit tente sur une serie vide."""
+    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2,
+                              {i * JOUR_MS: [] for i in range(60)}, n_tirages=200)
+    assert resultat["passe"] is False
+    assert "edge_moyen_net_par_trade" in resultat["echecs"]
+    assert "borne_basse_edge_par_trade" in resultat["echecs"]
+
+
+def test_la_borne_basse_par_trade_pondere_par_le_NOMBRE_de_trades():
+    """Le bloc reste le JOUR, mais la statistique est par TRADE.
+
+    Moyenner des moyennes journalieres donnerait le meme poids a un jour d'un
+    trade et a un jour de vingt. Ici un seul jour porte 100 trades a -1 % et
+    les autres un trade a +1 % : la moyenne par trade est negative, la moyenne
+    des moyennes journalieres serait positive.
+    """
+    edges = {i * JOUR_MS: [1.0] for i in range(60)}
+    edges[0] = [-1.0] * 100
+    resultat = porte_complete(excedents_gagnants(), 0.01, 0.00625, 2, edges, n_tirages=400)
+    assert resultat["edge_moyen_net_par_trade"] < 0.0
+    assert "edge_moyen_net_par_trade" in resultat["echecs"]

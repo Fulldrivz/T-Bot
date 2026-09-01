@@ -43,36 +43,44 @@ def _echantillon(d_par_jour: dict[int, float]) -> np.ndarray:
     return np.asarray([d_par_jour[j] for j in sorted(d_par_jour)], dtype=np.float64)
 
 
-def _moyennes_bootstrap(
-    valeurs: np.ndarray, n_tirages: int, graine: int, longueur_bloc: int
-) -> np.ndarray:
-    """Bootstrap par BLOCS MOBILES : on tire des tranches contigues, pas des jours isoles.
+def _lots_d_indices(n: int, n_tirages: int, graine: int, longueur_bloc: int):
+    """Matrices d'indices du bootstrap par BLOCS MOBILES, rendues par lots.
 
-    Un bloc de longueur 1 detruit la structure serielle. Mesure avant correction :
-    couverture 33,0 % a phi=0,90 et 17,7 % a phi=0,97, et l'intervalle RETRECIT
-    au lieu de s'elargir — il ment sans avertir, sur le chiffre qui autorise
-    l'engagement d'argent reel.
+    UNIQUE implementation du tirage : toute statistique reechantillonnee du
+    harnais passe par ici, sinon deux schemas de blocs cohabiteraient et le
+    « meme bloc partout » du S7.3 ne serait plus verifiable.
+
+    Un bloc de longueur 1 detruit la structure serielle. Mesure avant
+    correction : couverture 33,0 % a phi=0,90 et 17,7 % a phi=0,97, et
+    l'intervalle RETRECIT au lieu de s'elargir — il ment sans avertir, sur le
+    chiffre qui autorise l'engagement d'argent reel.
     """
     if longueur_bloc < 1:
         raise ValueError(f"longueur_bloc doit valoir au moins 1, recu {longueur_bloc}")
-    rng = np.random.default_rng(graine)
-    n = valeurs.size
     if longueur_bloc >= n:
         raise ValueError(
             f"longueur_bloc={longueur_bloc} >= {n} observations : "
             "aucun bloc mobile n'est tirable"
         )
+    rng = np.random.default_rng(graine)
     n_blocs = int(np.ceil(n / longueur_bloc))
     n_departs = n - longueur_bloc + 1
     decalages = np.arange(longueur_bloc)
-    moyennes = np.empty(n_tirages, dtype=np.float64)
     fait = 0
     while fait < n_tirages:
         lot = min(TAILLE_LOT, n_tirages - fait)
         departs = rng.integers(0, n_departs, size=(lot, n_blocs))
-        indices = (departs[:, :, None] + decalages).reshape(lot, -1)[:, :n]
-        moyennes[fait : fait + lot] = valeurs[indices].mean(axis=1)
+        yield fait, (departs[:, :, None] + decalages).reshape(lot, -1)[:, :n]
         fait += lot
+
+
+def _moyennes_bootstrap(
+    valeurs: np.ndarray, n_tirages: int, graine: int, longueur_bloc: int
+) -> np.ndarray:
+    """Moyenne de chaque reechantillon par blocs mobiles."""
+    moyennes = np.empty(n_tirages, dtype=np.float64)
+    for debut, indices in _lots_d_indices(valeurs.size, n_tirages, graine, longueur_bloc):
+        moyennes[debut : debut + indices.shape[0]] = valeurs[indices].mean(axis=1)
     return moyennes
 
 
@@ -109,6 +117,50 @@ def borne_basse(
         raise ValueError(f"alpha doit etre dans ]0,1[, recu {alpha}")
     moyennes = _moyennes_bootstrap(_echantillon(d_par_jour), n_tirages, graine, longueur_bloc)
     return float(np.quantile(moyennes, alpha))
+
+
+def borne_basse_par_trade(
+    edges_par_jour: dict[int, list[float]],
+    longueur_bloc: int,
+    alpha: float = 0.05,
+    n_tirages: int = 20_000,
+    graine: int = 0,
+) -> float:
+    """Borne basse UNILATERALE de l'edge moyen net PAR TRADE (spec S7.5).
+
+    Le bloc reste le JOUR CALENDAIRE — l'unite indivisible du S7.3 — mais la
+    statistique recalculee sur chaque tirage est la moyenne par TRADE : somme
+    des edges des jours tires divisee par le NOMBRE de trades tires. Moyenner
+    des moyennes journalieres donnerait le meme poids a un jour d'un trade et a
+    un jour de vingt, alors que le §7.5 parle d'un edge par trade (n = 80,
+    sigma = 1,341 %/trade dans son propre chiffrage).
+
+    Un jour sans trade compte comme un jour a zero trade : il entre dans le
+    tirage (c'est un jour de la fenetre) sans peser sur la moyenne. Un tirage
+    qui ne ramenerait AUCUN trade n'a pas de moyenne : il est ecarte, et si
+    aucun tirage n'en ramene, la fonction leve plutot que de rendre un chiffre.
+    """
+    if not 0 < alpha < 1:
+        raise ValueError(f"alpha doit etre dans ]0,1[, recu {alpha}")
+    if not edges_par_jour:
+        raise ValueError("aucun jour : la borne basse de l'edge par trade n'existe pas")
+    jours = sorted(edges_par_jour)
+    sommes = np.array([float(sum(edges_par_jour[j])) for j in jours], dtype=np.float64)
+    comptes = np.array([len(edges_par_jour[j]) for j in jours], dtype=np.float64)
+    if comptes.sum() <= 0:
+        raise ValueError(
+            "aucun trade sur la fenetre : un edge par trade ne se calcule pas sur zero "
+            "operation, et le rendre nul le ferait passer pour un edge mesure"
+        )
+    moyennes: list[np.ndarray] = []
+    for _, indices in _lots_d_indices(sommes.size, n_tirages, graine, longueur_bloc):
+        n_tires = comptes[indices].sum(axis=1)
+        utilisables = n_tires > 0
+        moyennes.append(sommes[indices].sum(axis=1)[utilisables] / n_tires[utilisables])
+    tirees = np.concatenate(moyennes)
+    if tirees.size == 0:
+        raise ValueError("aucun reechantillon ne ramene un seul trade : borne indefinie")
+    return float(np.quantile(tirees, alpha))
 
 
 def _serie_ar1(

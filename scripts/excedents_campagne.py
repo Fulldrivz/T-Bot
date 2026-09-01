@@ -20,6 +20,7 @@ import hashlib
 import math
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -168,10 +169,21 @@ def univers_commun(
     return [p for p in paires if p in prix], prix, minutes
 
 
-def courbe_strategie(
-    chemin_ledger: Path, run_id: str, fold: Fold
-) -> tuple[baselines.Courbe, int, set[str]]:
-    """Equity journaliere de la strategie, son nombre de trades, ses paires.
+@dataclass(frozen=True, slots=True)
+class Rejeu:
+    """Ce qu'un couple (fold, variante) rend au harnais, lu du ledger seul."""
+
+    courbe: baselines.Courbe
+    n_trades: int
+    paires: set[str]
+    edges_par_jour: dict[int, list[float]]
+    """Edge net de chaque trade, en % du notionnel engage, range au jour de
+    sortie. C'est la statistique du S7.5 (« edge moyen net >= 0,5 %/trade »),
+    et le jour est le bloc indivisible du S7.3."""
+
+
+def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> Rejeu:
+    """Equity journaliere de la strategie, ses trades, ses paires, ses edges.
 
     Batie sur les trades FERMES, attribues a leur jour de sortie : une position
     encore ouverte ne se valorise pas au prix d'une autre minute. La cloture de
@@ -181,6 +193,7 @@ def courbe_strategie(
     ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT)
     jours = list(range(fold.test_debut_ms, fold.test_fin_ms, JOUR_MS))
     pnl_par_jour = dict.fromkeys(jours, 0.0)
+    edges: dict[int, list[float]] = {j: [] for j in jours}
     lignes = ledger.raw_rows()
     for ligne in lignes:
         if ligne["exit_ts_ms"] is None:
@@ -189,13 +202,21 @@ def courbe_strategie(
                 "equity journaliere ne se calcule pas sur un trade sans sortie"
             )
         indice = (int(ligne["exit_ts_ms"]) - fold.test_debut_ms) // JOUR_MS
-        pnl_par_jour[jours[min(max(indice, 0), len(jours) - 1)]] += float(ligne["pnl"])
+        jour = jours[min(max(indice, 0), len(jours) - 1)]
+        pnl_par_jour[jour] += float(ligne["pnl"])
+        notionnel = float(ligne["notional"])
+        if notionnel <= 0.0:
+            raise ValueError(
+                f"trade {ligne['decision_id']!r} a un notionnel de {notionnel} : un edge "
+                "par trade ne se normalise pas sur un capital jamais engage"
+            )
+        edges[jour].append(float(ligne["pnl"]) / notionnel * 100.0)
     equity, cumul = {}, campagne.CAPITAL_BASE
     for jour in jours:
         cumul += pnl_par_jour[jour]
         equity[jour] = cumul / campagne.CAPITAL_BASE
-    return (baselines.Courbe("strategie", equity), len(lignes),
-            {str(ligne["pair"]) for ligne in lignes})
+    return Rejeu(baselines.Courbe("strategie", equity), len(lignes),
+                 {str(ligne["pair"]) for ligne in lignes}, edges)
 
 
 def excedents_du_fold(
@@ -223,7 +244,7 @@ def excedents_du_fold(
 
 
 def excedents_de_variante(marches, racine_bases, folds, variante, resultats, graine):
-    """Excedents journaliers agreges sur tous les folds, et le rendement S6.3.
+    """Excedents journaliers, rendement S6.3, et edges par trade, sur tous les folds.
 
     Le rendement rendu est celui sur NOTIONNEL deploye, moyenne des folds :
     rapporte au capital de depart, il vaudrait 56x le chiffre qui autorise
@@ -234,19 +255,22 @@ def excedents_de_variante(marches, racine_bases, folds, variante, resultats, gra
     de la barre se rencontrent, et non dans un appelant qui pourrait l'oublier.
     """
     excedents: dict[str, dict[int, float]] = {nom: {} for nom in BASELINES}
+    edges: dict[int, list[float]] = {}
     for fold in folds:
         univers, prix, minutes = marches[fold.index]
-        courbe, n_trades, tradees = courbe_strategie(
+        rejeu = courbe_strategie(
             Path(racine_bases) / "ledger.sqlite", campagne.run_id_de(fold.index, variante), fold
         )
-        hors_univers = sorted(tradees - set(univers))
+        hors_univers = sorted(rejeu.paires - set(univers))
         if hors_univers:
             raise ValueError(
                 f"{variante.nom!r} au fold {fold.index} a trade {hors_univers}, hors de "
                 "l'univers sur lequel les baselines sont calculees — un seul univers par "
                 "fold, servi aux deux cotes de la barre (S4/S5.6), ou aucun verdict"
             )
-        for nom, d in excedents_du_fold(courbe, prix, minutes, fold, variante, n_trades,
-                                        graine + fold.index).items():
+        for nom, d in excedents_du_fold(rejeu.courbe, prix, minutes, fold, variante,
+                                        rejeu.n_trades, graine + fold.index).items():
             excedents[nom].update(d)
-    return excedents, sum(r.rendement_sur_notionnel for r in resultats.values()) / len(resultats)
+        edges.update(rejeu.edges_par_jour)
+    rendement = sum(r.rendement_sur_notionnel for r in resultats.values()) / len(resultats)
+    return excedents, rendement, edges

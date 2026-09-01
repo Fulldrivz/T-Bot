@@ -3,8 +3,8 @@
 
 Trois campagnes a FWER 5 % font 14,3 % de chance globale d'engager de l'argent sur du bruit. Une
 regle ecrite en markdown n'est pas contraignante ; un lanceur qui LIT le registre et REFUSE de
-produire un verdict hors grille l'est. C'est aussi le seul endroit ou la porte d'acceptation
-complete est assemblee : les quatre baselines battues EN CONJONCTION, net de couts.
+produire un verdict hors grille l'est. La porte d'acceptation elle-meme vit
+dans `porte_campagne` : ici on decide QUAND l'opposer, la-bas CE qu'elle exige.
 
 Neuf etapes, dans un ordre impose et non choisi : (1) grille gelee confrontee au registre ; (2)
 declaration ex ante imprimee AVANT tout run — une variante dont la porte statistique depasse la
@@ -34,8 +34,18 @@ from scripts.excedents_campagne import (  # noqa: E402
     sha_git_courant,
     univers_commun,
 )
+
+# Re-exportes : le lanceur reste le point d'entree unique du harnais, et un appelant n'a pas a
+# savoir dans lequel de ses deux modules la porte a ete rangee.
+from scripts.porte_campagne import (  # noqa: E402, F401
+    EDGE_BORNE_BASSE_PCT,
+    EDGE_ECONOMIQUE_PCT,
+    N_TIRAGES,
+    _portes,
+    porte_complete,
+)
 from tbot.engine.barrieres import Barrieres  # noqa: E402
-from tbot.validation import bootstrap, campagne, jackknife, romano_wolf  # noqa: E402
+from tbot.validation import campagne, jackknife, romano_wolf  # noqa: E402
 from tbot.validation.folds import Fold, decouper  # noqa: E402
 from tbot.validation.journal_campagne import JournalSature  # noqa: E402
 from tbot.validation.registre import Registre, hash_gel, hash_grille  # noqa: E402
@@ -66,11 +76,6 @@ gels compris : apres la declaration de gel et CAMPAGNES_MAX - 1 verdicts il rest
 cette valeur, et en dessous la suivante serait une variante de plus, pas une campagne.
 Corollaire : une continuation qui RE-GELE consomme un cran, il n'en reste alors que deux."""
 
-EDGE_ECONOMIQUE_PCT = 0.5
-"""Edge moyen net exige par trade (S7.5) : la porte ECONOMIQUE, a laquelle la declaration ex
-ante compare l'effet minimal DETECTABLE."""
-
-N_TIRAGES = 20_000
 SPREAD_BPS_DEFAUT = 5.0
 
 
@@ -155,37 +160,6 @@ def _rendre_declaration(lignes: list[dict], alpha: float) -> str:
     ])
 
 
-def porte_complete(
-    excedents: dict[str, dict[int, float]], rendement_net: float, alpha: float,
-    longueur_bloc: int, n_tirages: int = N_TIRAGES, graine: int = 0,
-) -> dict:
-    """Les quatre baselines en conjonction, plus le rendement absolu net.
-
-    Chaque condition qui echoue est NOMMEE : un booleen agrege muet laisserait l'operateur deviner
-    laquelle des quatre a manque. Le seuil economique BTC est un point-estime AFFICHE, declare non
-    teste : il ne ferme aucune porte.
-    """
-    manquantes = [b for b in BASELINES if b not in excedents]
-    if manquantes:
-        raise ValueError(
-            f"baseline(s) absente(s) : {manquantes} — la conjonction n'accorde aucune "
-            "moyenne, et une baseline manquante l'affaiblirait en silence"
-        )
-    conditions = {}
-    for baseline in BASELINES:
-        bootstrap.exiger_puissance(excedents[baseline])
-        conditions[f"excedent_{baseline}"] = bootstrap.borne_basse(
-            excedents[baseline], longueur_bloc, alpha, n_tirages, graine) > 0.0
-    conditions["rendement_absolu_net"] = rendement_net > 0.0
-    return {
-        "conditions": conditions,
-        "echecs": sorted(nom for nom, ok in conditions.items() if not ok),
-        "passe": all(conditions.values()),
-        "seuil_economique_btc": sum(excedents["buy_and_hold_btc"].values()),
-        "seuil_economique_btc_teste": False,
-    }
-
-
 def consigner_verdict(
     registre: Registre, hash_grille: str, alpha: float, retenues: dict[str, bool],
     sha_git: str, hash_donnees: str, sous_puissantes: list[str] | tuple[str, ...] = (),
@@ -237,24 +211,8 @@ def _correction_multiplicite(excedents, bloc, alpha, n_tirages, graine):
     return retenues, replis
 
 
-def _portes(excedents, rendements, alpha, bloc, n_tirages, graine):
-    """La porte de chaque variante. `PuissanceInsuffisante` MARQUE, ne conclut pas."""
-    portes, sous_puissantes = {}, []
-    for nom, exc in excedents.items():
-        try:
-            portes[nom] = porte_complete(exc, rendements[nom], alpha, bloc, n_tirages, graine)
-        except bootstrap.PuissanceInsuffisante as manque:
-            # Pas un refus ordinaire : les donnees ne portent pas d'intervalle.
-            sous_puissantes.append(nom)
-            portes[nom] = {
-                "conditions": {}, "echecs": ["puissance_insuffisante"], "passe": False,
-                "motif": str(manque), "seuil_economique_btc_teste": False,
-                "seuil_economique_btc": sum(exc["buy_and_hold_btc"].values()),
-            }
-    return portes, sous_puissantes
-
-
-def _analyser(excedents, rendements, declaration, alpha, bloc, n_tirages, graine) -> dict:
+def _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages,
+              graine) -> dict:
     """Etapes 5 a 7 : multiplicite, robustesse, porte. Rend l'etat du verdict."""
     rw, bonf = _correction_multiplicite(excedents, bloc, alpha, n_tirages, graine)
     print(f"      Romano-Wolf {rw} | Bonferroni (repli) {bonf}")
@@ -266,7 +224,7 @@ def _analyser(excedents, rendements, declaration, alpha, bloc, n_tirages, graine
         for nom in excedents if rw[nom]
     }
     print("[7/9] porte : quatre baselines en conjonction, net de couts")
-    portes, sous_run = _portes(excedents, rendements, alpha, bloc, n_tirages, graine)
+    portes, sous_run = _portes(excedents, rendements, edges, alpha, bloc, n_tirages, graine)
     retenues = {nom: bool(rw[nom] and robustesse.get(nom, False) and portes[nom]["passe"])
                 for nom in excedents}
     for nom in sorted(portes):
@@ -335,14 +293,15 @@ def lancer(
                                   racine_bases, k_max,
                                   univers_par_fold={f.index: marches[f.index][0] for f in folds})
     print("[4/9] quatre baselines et excedents journaliers")
-    excedents, rendements = {}, {}
+    excedents, rendements, edges = {}, {}, {}
     for variante in variantes:
-        excedents[variante.nom], rendements[variante.nom] = excedents_de_variante(
+        (excedents[variante.nom], rendements[variante.nom],
+         edges[variante.nom]) = excedents_de_variante(
             marches, racine_bases, folds, variante, resultats[variante.nom], graine
         )
     bloc = max(longueur_bloc_jours(v.horizon_ms) for v in variantes)
     print(f"[5/9] Romano-Wolf a alpha = {alpha}, blocs mobiles de {bloc} jour(s)")
-    etat = _analyser(excedents, rendements, declaration, alpha, bloc, n_tirages, graine)
+    etat = _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages, graine)
     etat |= {"hash_grille": grille["hash_gel"], "alpha": alpha,
              "sha_git": sha_git_courant(), "hash_donnees": empreinte_donnees(racine_klines)}
     etat["verdict"] = consigner_verdict(

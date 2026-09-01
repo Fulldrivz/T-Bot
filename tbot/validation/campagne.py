@@ -10,10 +10,9 @@ Trois consequences structurelles :
   - `run_id` ne porte PAS la paire : un portefeuille est UN ledger par
     (fold, variante). Un ledger par paire rendrait `k_max` inapplicable et
     `open_notional` incalculable.
-  - `position_size` recoit le VRAI `open_notional`. Code en dur a 0.0 — ce que
-    fait le rejeu mono-paire, ou une seule position peut exister — le plafond
-    portefeuille de 75 % ne serait jamais opposant : k_max positions a 25 %
-    chacune atteindraient 125 %.
+  - `position_size` recoit le VRAI `open_notional`. Code en dur a 0.0, le
+    plafond portefeuille de 75 % ne serait jamais opposant : k_max positions
+    a 25 % chacune atteindraient 125 %.
   - Isolation PAR FOLD : `Ledger` et `Journal` neufs par couple. Sans cela
     `cash()` cumule tout le run et la taille de position derive de -26,2 %
     entre le fold 0 et le fold 5.
@@ -24,11 +23,9 @@ barrieres sont evaluees intrabarre par le moteur, et la strategie ne voit que
 le passe — ici parce que sa vue est une tranche numpy s'arretant au pas courant.
 """
 
-import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from statistics import NormalDist
 from typing import Protocol
 
 import numpy as np
@@ -37,19 +34,29 @@ from tbot.core.costs import FEE_BPS_DEFAUT
 from tbot.core.ledger import Ledger
 from tbot.core.sizing import position_size
 from tbot.core.types import Candle
-from tbot.data.colonnes import CLOTURE, OUVERTURE, MarcheAligne, PaireColonnes
+from tbot.data.colonnes import OUVERTURE, MarcheAligne, PaireColonnes
 from tbot.engine.barrieres import Barrieres, evaluer
 from tbot.engine.journal import ACTION_ENTREE, ACTION_REJET, Journal
 from tbot.engine.replay import Intent
 from tbot.validation.folds import Fold
+from tbot.validation.journal_campagne import (
+    PAIRE_PORTEFEUILLE,
+    PLAFOND_JOURNAL_OCTETS_DEFAUT,
+    censurer_kmax,
+    verifier_plafond,
+)
 from tbot.validation.marche_du_fold import marche_du_fold, paires_du_fold
+from tbot.validation.verdict import ResultatFold, effet_minimal_detectable, rendement_sur_notionnel
+
+# `effet_minimal_detectable` et la normalisation S6.3 vivent dans `verdict` ;
+# ils restent lisibles ici, car c'est l'orchestrateur qui les rend au harnais.
+__all__ = [
+    "ResultatFold", "StrategiePortefeuille", "Variante", "effet_minimal_detectable",
+    "executer", "rendement_sur_notionnel", "run_id_de",
+]
 
 CAPITAL_BASE = 10_000.0
 """Capital de depart de CHAQUE couple (fold, variante), jamais cumule."""
-
-PUISSANCE_DEFAUT = 0.80
-"""Puissance visee pour l'effet minimal detectable (S7.3)."""
-
 
 @dataclass(frozen=True, slots=True)
 class Variante:
@@ -86,28 +93,6 @@ def run_id_de(fold_index: int, variante: Variante) -> str:
     return f"fold{fold_index}|{variante.nom}"
 
 
-def effet_minimal_detectable(
-    sigma: float, n: int, alpha: float, puissance: float = PUISSANCE_DEFAUT
-) -> float:
-    """Ecart de moyenne detectable a `alpha` bilateral et `puissance` donnee.
-
-    Sert a savoir AVANT de lancer si la campagne peut trancher : sous le budget
-    de multiplicite du registre alpha tombe a 0,00625, et l'effet detectable
-    croit d'autant. Il decroit en 1/sqrt(n) — la seule facon d'abaisser la
-    barre sans relacher le seuil.
-    """
-    if sigma <= 0:
-        raise ValueError(f"sigma doit etre strictement positif, recu {sigma}")
-    if n <= 0:
-        raise ValueError(f"n doit etre strictement positif, recu {n}")
-    if not 0.0 < alpha < 1.0:
-        raise ValueError(f"alpha doit etre dans ]0,1[, recu {alpha}")
-    if not 0.0 < puissance < 1.0:
-        raise ValueError(f"puissance doit etre dans ]0,1[, recu {puissance}")
-    loi = NormalDist()
-    return (loi.inv_cdf(1.0 - alpha / 2.0) + loi.inv_cdf(puissance)) * sigma / math.sqrt(n)
-
-
 def _ts(ctx: dict, indice: int) -> int:
     return int(ctx["marche"].horodatages()[indice])
 
@@ -115,11 +100,9 @@ def _ts(ctx: dict, indice: int) -> int:
 def _decision_id(ctx: dict, pair: str, ts_ms: int, phase: str = "") -> str:
     """Identifiant auto-descriptif : run, paire, instant, phase du pas.
 
-    La phase distingue les deux moments ou la meme paire est jugee au MEME
-    horodatage : le remplissage d'une intention (phase vide) et l'interrogation
-    de la strategie ("signal"). Sans elle, une intention non remplie suivie
-    d'une absence de signal produirait deux lignes de meme cle, que l'index
-    d'unicite du journal refuserait."""
+    La phase distingue les moments ou la meme paire est jugee au MEME
+    horodatage (remplissage, signal, censure, cloture) : sans elle, deux
+    lignes de meme cle feraient lever l'index d'unicite du journal."""
     suffixe = f"#{phase}" if phase else ""
     return f"{ctx['ledger'].run_id}|{pair}:{ts_ms}{suffixe}"
 
@@ -149,11 +132,18 @@ def _notionnel_ouvert(ctx: dict) -> float:
 
 
 def _equity(ctx: dict, prix: dict) -> float | None:
-    """Equity mark-to-market, ou None si une position ouverte ne cote pas ici.
+    """Equity mark-to-market a l'OUVERTURE, ou None si une position ne cote pas.
+
+    A l'OUVERTURE et non au close : elle dimensionne un fill qui s'execute a
+    l'ouverture de CETTE barre, instant ou le close n'a pas encore imprime.
+    Marquer au close donnait a `position_size` et au plafond de 75 % une barre
+    de futur — mesure sur un fold : -3,024911 % contre -3,034081 % honnete,
+    soit 0,92 pb offerts a la strategie. Spec S6.1 : aucun prix de la barre de
+    decision.
 
     Aucune valeur de repli : dimensionner sur une equity partiellement inconnue
     substituerait un prix plausible a un prix absent."""
-    marks = {p: prix[p][CLOTURE] for p in ctx["ouvertes"] if p in prix}
+    marks = {p: prix[p][OUVERTURE] for p in ctx["ouvertes"] if p in prix}
     if len(marks) < len(ctx["ouvertes"]):
         return None
     return ctx["ledger"].equity(marks)
@@ -168,8 +158,7 @@ def _engager(
     Meme ordre qu'au rejeu mono-paire : un journal-d'abord laisserait une ligne
     d'entree fantome sans trade, et un etat interne pose apres le journal
     laisserait, si celui-ci tombe, une position engagee que la boucle ne suit
-    pas — donc que la cloture de fold ne fermerait pas.
-    """
+    pas — donc que la cloture de fold ne fermerait pas."""
     decision_id = _decision_id(ctx, pair, ts)
     ctx["ledger"].record_entry(decision_id, pair, qty, entry_px, ctx["variante"].spread_bps, ts)
     ctx["ouvertes"][pair] = {
@@ -230,10 +219,8 @@ def _fermer_les_touchees(ctx: dict, indice: int, prix: dict) -> None:
     """Etape 2 du pas : barrieres de TOUTES les positions, puis butoir d'horizon.
 
     Une position dont la paire ne cote pas ici n'est ni evaluee ni fermee : on
-    ne la valorise pas au prix d'une autre minute. Elle est reprise au premier
-    pas ou sa paire cote de nouveau, et fermee d'office a la cloture du fold
-    si elle ne cote plus jamais.
-    """
+    ne la valorise pas au prix d'une autre minute. Elle est reprise des que sa
+    paire cote, et fermee d'office a la cloture du fold sinon."""
     ts = _ts(ctx, indice)
     for pair, pos in list(ctx["ouvertes"].items()):
         if pair not in prix:
@@ -267,16 +254,16 @@ def _ouvrir_si_possible(ctx: dict, indice: int, prix: dict, fin: int) -> None:
     La capacite compte les positions ouvertes ET les intentions en attente :
     une intention est une position a l'ouverture suivante, et l'omettre
     laisserait k_max + len(en_attente) positions coexister. Chaque paire
-    interrogee produit une ligne de journal, entree ou rejet : sans
-    contrefactuelle, la selectivite du filtre serait immesurable.
-    """
+    interrogee produit une ligne de journal, entree ou rejet ; celles que la
+    capacite epuisee laisse de cote sont declarees en bloc (censure)."""
     capacite = ctx["k_max"] - len(ctx["ouvertes"]) - len(ctx["en_attente"])
-    if capacite <= 0:
-        return
     ts = _ts(ctx, indice)
-    for pair in sorted(prix):
+    disponibles = sorted(prix)
+    examinees = 0
+    for pair in disponibles:
         if capacite <= 0:
             break
+        examinees += 1
         if pair in ctx["ouvertes"] or pair in ctx["en_attente"]:
             continue
         intent = ctx["strategie"].decider(ctx["marche"].vue_a(pair, indice))
@@ -289,6 +276,11 @@ def _ouvrir_si_possible(ctx: dict, indice: int, prix: dict, fin: int) -> None:
             continue
         ctx["en_attente"][pair] = intent
         capacite -= 1
+    if examinees < len(disponibles):
+        # Ces paires n'ont pas ete refusees : elles n'ont pas ete VUES. Sans
+        # cette ligne, leur absence du journal serait indiscernable d'un refus.
+        censurer_kmax(ctx["journal"], _decision_id(ctx, PAIRE_PORTEFEUILLE, ts, "censure"),
+                      ts, len(disponibles) - examinees, len(disponibles))
 
 
 def _avancer_un_pas(ctx: dict, indice: int, fin: int) -> None:
@@ -313,11 +305,10 @@ def _cloturer_fold(ctx: dict, dernier: int) -> None:
     """Aucune position ne deborde du fold : tout est ferme a la derniere barre.
 
     10,00 % des entrees a 3 jours deborderaient sinon, et une position
-    orpheline bloquerait la reconciliation. Une paire qui ne cote plus a la
-    derniere barre est fermee a sa DERNIERE cotation connue — jamais au prix
-    d'une autre paire, jamais a zero. Seul fill au close du moteur : il
-    n'existe pas d'ouverture suivante dans la fenetre de test.
-    """
+    orpheline bloquerait la reconciliation. Une paire qui ne cote plus est
+    fermee a sa DERNIERE cotation connue — jamais au prix d'une autre paire,
+    jamais a zero. Seul fill au close du moteur : il n'existe pas d'ouverture
+    suivante dans la fenetre de test."""
     ts = _ts(ctx, dernier)
     for pair in list(ctx["en_attente"]):
         # Phase propre : sur interruption, la meme paire a pu etre rejetee au
@@ -331,15 +322,17 @@ def _cloturer_fold(ctx: dict, dernier: int) -> None:
 
 
 def _executer_un_fold(
-    marche: MarcheAligne, fold: Fold, variante: Variante,
-    strategie: StrategiePortefeuille, racine_bases: Path, k_max: int,
-) -> float:
-    """Rejoue un couple (fold, variante) et rend son rendement net."""
+    marche: MarcheAligne, fold: Fold, variante: Variante, strategie: StrategiePortefeuille,
+    racine_bases: Path, k_max: int, plafond_journal_octets: int,
+) -> ResultatFold:
+    """Rejoue un couple (fold, variante) et rend son verdict."""
     run_id = run_id_de(fold.index, variante)
+    chemin_journal = racine_bases / "journal.sqlite"
     ctx = {
         "marche": marche, "variante": variante, "k_max": k_max, "strategie": strategie,
         "ledger": Ledger(racine_bases / "ledger.sqlite", run_id, CAPITAL_BASE, FEE_BPS_DEFAUT),
-        "journal": Journal(racine_bases / "journal.sqlite", run_id, batch=True),
+        "journal": Journal(chemin_journal, run_id, batch=True),
+        "chemin_journal": chemin_journal, "plafond_journal_octets": plafond_journal_octets,
         "ouvertes": {}, "en_attente": {}, "indice": 0,
     }
     strategie.reset()
@@ -359,30 +352,37 @@ def _executer_un_fold(
         # cloture se fait a la barre REELLEMENT atteinte : fermer a la
         # derniere barre du test apres une interruption au milieu vaudrait
         # remplir a un prix que le moteur n'a jamais vu.
-        _cloturer_fold(ctx, ctx["indice"])
-        ctx["journal"].flush()
+        try:
+            _cloturer_fold(ctx, ctx["indice"])
+        finally:
+            # Imbrique : une cloture qui leve ne doit pas emporter la piste
+            # d'audit du fold, qui est ce qu'on veut lire apres un incident.
+            ctx["journal"].flush()
+    verifier_plafond(ctx["chemin_journal"], ctx["plafond_journal_octets"])
     ctx["ledger"].reconcile(marks={})
-    return (ctx["ledger"].cash() - CAPITAL_BASE) / CAPITAL_BASE
+    return ResultatFold(
+        rendement=(ctx["ledger"].cash() - CAPITAL_BASE) / CAPITAL_BASE,
+        rendement_sur_notionnel=rendement_sur_notionnel(ctx["ledger"]),
+    )
 
 
 def executer(
     racine_klines: Path, folds: Iterable[Fold], variantes: Iterable[Variante],
     strategie_fabrique: Callable[[], StrategiePortefeuille], racine_bases: Path, k_max: int = 3,
-) -> dict[str, dict[int, float]]:
+    plafond_journal_octets: int = PLAFOND_JOURNAL_OCTETS_DEFAUT,
+) -> dict[str, dict[int, ResultatFold]]:
     """Rejoue toutes les variantes sur tous les folds, au niveau portefeuille.
 
-    Rend {nom de variante: {index de fold: rendement net}}, rapporte au capital
-    de depart du fold — jamais cumule d'un fold a l'autre. Une strategie NEUVE
-    par couple : `strategie_fabrique` est rappelee a chaque fois, et l'etat
-    interne d'une strategie ne traverse pas un fold.
-    """
+    Rend {nom de variante: {index de fold: ResultatFold}}, jamais cumule d'un
+    fold a l'autre. Une strategie NEUVE par couple : `strategie_fabrique` est
+    rappelee a chaque fois. `plafond_journal_octets` s'oppose a chaque fold."""
     racine_klines, racine_bases = Path(racine_klines), Path(racine_bases)
     variantes = list(variantes)
     if k_max <= 0:
         raise ValueError(f"k_max doit etre strictement positif, recu {k_max}")
     if not variantes:
         raise ValueError("aucune variante a executer")
-    resultats: dict[str, dict[int, float]] = {v.nom: {} for v in variantes}
+    resultats: dict[str, dict[int, ResultatFold]] = {v.nom: {} for v in variantes}
     if len(resultats) != len(variantes):
         raise ValueError("deux variantes portent le meme nom : leurs runs se confondraient")
     racine_bases.mkdir(parents=True, exist_ok=True)
@@ -391,6 +391,7 @@ def executer(
         marche = marche_du_fold(racine_klines, paires_du_fold(racine_klines, fold), fold)
         for variante in variantes:
             resultats[variante.nom][fold.index] = _executer_un_fold(
-                marche, fold, variante, strategie_fabrique(), racine_bases, k_max
+                marche, fold, variante, strategie_fabrique(), racine_bases, k_max,
+                plafond_journal_octets,
             )
     return resultats

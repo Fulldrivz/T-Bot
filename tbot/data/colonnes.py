@@ -5,19 +5,22 @@ toutes paires confondues). Simuler un portefeuille exige toutes les paires en
 pas de temps synchronise : on ne peut pas decider d'ouvrir sur ETH sans savoir
 combien de positions sont deja ouvertes ailleurs.
 
-Or l'univers entier en objets `Candle` ne tient pas en memoire : 543 Mo par
-paire, soit ~32 Go pour 60 paires. En colonnes numpy le gain mesure est de
-x10,9 (~3 Go pour l'univers entier), et la materialisation des `Candle` — qui
-represente 95 % du cout de chargement, 1,211 s sur 1,28 s — disparait du
-chemin chaud. Ce n'est pas une optimisation, c'est ce qui rend le regime
-retenu realisable.
+Or l'univers entier en objets `Candle` ne tient pas en memoire. MESURE sur une
+paire reelle de 895 284 bougies : 38 Mo en colonnes contre 216 Mo en objets
+(x5,7 en pic d'allocation, x4,9 en memoire retenue), et 0,20 s contre 12,79 s
+(x63,6 — 98,4 % du cout de chargement est la materialisation des `Candle`).
+Extrapole a 72 paires : ~2,8 Go en colonnes contre ~15,5 Go en objets. Ce n'est
+pas une optimisation, c'est ce qui rend le regime retenu realisable.
 
-Deux regles fail-closed y sont gelees :
+Trois regles fail-closed y sont gelees :
   - une paire qui ne cote pas a un horodatage est ABSENTE du dictionnaire de
     `prix_a`, jamais a zero : on ne peut pas y ouvrir de position, et un zero
     la ferait passer pour un prix ;
   - une vue demandee sur une paire absente leve, elle ne rend pas une serie
-    vide qu'un appelant pourrait sommer sans s'en apercevoir.
+    vide qu'un appelant pourrait sommer sans s'en apercevoir ;
+  - toute tranche rendue est en LECTURE SEULE. Elle partage le buffer du
+    marche : ecrivable, une affectation d'une strategie corromprait les prix
+    de toutes les paires et de tous les folds suivants.
 """
 
 from dataclasses import dataclass
@@ -28,6 +31,16 @@ import pandas as pd
 
 ABSENT = -1
 """Marqueur d'absence dans la table d'indices : cette paire ne cote pas ici."""
+
+
+class FenetreVide(ValueError):
+    """Aucune bougie dans la fenetre demandee.
+
+    Exception DEDIEE, et non un `ValueError` nu : l'appelant qui traite une
+    paire non cotee sur une fenetre (elle n'est alors pas classable) doit
+    pouvoir le faire sans attraper au passage un desalignement de colonnes,
+    qui est un bug et non une condition de marche.
+    """
 
 OUVERTURE, HAUT, BAS, CLOTURE = 0, 1, 2, 3
 """Positions dans le quadruplet rendu par `MarcheAligne.prix_a`."""
@@ -58,7 +71,7 @@ class PaireColonnes:
                 "l'indice i doit designer la meme bougie dans les six colonnes"
             )
         if self.open_time_ms.size == 0:
-            raise ValueError(
+            raise FenetreVide(
                 f"aucune bougie pour {self.pair!r} sur cette fenetre — une serie vide "
                 "n'est pas une serie de zeros, et rien ne s'y valorise"
             )
@@ -106,16 +119,20 @@ def fenetre(paire_colonnes: PaireColonnes, debut_ms: int, fin_ms: int) -> PaireC
     return _tranche(paire_colonnes, debut, fin)
 
 
+def _borner(tableau: np.ndarray, debut: int, fin: int) -> np.ndarray:
+    """Tranche numpy en LECTURE SEULE : une vue, jamais une recopie.
+
+    `writeable = False` sur la vue, pas sur le tableau source : le magasin
+    reste modifiable par son proprietaire, et le gain memoire — la raison
+    d'etre du module — est intact.
+    """
+    vue = tableau[debut:fin]
+    vue.flags.writeable = False
+    return vue
+
+
 def _tranche(c: PaireColonnes, debut: int, fin: int) -> PaireColonnes:
-    return PaireColonnes(
-        pair=c.pair,
-        open_time_ms=c.open_time_ms[debut:fin],
-        open=c.open[debut:fin],
-        high=c.high[debut:fin],
-        low=c.low[debut:fin],
-        close=c.close[debut:fin],
-        volume=c.volume[debut:fin],
-    )
+    return PaireColonnes(c.pair, *(_borner(a, debut, fin) for a in c.tableaux()))
 
 
 class MarcheAligne:
@@ -173,9 +190,26 @@ class MarcheAligne:
     def vue_a(self, pair: str, indice: int) -> PaireColonnes:
         """Les colonnes de `pair` bornees au pas courant INCLUS.
 
-        C'est ce qu'une strategie voit : le passe de la paire, jamais son
-        futur. Les colonnes rendues sont des vues numpy tronquees, donc le
-        futur n'est pas cache derriere une convention — il n'est pas la.
+        C'est ce qu'une strategie voit : le passe de la paire, jamais son futur.
+
+        PORTEE EXACTE DE LA GARANTIE — a lire avant de s'y fier :
+          - l'acces ACCIDENTEL au futur est impossible. Les six colonnes sont
+            tronquees a `indice` : une indexation au-dela leve IndexError, un
+            sur-slicing est tronque silencieusement par numpy, et toute
+            reduction (`mean`, `max`, `[-1]`, iteration) ne porte que sur le
+            passe visible.
+          - les vues sont en LECTURE SEULE : une affectation leve. Sans cela,
+            elles partagent le buffer du marche et une strategie corromprait
+            les prix de toutes les paires et de tous les folds suivants.
+          - le futur reste PHYSIQUEMENT dans le meme buffer. Un contournement
+            DELIBERE (`vue.close.base`, `np.lib.stride_tricks.as_strided`,
+            reactiver `writeable` sur la base) reste possible, comme partout
+            en numpy. Il est alors visible en relecture de code, ce qui est le
+            niveau de garantie reellement atteignable — et ce serait un
+            mensonge fait au harnais, pas un accident.
+
+        Ce docstring ne promet pas davantage : recopier la tranche fermerait le
+        contournement mais couterait le gain memoire qui justifie ce module.
 
         Leve KeyError si la paire ne cote pas a ce pas : rendre une vue
         s'arretant a sa derniere cotation ferait passer un prix perime pour

@@ -5,13 +5,23 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tbot.core.costs import FEE_BPS_DEFAUT
+from tbot.core.ledger import Ledger
 from tbot.core.types import Candle
 from tbot.data.colonnes import PaireColonnes
 from tbot.data.klines import INTERVALLE_MS, KlineStore
 from tbot.engine.barrieres import Barrieres
 from tbot.engine.replay import Intent
-from tbot.validation.campagne import Variante, effet_minimal_detectable, executer, run_id_de
+from tbot.validation.campagne import (
+    CAPITAL_BASE,
+    Variante,
+    effet_minimal_detectable,
+    executer,
+    rendement_sur_notionnel,
+    run_id_de,
+)
 from tbot.validation.folds import Fold
+from tbot.validation.journal_campagne import MOTIF_CENSURE, JournalSature
 
 MINUTE_MS = 60_000
 TRAIN_MIN, EMBARGO_MIN, TEST_MIN = 600, 60, 600
@@ -161,7 +171,36 @@ def exposition_max(racine_bases: Path) -> float:
 
 
 def capitaux_initiaux_par_fold(racine_bases: Path) -> list[float]:
-    return [c for _, c in sorted({(t["run_id"], t["capital_base"]) for t in _trades(racine_bases)})]
+    """L'equity de la PREMIERE entree de chaque run, dans l'ordre d'ecriture.
+
+    Lire `capital_base` serait TAUTOLOGIQUE : la colonne vaut 10 000 par
+    construction, quoi que fasse le moteur. Mutation qui le prouve — tous les
+    folds forces dans un run partage : les notionnels derivent (2500,0 /
+    2492,2 / 2503,08, exactement le defaut que ce test pretend garder) et
+    l'assertion sur `capital_base` passe quand meme.
+
+    L'equity de la premiere entree, elle, est ce que `position_size` a
+    reellement recu : elle ne vaut le capital de depart que si le ledger du
+    fold est NEUF.
+    """
+    conn = sqlite3.connect(Path(racine_bases) / "journal.sqlite")
+    lignes = conn.execute(
+        "SELECT run_id, details FROM decisions WHERE action = 'entry' ORDER BY id"
+    ).fetchall()
+    conn.close()
+    premieres: dict[str, float] = {}
+    for run_id, details in lignes:
+        premieres.setdefault(run_id, json.loads(details)["equity"])
+    return list(premieres.values())
+
+
+def lignes_de_censure(racine_bases: Path) -> int:
+    conn = sqlite3.connect(Path(racine_bases) / "journal.sqlite")
+    n = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE raison LIKE ?", (f"{MOTIF_CENSURE}%",)
+    ).fetchone()[0]
+    conn.close()
+    return n
 
 
 def test_le_run_id_distingue_fold_et_variante_mais_pas_la_paire():
@@ -191,11 +230,14 @@ def test_l_open_notional_reel_est_propage(tmp_path):
 
 
 def test_les_folds_sont_isoles(tmp_path):
+    """Sans ledger neuf par fold, `cash()` cumule tout le run et la taille de
+    position derive de -26,2 % entre le fold 0 et le fold 5."""
     preparer_marche(tmp_path, paires=3, n_bougies=5000)
     executer(tmp_path / "klines", folds_de_test(3), variantes_de_test(1),
              strategie_fabrique=lambda: StrategieUneFois(),
              racine_bases=tmp_path / "bases")
-    assert len(set(capitaux_initiaux_par_fold(tmp_path / "bases"))) == 1
+    capitaux = capitaux_initiaux_par_fold(tmp_path / "bases")
+    assert capitaux == [CAPITAL_BASE] * 3
 
 
 def test_l_effet_minimal_detectable_croit_quand_alpha_baisse():
@@ -205,3 +247,47 @@ def test_l_effet_minimal_detectable_croit_quand_alpha_baisse():
 def test_l_effet_minimal_detectable_decroit_en_racine_de_n():
     a = effet_minimal_detectable(1.0, 100, 0.05)
     assert effet_minimal_detectable(1.0, 400, 0.05) == pytest.approx(a / 2, rel=0.02)
+
+
+def test_le_rendement_se_rend_aussi_en_pourcentage_du_notionnel(tmp_path):
+    """Spec S6.3 : le verdict se normalise sur le notionnel DEPLOYE.
+
+    Le legacy annoncait « +1,16 % du capital » pour +3,28 USDT sur 15 943,88
+    de notionnel, soit +0,0206 % — un facteur 56 sur le chiffre qui autorise
+    l'engagement d'argent reel. Deux trades de notionnels differents (200 et
+    300) verrouillent le denominateur.
+    """
+    ledger = Ledger(tmp_path / "l.sqlite", "run", CAPITAL_BASE, FEE_BPS_DEFAUT)
+    ledger.record_entry("a", "A/USDT", 2.0, 100.0, 0.0, 0)
+    ledger.record_entry("b", "B/USDT", 1.0, 300.0, 0.0, 0)
+    pnl = ledger.record_exit("a", 110.0, 0.0, 60_000, "take_profit")
+    pnl += ledger.record_exit("b", 290.0, 0.0, 60_000, "stop_loss")
+    assert rendement_sur_notionnel(ledger) == pytest.approx(pnl / (200.0 + 300.0))
+    assert rendement_sur_notionnel(ledger) != pytest.approx(pnl / CAPITAL_BASE)
+
+
+def test_la_censure_de_la_contrefactuelle_est_declaree(tmp_path):
+    """k_max sature : les paires non interrogees ne sont pas des refus.
+
+    Sans cette ligne par barre, leur absence du journal serait indiscernable
+    d'une strategie qui les aurait vues et refusees.
+    """
+    preparer_marche(tmp_path, paires=10, n_bougies=2000)
+    executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+             strategie_fabrique=lambda: StrategieToujours(),
+             racine_bases=tmp_path / "bases", k_max=3)
+    assert lignes_de_censure(tmp_path / "bases") > 0
+
+
+def test_un_journal_au_dela_de_son_plafond_arrete_la_campagne(tmp_path):
+    """Fail-closed sur le disque : ni troncature ni echantillonnage.
+
+    222 octets par ligne, ~4,0 Go en regime sature et ~33 Go en borne
+    selective, sur 47 Go libres — un journal ampute mentirait sur la
+    contrefactuelle exactement la ou elle sert.
+    """
+    preparer_marche(tmp_path, paires=10, n_bougies=2000)
+    with pytest.raises(JournalSature):
+        executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+                 strategie_fabrique=lambda: StrategieToujours(),
+                 racine_bases=tmp_path / "bases", k_max=3, plafond_journal_octets=1)

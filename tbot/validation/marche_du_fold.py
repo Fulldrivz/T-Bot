@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tbot.data.colonnes import MarcheAligne, PaireColonnes, charger, fenetre
+from tbot.data.colonnes import FenetreVide, MarcheAligne, PaireColonnes, charger, fenetre
 from tbot.data.klines import KlineStore
 from tbot.data.universe import univers_du_fold
 from tbot.validation.folds import Fold
@@ -65,10 +65,16 @@ def _volatilite_horaire_pct(c: PaireColonnes) -> float | None:
 
 
 def _train_du_fold(racine: Path, pair: str, fold: Fold) -> PaireColonnes | None:
-    """Fenetre de train d'une paire, detachee. None si elle n'y cote pas."""
+    """Fenetre de train d'une paire, detachee. None si elle n'y cote pas.
+
+    `FenetreVide` et non `ValueError` : un `ValueError` nu attraperait aussi un
+    desalignement de colonnes ou une fenetre inversee, qui sont des BUGS, et
+    les ferait disparaitre en « paire non classable ». Seule l'absence de
+    bougie dans le train est une condition de marche.
+    """
     try:
         train = fenetre(charger(racine, pair), fold.train_debut_ms, fold.train_fin_ms)
-    except ValueError:
+    except FenetreVide:
         # Aucune bougie dans le train : la paire n'est pas classable a cet
         # instant. Ce n'est pas un volume nul, c'est une absence.
         return None

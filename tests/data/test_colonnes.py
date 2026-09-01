@@ -39,11 +39,17 @@ def test_l_empreinte_memoire_est_bien_moindre_qu_en_objets(tmp_path):
     Les deux mesures honnetes, prises ici et sur donnees reelles :
       - retenu en memoire : 48 octets par bougie en colonnes contre 236 en
         objets, soit x4,93 — invariant d'echelle ;
-      - pic d'allocation, protocole du brief : x5,85 sur 100 000 bougies
+      - pic d'allocation, protocole du brief : x5,84 sur 100 000 bougies
         synthetiques, x5,7 sur une paire reelle de 895 284 bougies (38 Mo
         contre 216 Mo). C'est ce pic qui decide si l'univers tient, donc c'est
         lui qu'on assert.
-    Le x10,9 annonce par le brief n'a ete reproduit sur aucune des deux.
+
+    Le pic depend du PROTOCOLE, ce qui est en soi une reserve sur le seuil :
+    x5,84 dans la suite complete, x5,28 pour ce test seul dans un processus
+    neuf, et x4,71 — SOUS le seuil — si `charger` paie en plus le premier
+    usage de pyarrow, cout fixe qu'aucune campagne ne repaie a chaque paire.
+    La memoire RETENUE, elle, ne bouge pas : x4,92 dans les deux cas. Le x10,9
+    annonce par le brief n'a ete reproduit par aucune de ces mesures.
     """
     store = KlineStore(tmp_path)
     store.ecrire("BTC/USDT", bougies_de_test(100_000))
@@ -109,3 +115,28 @@ def test_la_vue_d_une_paire_absente_leve(tmp_path):
     m = MarcheAligne({p: charger(tmp_path, p) for p in ("A/USDT", "B/USDT")})
     with pytest.raises(KeyError):
         m.vue_a("B/USDT", 99)
+
+
+def test_une_vue_refuse_d_etre_ecrite(tmp_path):
+    """Une vue PARTAGE le buffer du marche. Ecrivable, une affectation d'une
+    strategie corromprait les prix de tous les folds suivants."""
+    KlineStore(tmp_path).ecrire("BTC/USDT", bougies_de_test(100))
+    m = MarcheAligne({"BTC/USDT": charger(tmp_path, "BTC/USDT")})
+    vue = m.vue_a("BTC/USDT", 10)
+    with pytest.raises(ValueError):
+        vue.close[0] = 1.0
+    with pytest.raises(ValueError):
+        vue.close[:] = 0.0
+    assert fenetre(charger(tmp_path, "BTC/USDT"), 0, 10 * 60_000).open.flags.writeable is False
+
+
+def test_une_vue_ne_donne_pas_acces_au_futur_par_accident(tmp_path):
+    """Les trois chemins d'acces accidentel, ceux que le docstring promet :
+    indexation hors borne, sur-slicing, reduction."""
+    KlineStore(tmp_path).ecrire("BTC/USDT", bougies_de_test(100))
+    m = MarcheAligne({"BTC/USDT": charger(tmp_path, "BTC/USDT")})
+    vue = m.vue_a("BTC/USDT", 10)
+    with pytest.raises(IndexError):
+        vue.close[11]
+    assert vue.close[0:50].size == 11
+    assert float(vue.close.max()) == vue.close[10]

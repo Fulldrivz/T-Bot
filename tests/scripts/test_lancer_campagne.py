@@ -13,9 +13,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from scripts import lancer_campagne
 from scripts.lancer_campagne import (
     ALPHA_PLANCHER,
     BASELINES,
+    CONDUITE_ECRITE,
     charger_grille,
     code_de_sortie,
     consigner_verdict,
@@ -29,13 +31,15 @@ from scripts.lancer_campagne import (
     sha_git_courant,
     verifier_avant_run,
 )
+from scripts.parametriser_grille import geler, grille_a_balayer
 from tbot.core.types import Candle
 from tbot.data.klines import KlineStore
 from tbot.engine.barrieres import Barrieres
 from tbot.engine.replay import Intent
+from tbot.validation import campagne as campagne_mod
 from tbot.validation.bootstrap import PuissanceInsuffisante
 from tbot.validation.folds import JOUR_MS, Fold
-from tbot.validation.registre import Registre, hash_grille
+from tbot.validation.registre import Registre, hash_gel, hash_grille
 
 BARRIERES = Barrieres(2.0, 1.0)
 TRAIN_J, EMBARGO_J, TEST_J = 130, 2, 60
@@ -78,17 +82,38 @@ def folds_de_test(n: int = 2) -> list[Fold]:
     return folds
 
 
-def grille_factice(n: int = 2) -> dict:
+def grille_factice(n: int = 2, sigma: float = 1.375, n_trades: int = 5000) -> dict:
+    """Un document gele complet : variantes, mesures scellees, et les deux empreintes."""
     variantes = [
         {"nom": f"12h-tp{2 + i}-2c1", "horizon_ms": 12 * 3600_000,
          "tp_pct": 2.0 + i, "sl_pct": 1.0 + i / 2.0}
         for i in range(n)
     ]
-    return {"variantes": variantes, "hash_grille": hash_grille(variantes)}
+    contenu = {
+        "variantes": variantes, "hash_grille": hash_grille(variantes),
+        "mesures": [{"nom": v["nom"], "sigma": sigma, "n": n_trades} for v in variantes],
+    }
+    contenu["hash_gel"] = hash_gel(contenu)
+    return contenu
 
 
 def mesures_factices(grille: dict) -> list[dict]:
     return [{"nom": v["nom"], "sigma": 1.375, "n": 5000} for v in grille["variantes"]]
+
+
+def gel_reel(tmp_path, combien: int = 4) -> Path:
+    """Un document gele ecrit par `geler()` LUI-MEME, jamais assemble a la main :
+    c'est la seule facon de tester la chaine que l'operateur empruntera."""
+    tableau = tmp_path / "candidate.md"
+    tableau.write_text("mesure")
+    mesures = tmp_path / "mesures.json"
+    mesures.write_text(json.dumps({
+        c.nom: {"sigma_pct": 1.375, "n_trades": 5000} for c in grille_a_balayer()
+    }))
+    chemin = tmp_path / "grille_gelee.json"
+    geler([c.nom for c in grille_a_balayer()[:combien]],
+          chemin=chemin, tableau=tableau, mesures=mesures)
+    return chemin
 
 
 class StrategieRythmee:
@@ -178,7 +203,7 @@ def test_une_grille_retouchee_ne_passe_pas_son_propre_hash(tmp_path):
     grille["variantes"][0]["tp_pct"] = 99.0
     chemin = tmp_path / "grille_gelee.json"
     chemin.write_text(json.dumps(grille))
-    with pytest.raises(ValueError, match="hash"):
+    with pytest.raises(ValueError, match="hash_grille"):
         charger_grille(chemin)
 
 
@@ -186,7 +211,9 @@ def test_une_grille_gelee_intacte_se_charge(tmp_path):
     grille = grille_factice()
     chemin = tmp_path / "grille_gelee.json"
     chemin.write_text(json.dumps(grille))
-    assert charger_grille(chemin)["hash_grille"] == grille["hash_grille"]
+    charge = charger_grille(chemin)
+    assert (charge["hash_grille"], charge["hash_gel"]) == (
+        grille["hash_grille"], grille["hash_gel"])
 
 
 def test_un_registre_vide_refuse_le_run(tmp_path):
@@ -243,7 +270,7 @@ def test_les_mesures_absentes_de_la_grille_levent():
     """Sans sigma ni n, la declaration ex ante ne s'imprime pas — et c'est elle
     qui dit AVANT le run laquelle des variantes est sous-puissante."""
     with pytest.raises(ValueError, match="mesure"):
-        mesures_de_grille(grille_factice())
+        mesures_de_grille({"variantes": grille_factice()["variantes"]})
 
 
 def test_les_mesures_doivent_couvrir_toutes_les_variantes():
@@ -254,9 +281,7 @@ def test_les_mesures_doivent_couvrir_toutes_les_variantes():
 
 
 def test_les_mesures_completes_sont_rendues():
-    grille = grille_factice(2)
-    grille["mesures"] = mesures_factices(grille)
-    assert len(mesures_de_grille(grille)) == 2
+    assert len(mesures_de_grille(grille_factice(2))) == 2
 
 
 # --------------------------------------------------------------------------
@@ -454,53 +479,83 @@ def test_la_longueur_de_bloc_couvre_l_horizon_et_l_embargo():
 
 
 def test_le_lanceur_enchaine_les_neuf_etapes(tmp_path, capsys):
-    """La declaration ex ante s'imprime AVANT tout run, et le verdict est
-    consigne au registre avec le rapport humain a cote."""
+    """Le verdict est consigne au registre, avec le rapport humain a cote."""
     racine = preparer_marche(tmp_path, paires=4, n_jours=220)
     grille = grille_factice()
     registre = Registre(tmp_path / "registre.jsonl")
-    registre.enregistrer(grille["hash_grille"], 0.0, "grille gelee", "sha0", "d0")
+    registre.enregistrer(grille["hash_gel"], 0.0, "grille gelee", "sha0", "d0")
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
-        grille=grille, mesures=mesures_factices(grille),
-        strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
         sortie=tmp_path, n_tirages=200,
     )
     texte = capsys.readouterr().out
     assert texte.index("[2/9]") < texte.index("[3/9]") < texte.index("[8/9]")
-    assert "sous_puissante" in texte or "sous-puissante" in texte
+    assert "sous-puissante" in texte
     derniere = registre.campagnes()[-1]
-    assert derniere["hash_grille"] == grille["hash_grille"]
-    assert "/" in derniere["verdict"]
-    rapport = tmp_path / f"campagne_{grille['hash_grille']}.md"
-    assert rapport.exists()
+    assert derniere["hash_grille"] == grille["hash_gel"]
+    # Scenario deterministe (marche seede, strategie rythmee) : la porte se ferme
+    # sur les deux variantes. Asserter le code EXACT, pas « 1 ou 0 ».
+    assert derniere["verdict"] == "0/2"
+    assert code == 1
+    rapport = tmp_path / f"campagne_{grille['hash_gel']}.md"
     assert "Romano-Wolf" in rapport.read_text()
-    assert code == code_de_sortie(
-        dict.fromkeys([v["nom"] for v in grille["variantes"]], False)
-    ) or code == 0
+
+
+def test_la_declaration_precede_reellement_le_run(tmp_path, monkeypatch):
+    """L'ordre des `print` ne prouve rien a lui seul : un run qui precederait la
+    declaration laisserait les memes lignes dans le meme ordre. C'est la POSITION
+    de l'appel a `campagne.executer` dans la sequence qu'il faut contraindre."""
+    sequence: list[tuple[str, str]] = []
+    vrai_executer = campagne_mod.executer
+
+    def espion_executer(*args, **kwargs):
+        sequence.append(("executer", ""))
+        return vrai_executer(*args, **kwargs)
+
+    def espion_print(*args, **kwargs):
+        sequence.append(("print", " ".join(str(a) for a in args)))
+
+    monkeypatch.setattr(campagne_mod, "executer", espion_executer)
+    monkeypatch.setattr(lancer_campagne, "print", espion_print, raising=False)
+
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    grille = grille_factice()
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_gel"], 0.0, "grille gelee", "sha0", "d0")
+    lancer(
+        racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+        grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        sortie=tmp_path, n_tirages=200,
+    )
+    i_run = [e for e, _ in sequence].index("executer")
+    i_declaration = next(i for i, (_, m) in enumerate(sequence) if "DECLARATION EX ANTE" in m)
+    i_verdict = next(i for i, (_, m) in enumerate(sequence) if "[8/9]" in m)
+    assert i_declaration < i_run < i_verdict
 
 
 def test_le_lanceur_imprime_la_conduite_ecrite_sur_zero_sur_n(tmp_path, capsys):
-    """Ecrite AVANT de connaitre le resultat, sinon la neuvieme variante
-    devient irresistible."""
+    """Ecrite AVANT de connaitre le resultat, sinon la neuvieme variante devient
+    irresistible. Assertions INCONDITIONNELLES : le scenario est seede, et s'il
+    cessait de rendre 0/N le test doit tomber, pas passer a vide."""
     racine = preparer_marche(tmp_path, paires=4, n_jours=220)
     grille = grille_factice(1)
     registre = Registre(tmp_path / "registre.jsonl")
-    registre.enregistrer(grille["hash_grille"], 0.0, "grille gelee", "sha0", "d0")
+    registre.enregistrer(grille["hash_gel"], 0.0, "grille gelee", "sha0", "d0")
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
-        grille=grille, mesures=mesures_factices(grille),
-        strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
         sortie=tmp_path, n_tirages=200,
     )
     texte = capsys.readouterr().out
-    if registre.campagnes()[-1]["verdict"].startswith("0/"):
-        assert code != 0
-        assert "CONDUITE ECRITE" in texte
-        assert "tranche de reserve" in texte
+    assert registre.campagnes()[-1]["verdict"] == "0/1"
+    assert code == 1
+    assert "CONDUITE ECRITE" in texte
+    assert "tranche de reserve" in texte
+    assert CONDUITE_ECRITE in (tmp_path / f"campagne_{grille['hash_gel']}.md").read_text()
 
 
-def test_le_lanceur_refuse_avant_de_calculer_quoi_que_ce_soit(tmp_path, capsys):
+def test_le_lanceur_refuse_avant_de_calculer_quoi_que_ce_soit(tmp_path):
     """La garde de grille passe AVANT `executer` : rien ne doit avoir tourne."""
     racine = preparer_marche(tmp_path, paires=2, n_jours=220)
     grille = grille_factice()
@@ -509,9 +564,62 @@ def test_le_lanceur_refuse_avant_de_calculer_quoi_que_ce_soit(tmp_path, capsys):
     with pytest.raises(ValueError, match="grille"):
         lancer(
             racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
-            grille=grille, mesures=mesures_factices(grille),
-            strategie_fabrique=StrategieRythmee, folds=folds_de_test(1),
+            grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(1),
             sortie=tmp_path, n_tirages=200,
         )
     assert not (tmp_path / "bases").exists()
     assert len(registre.campagnes()) == 1
+
+
+# --------------------------------------------------------------------------
+# La chaine gel -> lancement (Q2) : le point d'entree sur sa PROPRE chaine.
+# --------------------------------------------------------------------------
+
+
+def test_la_chaine_du_gel_au_lancement_ne_bute_sur_aucune_garde(tmp_path):
+    """Une grille ecrite exactement comme `geler()` l'ecrit rendait code 2 : le
+    lanceur ne fonctionnait pas sur la chaine que l'operateur va emprunter."""
+    document = charger_grille(gel_reel(tmp_path))
+    assert len(mesures_de_grille(document)) == 4
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(document["hash_gel"], 0.0, "grille gelee", "sha", "d")
+    alpha = verifier_avant_run(registre, document["hash_gel"])
+    lignes = declaration_ex_ante(mesures_de_grille(document), alpha, 0.5)
+    assert [l["nom"] for l in lignes] == [v["nom"] for v in document["variantes"]]  # noqa: E741
+
+
+def test_le_lanceur_lit_les_mesures_du_document_gele(tmp_path, capsys):
+    """Aucun `mesures=` : les sigma et n viennent du gel, sous la garde de hash_gel."""
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    document = charger_grille(gel_reel(tmp_path))
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(document["hash_gel"], 0.0, "grille gelee", "sha", "d")
+    code = lancer(
+        racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+        grille=document, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        sortie=tmp_path, n_tirages=200,
+    )
+    assert "1.375" in capsys.readouterr().out
+    assert registre.campagnes()[-1]["verdict"].startswith("0/4")
+    assert code == 1
+
+
+def test_une_mesure_truquee_dans_le_document_gele_est_refusee(tmp_path):
+    """`hash_grille` est aveugle aux mesures : c'est `hash_gel` qui mord. Sans lui,
+    truquer un `n` renverserait le marquage sous-puissante sans rien faire diverger."""
+    chemin = gel_reel(tmp_path)
+    document = json.loads(chemin.read_text())
+    document["mesures"][0]["n"] = 50
+    chemin.write_text(json.dumps(document))
+    assert hash_grille(document["variantes"]) == document["hash_grille"]
+    with pytest.raises(ValueError, match="hash_gel"):
+        charger_grille(chemin)
+
+
+def test_le_marquage_sous_puissante_depend_bien_des_mesures_scellees():
+    """La raison pour laquelle `hash_gel` doit les couvrir, mesuree."""
+    honnete = grille_factice(1, sigma=1.375, n_trades=5000)
+    truquee = grille_factice(1, sigma=1.375, n_trades=50)
+    lire = lambda g: declaration_ex_ante(g["mesures"], 0.0125, 0.5)[0]["sous_puissante"]  # noqa: E731
+    assert lire(honnete) is False
+    assert lire(truquee) is True

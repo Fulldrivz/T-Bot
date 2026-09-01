@@ -1,6 +1,6 @@
 import pytest
 
-from tbot.validation.registre import ALPHA_TOTAL, Registre, hash_grille
+from tbot.validation.registre import ALPHA_TOTAL, Registre, hash_gel, hash_grille
 
 
 def test_le_hash_de_grille_est_stable_et_discriminant():
@@ -14,6 +14,34 @@ def test_le_hash_ne_depend_pas_de_l_ordre_des_variantes():
     a = {"horizon": "12h", "tp": 2.0, "sl": 1.0}
     b = {"horizon": "4h", "tp": 3.0, "sl": 3.0}
     assert hash_grille([a, b]) == hash_grille([b, a])
+
+
+DOCUMENT = {
+    "variantes": [{"nom": "12h", "horizon_ms": 1, "tp_pct": 2.0, "sl_pct": 1.0}],
+    "mesures": [{"nom": "12h", "sigma": 1.375, "n": 5000}],
+    "hash_grille": "peu importe",
+}
+
+
+def test_le_hash_de_gel_couvre_les_mesures_que_hash_grille_ignore():
+    """Les sigma et n decident du marquage sous-puissante : hors empreinte, ils
+    seraient la seule entree du lanceur qu'on puisse truquer sans divergence."""
+    truque = {**DOCUMENT, "mesures": [{"nom": "12h", "sigma": 1.375, "n": 50}]}
+    assert hash_grille(DOCUMENT["variantes"]) == hash_grille(truque["variantes"])
+    assert hash_gel(DOCUMENT) != hash_gel(truque)
+
+
+def test_le_hash_de_gel_est_stable_et_ne_se_scelle_pas_lui_meme():
+    """Inclure `hash_gel` dans sa propre charge le rendrait invérifiable."""
+    assert hash_gel(DOCUMENT) == hash_gel(dict(DOCUMENT))
+    assert hash_gel({**DOCUMENT, "hash_gel": "autre"}) == hash_gel(DOCUMENT)
+
+
+def test_le_hash_de_gel_refuse_un_document_incomplet():
+    """Un document sans mesures n'est pas un document gele : il n'a rien a sceller."""
+    for cle in ("variantes", "mesures"):
+        with pytest.raises(ValueError, match=cle):
+            hash_gel({k: v for k, v in DOCUMENT.items() if k != cle})
 
 
 def test_le_budget_alpha_se_divise_par_deux_a_chaque_campagne(tmp_path):

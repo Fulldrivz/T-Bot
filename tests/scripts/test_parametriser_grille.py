@@ -8,6 +8,7 @@ l'echantillon ferait du gel un mensonge ex-ante.
 """
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -23,6 +24,7 @@ from scripts.parametriser_grille import (
 from tbot.core.types import Candle
 from tbot.data.colonnes import PaireColonnes
 from tbot.engine.barrieres import Barrieres
+from tbot.validation.registre import hash_gel, hash_grille
 
 PAS_MS = 60_000
 """Bougies 1 minute, comme le magasin."""
@@ -152,45 +154,94 @@ def test_une_serie_entierement_dans_la_reserve_leve():
         tronquer_hors_reserve(colonnes_synthetiques(100))
 
 
+def passe_mesuree(tmp_path) -> tuple[Path, Path]:
+    """Les deux traces qu'une passe de mesure laisse : le tableau lu par
+    l'operateur, et les agregats EXACTS que `--geler` scelle."""
+    tableau = tmp_path / "candidate.md"
+    tableau.write_text("mesure")
+    mesures = tmp_path / "mesures.json"
+    mesures.write_text(json.dumps({
+        c.nom: {"sigma_pct": 1.375 + i / 100.0, "n_trades": 5000 + i}
+        for i, c in enumerate(grille_a_balayer())
+    }))
+    return tableau, mesures
+
+
 def test_le_gel_refuse_une_grille_qui_n_a_pas_ete_mesuree(tmp_path):
     """Le gel est POSTERIEUR a la mesure. Sans le tableau, `--geler` gelerait
     une grille choisie par raisonnement — exactement ce que la passe corrige."""
     noms = [c.nom for c in grille_a_balayer()[:4]]
+    _, mesures = passe_mesuree(tmp_path)
     with pytest.raises(FileNotFoundError, match="mesuree"):
-        geler(noms, chemin=tmp_path / "gelee.json", tableau=tmp_path / "absent.md")
+        geler(noms, chemin=tmp_path / "gelee.json", tableau=tmp_path / "absent.md",
+              mesures=mesures)
+
+
+def test_le_gel_refuse_une_grille_dont_les_mesures_manquent(tmp_path):
+    """Le gel scelle les sigma et n que la passe a VUS. Sans eux, la declaration
+    ex ante du lanceur n'aurait rien a declarer."""
+    tableau, _ = passe_mesuree(tmp_path)
+    noms = [c.nom for c in grille_a_balayer()[:4]]
+    with pytest.raises(FileNotFoundError, match="sigma et n"):
+        geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau,
+              mesures=tmp_path / "absent.json")
 
 
 def test_le_gel_tient_le_budget_de_multiplicite(tmp_path):
     """Spec S7.3 : 4 a 6 variantes. Au-dela, Romano-Wolf mange l'effet."""
-    tableau = tmp_path / "candidate.md"
-    tableau.write_text("mesure")
+    tableau, mesures = passe_mesuree(tmp_path)
     noms = [c.nom for c in grille_a_balayer()]
     for choix in (noms[:3], noms[:7]):
         with pytest.raises(ValueError, match="4 a 6"):
-            geler(choix, chemin=tmp_path / "gelee.json", tableau=tableau)
+            geler(choix, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures)
 
 
 def test_le_gel_ecrit_les_variantes_et_un_hash_stable(tmp_path):
     """Le hash est ce que le registre opposera au lanceur : il ne doit dependre
     ni de l'ordre des variantes ni du moment ou on l'a calcule."""
-    tableau = tmp_path / "candidate.md"
-    tableau.write_text("mesure")
+    tableau, mesures = passe_mesuree(tmp_path)
     noms = [c.nom for c in grille_a_balayer()[:5]]
     chemin = tmp_path / "gelee.json"
 
-    contenu = geler(noms, chemin=chemin, tableau=tableau)
-    inverse = geler(list(reversed(noms)), chemin=chemin, tableau=tableau)
+    contenu = geler(noms, chemin=chemin, tableau=tableau, mesures=mesures)
+    inverse = geler(list(reversed(noms)), chemin=chemin, tableau=tableau, mesures=mesures)
 
     assert contenu["hash_grille"] == inverse["hash_grille"]
     assert [v["nom"] for v in contenu["variantes"]] == noms
     assert json.loads(chemin.read_text())["hash_grille"] == contenu["hash_grille"]
 
 
+def test_le_gel_scelle_les_sigma_et_n_mesures(tmp_path):
+    """Sans eux dans le document gele, le lanceur recevrait ses sigma a la main —
+    la seule entree qui echapperait a la garde anti-retouche."""
+    tableau, mesures = passe_mesuree(tmp_path)
+    noms = [c.nom for c in grille_a_balayer()[:4]]
+    contenu = geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures)
+    attendus = json.loads(mesures.read_text())
+    par_nom = {m["nom"]: m for m in contenu["mesures"]}
+    assert sorted(par_nom) == sorted(noms)
+    for nom in noms:
+        assert par_nom[nom]["sigma"] == attendus[nom]["sigma_pct"]
+        assert par_nom[nom]["n"] == attendus[nom]["n_trades"]
+
+
+def test_le_hash_de_gel_couvre_les_mesures(tmp_path):
+    """`hash_grille` ne couvre que les variantes : truquer un sigma ne le bougerait
+    pas. C'est `hash_gel` qui rend la retouche detectable."""
+    tableau, mesures = passe_mesuree(tmp_path)
+    noms = [c.nom for c in grille_a_balayer()[:4]]
+    contenu = geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures)
+
+    truque = json.loads(json.dumps(contenu))
+    truque["mesures"][0]["n"] = 50
+    assert hash_grille(truque["variantes"]) == contenu["hash_grille"]
+    assert hash_gel(truque) != contenu["hash_gel"]
+
+
 def test_une_variante_hors_grille_balayee_ne_peut_pas_etre_gelee(tmp_path):
     """On ne gele que ce qui a ete mesure : une variante inventee apres coup
     n'a pas de ligne dans le tableau, donc aucune mesure derriere elle."""
-    tableau = tmp_path / "candidate.md"
-    tableau.write_text("mesure")
+    tableau, mesures = passe_mesuree(tmp_path)
     noms = [c.nom for c in grille_a_balayer()[:3]] + ["6h-tp4-2c1"]
     with pytest.raises(ValueError, match="hors grille"):
-        geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau)
+        geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures)

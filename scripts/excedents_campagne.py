@@ -2,9 +2,10 @@
 """Les excedents journaliers d'une campagne, contre les quatre baselines.
 
 Separe de `lancer_campagne` parce que ce sont deux questions distinctes : ici
-« quels chiffres la campagne produit-elle, jour par jour », la-bas « que
-decide-t-on de ces chiffres ». La porte, les gardes et le verdict restent au
-lanceur ; ce module ne decide de rien.
+« de quoi la campagne parle-t-elle, et quels chiffres produit-elle jour par
+jour », la-bas « que decide-t-on de ces chiffres ». La porte, les gardes, la
+correction de multiplicite et le verdict restent au lanceur ; ce module mesure
+et identifie — il ne decide de rien, et aucun mot decisionnel n'y figure.
 
 Deux contraintes d'ordre y sont gelees :
   - les baselines raisonnent au JOUR, le magasin porte le pas natif : les
@@ -15,7 +16,9 @@ Deux contraintes d'ordre y sont gelees :
     capital egal.
 """
 
+import hashlib
 import math
+import subprocess
 import sys
 from pathlib import Path
 
@@ -28,6 +31,9 @@ from tbot.data.colonnes import FenetreVide, PaireColonnes, charger, fenetre  # n
 from tbot.validation import baselines, campagne  # noqa: E402
 from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold  # noqa: E402
 
+RACINE_PROJET = Path(__file__).resolve().parent.parent
+KLINES = RACINE_PROJET / "data" / "klines"
+
 BASELINES = ("buy_and_hold", "buy_and_hold_btc", "cash", "long_aleatoire")
 """Les quatre lignes de reference, exigees EN CONJONCTION par la porte. Le test
 intersection-union ne demande aucune correction de multiplicite entre elles —
@@ -35,6 +41,28 @@ mais il n'accorde aucune moyenne non plus : trois sur quatre ne vaut rien."""
 
 PAIRE_BTC = "BTC/USDT"
 """Ancre obligatoire (S7.3) : quatrieme baseline ET seuil economique."""
+
+
+def sha_git_courant(racine: Path = RACINE_PROJET) -> str:
+    """`git rev-parse HEAD` au moment du run. Leve si git ne repond pas.
+
+    Provenance du CODE, comme `empreinte_donnees` est celle des DONNEES : ni l'une ni
+    l'autre ne decide quoi que ce soit, elles disent seulement de quoi le verdict parle.
+    """
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(racine), capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def empreinte_donnees(racine_klines: Path = KLINES) -> str:
+    """sha256 du magasin : une campagne est rejouable, ou elle n'est pas."""
+    chemins = sorted(Path(racine_klines).glob("*.parquet"))
+    if not chemins:
+        raise FileNotFoundError(f"aucune paire stockee sous {racine_klines}")
+    total = hashlib.sha256()
+    for chemin in chemins:
+        total.update(chemin.name.encode())
+        total.update(hashlib.sha256(chemin.read_bytes()).digest())
+    return total.hexdigest()[:16]
 
 
 def longueur_bloc_jours(horizon_ms: int) -> int:

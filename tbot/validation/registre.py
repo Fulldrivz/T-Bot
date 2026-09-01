@@ -1,8 +1,9 @@
 """Registre append-only du budget de multiplicite inter-campagnes.
 
 Trois campagnes a FWER 5 % font 14,3 % global : une chance sur sept d'engager
-de l'argent sur du bruit. Le budget alpha_c = 5 % x 2^(-c) garde la somme sous
-5 % quel que soit le nombre de campagnes.
+de l'argent sur du bruit. Le budget divise alpha par deux a CHAQUE LIGNE du
+registre — declarations de gel comprises, voir `alpha_disponible` — et sa somme
+reste sous 5 % quel que soit le nombre de lignes.
 
 Une regle ecrite en markdown n'est pas contraignante. Ce registre l'est parce
 que le lanceur le LIT et REFUSE de produire un verdict hors grille.
@@ -23,6 +24,27 @@ def hash_grille(variantes: list[dict]) -> str:
     return hashlib.sha256("\n".join(canonique).encode()).hexdigest()[:16]
 
 
+def hash_gel(document: dict) -> str:
+    """Empreinte du DOCUMENT gele entier : variantes ET mesures.
+
+    `hash_grille` ne couvre que les variantes, et le laisser seul percerait la
+    garde anti-retouche a l'endroit exact qui compte. Les `sigma` et `n` scelles
+    au gel decident du marquage sous-puissante — mesure : sigma = 1,375 n'est
+    pas sous-puissante a n = 5000 et l'est a n = 50 — et ce marquage est
+    l'unique protection contre la relecture d'un echec statistique comme « pas
+    d'edge ». Hors empreinte, ils seraient la seule entree du lanceur qu'on
+    puisse truquer sans que rien ne diverge.
+
+    Meme recette que `hash_grille` : sha256 d'un rendu JSON canonique, tronque
+    a 16. `hash_gel` lui-meme est exclu de la charge, sans quoi il se scellerait.
+    """
+    for cle in ("variantes", "mesures"):
+        if not document.get(cle):
+            raise ValueError(f"document de gel sans {cle!r} : il n'y a rien a sceller")
+    charge = {c: document[c] for c in sorted(document) if c != "hash_gel"}
+    return hashlib.sha256(json.dumps(charge, sort_keys=True).encode()).hexdigest()[:16]
+
+
 class Registre:
     """Journal append-only des campagnes et du budget alpha consomme."""
 
@@ -40,7 +62,16 @@ class Registre:
         ]
 
     def alpha_disponible(self) -> float:
-        """alpha_c = ALPHA_TOTAL x 2^-(c+1), somme geometrique < ALPHA_TOTAL."""
+        """alpha offert a la LIGNE suivante : ALPHA_TOTAL x 2^-(c+1), c lignes ecrites.
+
+        Somme geometrique < ALPHA_TOTAL. Le cran se paie a la LIGNE, pas a la
+        campagne : une declaration de gel en est une, un re-gel aussi. Comme le
+        lanceur exige une declaration de gel avant tout run, la premiere
+        campagne recoit 2^-2 et non 2^-1 — barre plus dure, jamais plus lache.
+        Consequence a enoncer plutot qu'a decouvrir : les « trois continuations »
+        du S9 n'en font que DEUX si l'une re-gele une grille, son gel consommant
+        un cran de plus.
+        """
         return ALPHA_TOTAL * 0.5 ** (len(self.campagnes()) + 1)
 
     def enregistrer(

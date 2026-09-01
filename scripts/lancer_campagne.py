@@ -1,30 +1,25 @@
 #!/usr/bin/env python3
 """Le lanceur : le point d'entree unique qui rend le verdict.
 
-Trois campagnes a FWER 5 % font 14,3 % de chance globale d'engager de l'argent
-sur du bruit. Une regle ecrite en markdown n'est pas contraignante ; un lanceur
-qui LIT le registre et REFUSE de produire un verdict hors grille l'est. C'est
-aussi le seul endroit ou la porte d'acceptation complete est assemblee : les
-quatre baselines battues EN CONJONCTION, net de couts.
+Trois campagnes a FWER 5 % font 14,3 % de chance globale d'engager de l'argent sur du bruit. Une
+regle ecrite en markdown n'est pas contraignante ; un lanceur qui LIT le registre et REFUSE de
+produire un verdict hors grille l'est. C'est aussi le seul endroit ou la porte d'acceptation
+complete est assemblee : les quatre baselines battues EN CONJONCTION, net de couts.
 
-Neuf etapes, dans un ordre impose et non choisi : (1) grille gelee confrontee
-au registre ; (2) declaration ex ante imprimee AVANT tout run — une variante
-dont la porte statistique depasse la porte economique est MARQUEE
-sous-puissante, jamais retiree, la retirer reviendrait a modifier la grille
-gelee ; (3) campagne ; (4) quatre baselines et excedents journaliers ;
-(5) Romano-Wolf au budget du registre, Bonferroni affiche a cote ; (6) jackknife
-de bloc ; (7) porte complete ; (8) verdict consigne ; (9) code de sortie non nul
-des qu'une garde tombe ou que le verdict est 0/N.
+Neuf etapes, dans un ordre impose et non choisi : (1) grille gelee confrontee au registre ; (2)
+declaration ex ante imprimee AVANT tout run — une variante dont la porte statistique depasse la
+porte economique est MARQUEE sous-puissante, jamais retiree, la retirer reviendrait a modifier la
+grille gelee ; (3) campagne ; (4) quatre baselines et excedents journaliers ; (5) Romano-Wolf au
+budget du registre, Bonferroni affiche a cote ; (6) jackknife de bloc ; (7) porte complete ; (8)
+verdict consigne ; (9) code de sortie non nul des qu'une garde tombe ou que le verdict est 0/N.
 
-Fail-closed partout. Un `PuissanceInsuffisante` n'est JAMAIS lu comme « pas
-d'edge » : la variante est marquee sous-puissante jusque dans le verdict.
-Aucun ordre reel, aucune strategie : la strategie est injectee (SP4 la livrera).
+Fail-closed partout. Un `PuissanceInsuffisante` n'est JAMAIS lu comme « pas d'edge » : la variante
+est marquee sous-puissante jusque dans le verdict. Aucun ordre reel, aucune strategie : la
+strategie est injectee (SP4 la livrera).
 """
 
 import argparse
-import hashlib
 import json
-import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -33,16 +28,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.excedents_campagne import (  # noqa: E402
     BASELINES,
+    empreinte_donnees,
     excedents_de_variante,
     longueur_bloc_jours,
     series_journalieres,
+    sha_git_courant,
 )
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.validation import bootstrap, campagne, jackknife, romano_wolf  # noqa: E402
 from tbot.validation.folds import Fold, decouper  # noqa: E402
 from tbot.validation.journal_campagne import JournalSature  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
-from tbot.validation.registre import ALPHA_TOTAL, Registre, hash_grille  # noqa: E402
+from tbot.validation.registre import Registre, hash_gel, hash_grille  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
 GRILLE_GELEE = RACINE / "data" / "grille_gelee.json"
@@ -50,34 +47,50 @@ REGISTRE = RACINE / "data" / "registre_campagnes.jsonl"
 KLINES = RACINE / "data" / "klines"
 
 CAMPAGNES_MAX = 3
-ALPHA_PLANCHER = ALPHA_TOTAL * 0.5 ** (CAMPAGNES_MAX + 1)
-"""Trois continuations legitimes, et trois seulement (S9) : apres la declaration
-de gel et CAMPAGNES_MAX verdicts, alpha_c = 5 % x 2^-(c+1) vaut exactement ce
-plancher. En dessous, la suivante serait une variante de plus, pas une campagne."""
+
+
+class _RegistreDeReference:
+    """Registre fictif de N lignes, sans fichier : il INTERROGE `Registre.alpha_disponible`
+    au lieu d'en recopier la formule, pour que le plancher suive toute revision du budget de
+    `registre.py` au lieu de diverger le jour ou l'une des deux copies bouge."""
+
+    def __init__(self, lignes: int) -> None:
+        self._lignes = [None] * lignes
+
+    def campagnes(self) -> list:
+        return self._lignes
+
+
+ALPHA_PLANCHER = Registre.alpha_disponible(_RegistreDeReference(CAMPAGNES_MAX))
+"""Budget restant a la CAMPAGNES_MAX-ieme campagne, LU du registre. Un cran se paie a la LIGNE,
+gels compris : apres la declaration de gel et CAMPAGNES_MAX - 1 verdicts il reste exactement
+cette valeur, et en dessous la suivante serait une variante de plus, pas une campagne.
+Corollaire : une continuation qui RE-GELE consomme un cran, il n'en reste alors que deux."""
 
 EDGE_ECONOMIQUE_PCT = 0.5
-"""Edge moyen net exige par trade (S7.5) : la porte ECONOMIQUE, a laquelle la
-declaration ex ante compare l'effet minimal DETECTABLE."""
+"""Edge moyen net exige par trade (S7.5) : la porte ECONOMIQUE, a laquelle la declaration ex
+ante compare l'effet minimal DETECTABLE."""
 
 N_TIRAGES = 20_000
 SPREAD_BPS_DEFAUT = 5.0
 
 
 def charger_grille(chemin: Path = GRILLE_GELEE) -> dict:
-    """La grille gelee et son hash. Refuse une grille absente ou retouchee."""
+    """Le document gele : variantes, mesures, et les DEUX empreintes. `hash_grille` couvre les
+    variantes (interface close de la tache 13) ; `hash_gel` couvre le document entier — sans lui,
+    truquer un `n` ne ferait diverger aucune empreinte, alors qu'il decide du marquage."""
     chemin = Path(chemin)
     if not chemin.exists():
         raise FileNotFoundError(
             f"{chemin} absent : la grille n'est pas gelee. Le gel est un geste humain "
-            "(`parametriser_grille.py --geler`), et aucun verdict ne le precede"
-        )
+            "(`parametriser_grille.py --geler`), et aucun verdict ne le precede")
     contenu = json.loads(chemin.read_text())
-    recalcule = hash_grille(contenu["variantes"])
-    if recalcule != contenu["hash_grille"]:
-        raise ValueError(
-            f"hash de grille incoherent dans {chemin} : {contenu['hash_grille']} annonce, "
-            f"{recalcule} recalcule — le fichier a ete retouche apres le gel"
-        )
+    for cle, recalcule in (("hash_grille", hash_grille(contenu["variantes"])),
+                           ("hash_gel", hash_gel(contenu))):
+        if contenu[cle] != recalcule:
+            raise ValueError(
+                f"{cle} incoherent dans {chemin} : {contenu[cle]} annonce, {recalcule} "
+                "recalcule — le fichier a ete retouche apres le gel")
     return contenu
 
 
@@ -89,18 +102,13 @@ def variantes_de_grille(grille: dict, spread_bps: float = SPREAD_BPS_DEFAUT) -> 
 
 
 def mesures_de_grille(grille: dict) -> list[dict]:
-    """`sigma` et `n` mesures au gel, une entree par variante.
-
-    Absents, la declaration ex ante ne s'imprime pas — et c'est elle qui dit,
-    AVANT le run, laquelle des variantes est sous-puissante. Un sigma de repli
-    ferait passer une variante non mesuree pour une variante mesuree.
-    """
+    """`sigma` et `n` scelles au gel, une entree par variante. Absents, la declaration ex ante
+    ne s'imprime pas — et c'est elle qui dit AVANT le run laquelle des variantes est
+    sous-puissante ; un sigma de repli ferait passer une variante non mesuree pour mesuree."""
     mesures = grille.get("mesures")
     if not mesures:
-        raise ValueError(
-            "aucune mesure (sigma, n) jointe a la grille : sans elle la sous-puissance "
-            "ne serait connue qu'apres coup, donc trop tard pour etre une declaration"
-        )
+        raise ValueError("aucune mesure (sigma, n) scellee au gel : sans elle la sous-puissance "
+                         "ne serait connue qu'apres coup, trop tard pour etre une declaration")
     attendus = {v["nom"] for v in grille["variantes"]}
     manquantes = attendus - {m["nom"] for m in mesures}
     if manquantes:
@@ -109,29 +117,23 @@ def mesures_de_grille(grille: dict) -> list[dict]:
 
 
 def verifier_avant_run(registre: Registre, hash_execute: str) -> float:
-    """Les deux gardes qui precedent tout calcul : la grille, puis le budget.
-
-    Rend l'alpha disponible. `verifier_grille` leve sur un registre vide : sans
-    declaration prealable, il n'existe rien contre quoi verifier la grille.
-    """
+    """Les deux gardes qui precedent tout calcul : la grille, puis le budget. Rend l'alpha
+    disponible. `verifier_grille` leve sur un registre vide : sans declaration prealable, il
+    n'existe rien contre quoi verifier la grille."""
     registre.verifier_grille(hash_execute)
     alpha = registre.alpha_disponible()
     if alpha < ALPHA_PLANCHER:
-        raise ValueError(
-            f"budget de multiplicite epuise : alpha disponible {alpha} < {ALPHA_PLANCHER} "
-            f"apres {len(registre.campagnes())} lignes de registre — {CAMPAGNES_MAX} "
-            "continuations sont legitimes, et trois seulement"
-        )
+        raise ValueError(f"budget de multiplicite epuise : alpha disponible {alpha} < "
+                         f"{ALPHA_PLANCHER} apres {len(registre.campagnes())} lignes de registre "
+                         f"— chaque ligne (gel compris) divise le budget par deux, et "
+                         f"{CAMPAGNES_MAX} verdicts au plus tiennent au-dessus du plancher")
     return alpha
 
 
 def declaration_ex_ante(variantes: list[dict], alpha: float, edge_economique: float) -> list[dict]:
-    """Effet minimal detectable de chaque variante, en regard de l'edge requis.
-
-    Une variante dont la porte STATISTIQUE depasse la porte ECONOMIQUE est
-    marquee sous-puissante : son echec ulterieur ne dira rien de son edge, il
-    dira que la campagne n'avait pas les moyens de le voir.
-    """
+    """Effet minimal detectable de chaque variante, en regard de l'edge requis. Une variante
+    dont la porte STATISTIQUE depasse la porte ECONOMIQUE est marquee sous-puissante : son echec
+    ulterieur ne dira rien de son edge, il dira que la campagne n'a pas pu le voir."""
     if not variantes:
         raise ValueError("aucune variante a declarer : une grille vide ne se lance pas")
     if edge_economique <= 0.0:
@@ -160,9 +162,9 @@ def porte_complete(
 ) -> dict:
     """Les quatre baselines en conjonction, plus le rendement absolu net.
 
-    Chaque condition qui echoue est NOMMEE : un booleen agrege muet laisserait
-    l'operateur deviner laquelle des quatre a manque. Le seuil economique BTC
-    est un point-estime AFFICHE, declare non teste : il ne ferme aucune porte.
+    Chaque condition qui echoue est NOMMEE : un booleen agrege muet laisserait l'operateur deviner
+    laquelle des quatre a manque. Le seuil economique BTC est un point-estime AFFICHE, declare non
+    teste : il ne ferme aucune porte.
     """
     manquantes = [b for b in BASELINES if b not in excedents]
     if manquantes:
@@ -185,32 +187,14 @@ def porte_complete(
     }
 
 
-def sha_git_courant(racine: Path = RACINE) -> str:
-    """`git rev-parse HEAD` au moment du run. Leve si git ne repond pas."""
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(racine), capture_output=True,
-                          text=True, check=True).stdout.strip()
-
-
-def empreinte_donnees(racine_klines: Path = KLINES) -> str:
-    """sha256 du magasin : une campagne est rejouable, ou elle n'est pas."""
-    chemins = sorted(Path(racine_klines).glob("*.parquet"))
-    if not chemins:
-        raise FileNotFoundError(f"aucune paire stockee sous {racine_klines}")
-    total = hashlib.sha256()
-    for chemin in chemins:
-        total.update(chemin.name.encode())
-        total.update(hashlib.sha256(chemin.read_bytes()).digest())
-    return total.hexdigest()[:16]
-
-
 def consigner_verdict(
     registre: Registre, hash_grille: str, alpha: float, retenues: dict[str, bool],
     sha_git: str, hash_donnees: str, sous_puissantes: list[str] | tuple[str, ...] = (),
 ) -> str:
     """Le verdict au registre, append-only : immuable par construction.
 
-    Les sous-puissantes sont nommees DANS le verdict : sans cela, leur echec
-    statistique se relirait plus tard comme une absence d'edge.
+    Les sous-puissantes sont nommees DANS le verdict : sans cela, leur echec statistique se
+    relirait plus tard comme une absence d'edge.
     """
     verdict = f"{sum(1 for garde in retenues.values() if garde)}/{len(retenues)}"
     if sous_puissantes:
@@ -220,8 +204,9 @@ def consigner_verdict(
 
 
 def code_de_sortie(retenues: dict[str, bool]) -> int:
-    """0 seulement si une variante au moins est retenue. « 0 sur N » est un
-    resultat honnete et final, et reste un echec pour le script appelant."""
+    """0 seulement si une variante au moins est retenue. « 0 sur N » est un resultat honnete et
+    final, et reste un echec pour le script appelant.
+    """
     return 0 if any(retenues.values()) else 1
 
 
@@ -232,14 +217,17 @@ grille. Aucune variante supplementaire n'est jamais evaluee sur ces donnees.
 Trois continuations legitimes, et trois seulement :
   1. plus de donnees, avec la MEME grille ;
   2. une nouvelle classe d'hypotheses, sur la tranche de reserve scellee ;
-  3. arret sans argent reel — l'issue par defaut."""
+  3. arret sans argent reel — l'issue par defaut.
+Chaque ligne de registre divise le budget alpha par deux, gels compris : la
+continuation 2 exige un re-gel, qui consomme un cran — apres elle il ne
+reste de budget que pour UNE campagne, pas deux."""
 
 
 def _correction_multiplicite(excedents, bloc, alpha, n_tirages, graine):
-    """Romano-Wolf par baseline, Bonferroni affiche a cote. Aucune correction
-    ENTRE les quatre baselines : elles sont exigees en conjonction. La
-    correction porte sur les VARIANTES, qui partagent les memes jours — c'est
-    ce partage que Romano-Wolf absorbe sans l'estimer."""
+    """Romano-Wolf par baseline, Bonferroni affiche a cote. Aucune correction ENTRE les quatre
+    baselines : elles sont exigees en conjonction. La correction porte sur les VARIANTES, qui
+    partagent les memes jours — c'est ce partage que Romano-Wolf absorbe sans l'estimer.
+    """
     retenues, replis = dict.fromkeys(excedents, True), dict.fromkeys(excedents, True)
     for baseline in BASELINES:
         par_variante = {nom: exc[baseline] for nom, exc in excedents.items()}
@@ -321,14 +309,20 @@ def _rendre_rapport(etat: dict) -> str:
 
 def lancer(
     racine_klines: Path, racine_bases: Path, registre: Registre, grille: dict,
-    mesures: list[dict], strategie_fabrique: Callable[[], object], folds: list[Fold],
-    sortie: Path, spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3,
-    n_tirages: int = N_TIRAGES, graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
+    strategie_fabrique: Callable[[], object], folds: list[Fold], sortie: Path,
+    spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3, n_tirages: int = N_TIRAGES,
+    graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
+    mesures: list[dict] | None = None,
 ) -> int:
-    """Les neuf etapes, dans l'ordre impose. Rend le code de sortie."""
-    alpha = verifier_avant_run(registre, grille["hash_grille"])
-    print(f"[1/9] grille {grille['hash_grille']} conforme au registre, alpha = {alpha}")
-    declaration = declaration_ex_ante(mesures, alpha, edge_economique)
+    """Les neuf etapes, dans l'ordre impose. Rend le code de sortie.
+
+    `mesures` est un OVERRIDE DE TEST : en usage reel les sigma et n viennent du document gele,
+    sous la garde de `hash_gel`.
+    """
+    alpha = verifier_avant_run(registre, grille["hash_gel"])
+    print(f"[1/9] grille {grille['hash_gel']} conforme au registre, alpha = {alpha}")
+    scellees = mesures_de_grille(grille) if mesures is None else mesures
+    declaration = declaration_ex_ante(scellees, alpha, edge_economique)
     print("[2/9] " + _rendre_declaration(declaration, alpha))
     variantes = variantes_de_grille(grille, spread_bps)
     print(f"[3/9] campagne : {len(variantes)} variante(s) x {len(folds)} fold(s)")
@@ -345,16 +339,16 @@ def lancer(
     bloc = max(longueur_bloc_jours(v.horizon_ms) for v in variantes)
     print(f"[5/9] Romano-Wolf a alpha = {alpha}, blocs mobiles de {bloc} jour(s)")
     etat = _analyser(excedents, rendements, declaration, alpha, bloc, n_tirages, graine)
-    etat |= {"hash_grille": grille["hash_grille"], "alpha": alpha,
+    etat |= {"hash_grille": grille["hash_gel"], "alpha": alpha,
              "sha_git": sha_git_courant(), "hash_donnees": empreinte_donnees(racine_klines)}
     etat["verdict"] = consigner_verdict(
-        registre, grille["hash_grille"], alpha, etat["retenues"], etat["sha_git"],
+        registre, grille["hash_gel"], alpha, etat["retenues"], etat["sha_git"],
         etat["hash_donnees"], etat["sous_puissantes"],
     )
     print(f"[8/9] verdict consigne : {etat['verdict']}")
     if not any(etat["retenues"].values()):
         print(CONDUITE_ECRITE)
-    chemin = Path(sortie) / f"campagne_{grille['hash_grille']}.md"
+    chemin = Path(sortie) / f"campagne_{grille['hash_gel']}.md"
     chemin.parent.mkdir(parents=True, exist_ok=True)
     chemin.write_text(_rendre_rapport(etat))
     code = code_de_sortie(etat["retenues"])
@@ -385,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
         return lancer(
             racine_klines=args.klines, racine_bases=args.bases,
             registre=Registre(args.registre), grille=grille,
-            mesures=mesures_de_grille(grille), strategie_fabrique=_strategie_absente,
+            strategie_fabrique=_strategie_absente,
             folds=decouper(args.debut_ms, args.fin_ms,
                            max(v["horizon_ms"] for v in grille["variantes"])),
             sortie=args.sortie, k_max=args.k_max,

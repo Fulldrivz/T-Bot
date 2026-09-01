@@ -140,3 +140,23 @@ def test_une_vue_ne_donne_pas_acces_au_futur_par_accident(tmp_path):
         vue.close[11]
     assert vue.close[0:50].size == 11
     assert float(vue.close.max()) == vue.close[10]
+
+
+def test_une_bougie_a_volume_nul_est_absente_des_prix_vivants(tmp_path):
+    """Spec S6.2 : une bougie sans transaction est une bougie ABSENTE.
+
+    16,73 % des 60,9 M de bougies du magasin sont a volume nul, par series
+    allant jusqu'a 79 minutes : leur prix est REPORTE, jamais servi. `prix_a`
+    ne connait que l'absence de ligne ; `prix_vivants_a` oppose le contrat.
+    """
+    store = KlineStore(tmp_path)
+    store.ecrire("A/USDT", bougies_de_test(100))
+    mortes = [
+        Candle(b.open_time_ms, b.open, b.high, b.low, b.close, 0.0 if i == 7 else b.volume)
+        for i, b in enumerate(bougies_de_test(100))
+    ]
+    store.ecrire("B/USDT", mortes)
+    m = MarcheAligne({p: charger(tmp_path, p) for p in ("A/USDT", "B/USDT")})
+    assert set(m.prix_a(7)) == {"A/USDT", "B/USDT"}
+    assert set(m.prix_vivants_a(7)) == {"A/USDT"}
+    assert set(m.prix_vivants_a(8)) == {"A/USDT", "B/USDT"}

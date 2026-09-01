@@ -102,7 +102,7 @@ def _executer_un_fold(
         "ledger": Ledger(racine_bases / "ledger.sqlite", run_id, CAPITAL_BASE, FEE_BPS_DEFAUT),
         "journal": Journal(chemin_journal, run_id, batch=True),
         "chemin_journal": chemin_journal, "plafond_journal_octets": plafond_journal_octets,
-        "ouvertes": {}, "en_attente": {}, "indice": 0,
+        "ouvertes": {}, "en_attente": {}, "indice": 0, "dernier_vivant": {},
     }
     strategie.reset()
     axe = marche.horodatages()

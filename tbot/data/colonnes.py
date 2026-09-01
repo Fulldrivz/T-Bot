@@ -171,12 +171,7 @@ class MarcheAligne:
         if not 0 <= indice < self._axe.size:
             raise IndexError(f"pas {indice} hors de l'axe de {self._axe.size} horodatages")
 
-    def prix_a(self, indice: int) -> dict[str, tuple[float, float, float, float]]:
-        """(open, high, low, close) de chaque paire QUI COTE a ce pas.
-
-        Une paire absente n'apparait pas dans le dictionnaire. Elle n'est pas a
-        zero : on ne peut ni la valoriser, ni y ouvrir de position a cet instant.
-        """
+    def _prix(self, indice: int, vivantes_seules: bool) -> dict[str, tuple[float, ...]]:
         self._verifier(indice)
         prix: dict[str, tuple[float, float, float, float]] = {}
         for nom, table in self._indices.items():
@@ -184,8 +179,39 @@ class MarcheAligne:
             if j == ABSENT:
                 continue
             c = self._paires[nom]
+            if vivantes_seules and float(c.volume[j]) <= 0.0:
+                continue
             prix[nom] = (float(c.open[j]), float(c.high[j]), float(c.low[j]), float(c.close[j]))
         return prix
+
+    def prix_a(self, indice: int) -> dict[str, tuple[float, float, float, float]]:
+        """(open, high, low, close) de chaque paire QUI COTE a ce pas.
+
+        Une paire absente n'apparait pas dans le dictionnaire. Elle n'est pas a
+        zero : on ne peut ni la valoriser, ni y ouvrir de position a cet instant.
+
+        Une bougie a volume nul EST rendue ici : ce niveau ne connait que
+        l'absence de LIGNE. Le contrat S6.2 — une bougie sans transaction est
+        une bougie absente — s'oppose par `prix_vivants_a`, que le moteur de
+        campagne appelle a sa place.
+        """
+        return self._prix(indice, vivantes_seules=False)
+
+    def prix_vivants_a(self, indice: int) -> dict[str, tuple[float, float, float, float]]:
+        """(open, high, low, close) des paires qui COTENT REELLEMENT a ce pas.
+
+        Spec S6.2 : « une bougie sans transaction est une bougie ABSENTE au sens
+        du contrat de `Segment`. Entree ET sortie y sont interdites. » Une bougie
+        a volume nul porte un prix REPORTE, qu'aucune contrepartie n'a servi :
+        16,73 % des 60,9 M de bougies du magasin en sont, par series allant
+        jusqu'a 79 minutes consecutives (BNT 47,44 %, ARK 39,77 %). C'est le
+        mecanisme de la position TUT tenue 21,7 jours sans une cotation,
+        reproduit a l'echelle de l'heure.
+
+        Elle est donc traitee exactement comme une paire absente : ni fill, ni
+        evaluation de barriere, ni mark de sizing a son prix.
+        """
+        return self._prix(indice, vivantes_seules=True)
 
     def vue_a(self, pair: str, indice: int) -> PaireColonnes:
         """Les colonnes de `pair` bornees au pas courant INCLUS.

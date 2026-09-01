@@ -16,6 +16,11 @@ laisserait une position deja touchee occuper une place de `k_max`.
 CE QUE LA VARIANTE GELEE LIE ICI : ses barrieres (verifiees a chaque intention,
 fail-closed) et son horizon (le butoir du time-stop). Sans cette laisse, la
 campagne rejouait les memes trades quelles que soient les barrieres gelees.
+
+CONTRAT S6.2 — une bougie a volume nul est une bougie ABSENTE. Le pas ne voit
+que `prix_vivants_a` : ni fill, ni evaluation de barriere, ni mark de sizing au
+prix d'une bougie sans transaction. Une position dont la paire est morte est
+marquee a son DERNIER PRIX VIVANT, jamais au prix reporte.
 """
 
 from tbot.core.sizing import position_size
@@ -68,7 +73,8 @@ def _notionnel_ouvert(ctx: dict) -> float:
 
 
 def _equity(ctx: dict, prix: dict) -> float | None:
-    """Equity mark-to-market a l'OUVERTURE, ou None si une position ne cote pas.
+    """Equity mark-to-market a l'OUVERTURE VIVANTE, ou None si une position n'a
+    jamais cote.
 
     A l'OUVERTURE et non au close : elle dimensionne un fill qui s'execute a
     l'ouverture de CETTE barre, instant ou le close n'a pas encore imprime.
@@ -77,9 +83,20 @@ def _equity(ctx: dict, prix: dict) -> float | None:
     soit 0,92 pb offerts a la strategie. Spec S6.1 : aucun prix de la barre de
     decision.
 
-    Aucune valeur de repli : dimensionner sur une equity partiellement inconnue
-    substituerait un prix plausible a un prix absent."""
-    marks = {p: prix[p][OUVERTURE] for p in ctx["ouvertes"] if p in prix}
+    S6.2 : une position dont la paire est en bougie MORTE est marquee a son
+    DERNIER PRIX VIVANT. Ce n'est pas une valeur de repli inventee — c'est le
+    dernier prix reellement cote, et une position ne s'ouvre que sur une bougie
+    vivante, donc ce prix existe toujours. Marquer au prix reporte de la bougie
+    morte dimensionnerait sur une cotation que personne n'a servie.
+
+    Aucune autre valeur de repli : dimensionner sur une equity partiellement
+    inconnue substituerait un prix plausible a un prix absent."""
+    marks: dict[str, float] = {}
+    for p in ctx["ouvertes"]:
+        if p in prix:
+            marks[p] = prix[p][OUVERTURE]
+        elif p in ctx["dernier_vivant"]:
+            marks[p] = ctx["dernier_vivant"][p]
     if len(marks) < len(ctx["ouvertes"]):
         return None
     return ctx["ledger"].equity(marks)
@@ -139,7 +156,8 @@ def _remplir_en_attente(ctx: dict, indice: int, prix: dict) -> None:
     ts = _ts(ctx, indice)
     for pair, intent in en_attente.items():
         if pair not in prix:
-            _rejeter(ctx, pair, ts, "paire sans cotation a l'ouverture : intention abandonnee")
+            _rejeter(ctx, pair, ts,
+                     "paire sans cotation vivante a l'ouverture : intention abandonnee")
             continue
         _tenter_ouverture(ctx, pair, intent, prix, ts)
 
@@ -158,9 +176,10 @@ def _fermer_les_touchees(ctx: dict, indice: int, prix: dict) -> None:
     une valeur portee par l'intention : sans cela une strategie se donnerait un
     horizon hors grille, et la variante ne bornerait plus rien.
 
-    Une position dont la paire ne cote pas ici n'est ni evaluee ni fermee : on
-    ne la valorise pas au prix d'une autre minute. Elle est reprise des que sa
-    paire cote, et fermee d'office a la cloture du fold sinon."""
+    Une position dont la paire ne cote pas VIVANTE ici n'est ni evaluee ni
+    fermee : on ne la valorise ni au prix d'une autre minute, ni au prix
+    reporte d'une bougie sans transaction (S6.2). Elle est reprise des que sa
+    paire recote, et fermee d'office a la cloture du fold sinon."""
     ts = _ts(ctx, indice)
     for pair, pos in list(ctx["ouvertes"].items()):
         if pair not in prix:
@@ -238,21 +257,30 @@ def _ouvrir_si_possible(ctx: dict, indice: int, prix: dict, fin: int) -> None:
 
 
 def avancer_un_pas(ctx: dict, indice: int, fin: int) -> None:
-    """Un pas de temps, dans l'ordre exact impose par le look-ahead."""
-    prix = ctx["marche"].prix_a(indice)
+    """Un pas de temps, dans l'ordre exact impose par le look-ahead.
+
+    Le pas ne voit QUE les bougies vivantes (S6.2) : une bougie a volume nul
+    est absente du dictionnaire de prix, donc invisible au remplissage, aux
+    barrieres et a la strategie."""
+    prix = ctx["marche"].prix_vivants_a(indice)
+    ctx["dernier_vivant"].update({p: v[OUVERTURE] for p, v in prix.items()})
     _remplir_en_attente(ctx, indice, prix)
     _fermer_les_touchees(ctx, indice, prix)
     _ouvrir_si_possible(ctx, indice, prix, fin)
 
 
 def _derniere_bougie(marche: MarcheAligne, pair: str, indice: int) -> Candle:
-    """La bougie de `pair` au pas `indice`, ou a sa derniere cotation anterieure."""
+    """La bougie VIVANTE de `pair` au pas `indice`, ou a sa derniere cotation
+    reelle anterieure. Une bougie a volume nul n'est pas une cotation (S6.2) :
+    fermer un fold a son close liquiderait a un prix jamais servi."""
     for j in range(indice, -1, -1):
         try:
-            return _bougie(marche, pair, j)
+            bougie = _bougie(marche, pair, j)
         except KeyError:
             continue
-    raise KeyError(f"{pair!r} n'a aucune cotation jusqu'au pas {indice}")
+        if bougie.volume > 0.0:
+            return bougie
+    raise KeyError(f"{pair!r} n'a aucune cotation vivante jusqu'au pas {indice}")
 
 
 def cloturer_fold(ctx: dict, dernier: int) -> None:
@@ -260,9 +288,10 @@ def cloturer_fold(ctx: dict, dernier: int) -> None:
 
     10,00 % des entrees a 3 jours deborderaient sinon, et une position
     orpheline bloquerait la reconciliation. Une paire qui ne cote plus est
-    fermee a sa DERNIERE cotation connue — jamais au prix d'une autre paire,
-    jamais a zero. Seul fill au close du moteur : il n'existe pas d'ouverture
-    suivante dans la fenetre de test."""
+    fermee a sa DERNIERE cotation VIVANTE connue — jamais au prix d'une autre
+    paire, jamais a zero, jamais au prix reporte d'une bougie morte. Seul fill
+    au close du moteur : il n'existe pas d'ouverture suivante dans la fenetre
+    de test."""
     ts = _ts(ctx, dernier)
     for pair in list(ctx["en_attente"]):
         # Phase propre : sur interruption, la meme paire a pu etre rejetee au

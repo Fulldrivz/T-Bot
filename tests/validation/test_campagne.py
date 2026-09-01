@@ -389,3 +389,62 @@ def test_l_horizon_gele_de_la_variante_borne_le_time_stop(tmp_path):
             durees.setdefault(t["run_id"], set()).add(t["exit_ts_ms"] - t["entry_ts_ms"])
     assert durees["fold0|court"] == {30 * MINUTE_MS}
     assert durees["fold0|long"] == {120 * MINUTE_MS}
+
+
+def marche_mort_apres(racine: Path, paires: int, n_bougies: int, barre_morte: int) -> None:
+    """Marche normal jusqu'a `barre_morte`, puis volume nul sur TOUTES les barres.
+
+    Le train reste vivant (la paire est classable), la fenetre de test est
+    entierement morte : le seul prix disponible y est un prix REPORTE.
+    """
+    store = KlineStore(Path(racine) / "klines")
+    for k in range(paires):
+        store.ecrire(f"P{k:02d}/USDT", [
+            Candle(b.open_time_ms, b.open, b.high, b.low, b.close,
+                   0.0 if i >= barre_morte else b.volume)
+            for i, b in enumerate(bougies_de_marche(n_bougies, graine=k + 1))
+        ])
+
+
+def test_une_fenetre_de_test_entierement_morte_n_ouvre_aucun_trade(tmp_path):
+    """Spec S6.2 : une bougie sans transaction est une bougie ABSENTE.
+
+    Mesure du panel avant correction, memes donnees (3 paires, train vivant,
+    fenetre de test a volume nul sur 100 % des barres) : « 23 trades ouverts
+    pendant une fenetre de test 100 % a volume nul », premiere entree a la
+    barre 661 alors que le volume est nul des la barre 600, sorties
+    'stop_loss' et 'horizon' a des prix que personne n'a servis. C'est le
+    mecanisme de la position TUT tenue 21,7 jours sans une cotation.
+    """
+    marche_mort_apres(tmp_path, paires=3, n_bougies=2000, barre_morte=600)
+    executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bases", k_max=3)
+    conn = sqlite3.connect(tmp_path / "bases" / "ledger.sqlite")
+    n = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+    conn.close()
+    assert n == 0, f"{n} trade(s) ouverts sur des bougies sans transaction"
+
+
+def test_une_barriere_atteinte_sur_une_bougie_morte_ne_ferme_rien(tmp_path):
+    """Ni entree NI SORTIE sur une bougie morte : le contrat porte sur les deux.
+
+    La barre qui suit l'entree traverse le stop, mais son volume est nul : ce
+    prix n'a ete servi a personne. La position doit survivre a cette barre et
+    ne se fermer que sur une bougie vivante.
+    """
+    store = KlineStore(tmp_path / "klines")
+    bougies = bougies_de_marche(2000, graine=1)
+    # La barre 700 (dans le test) plonge de 20 % sans une seule transaction.
+    piegee = list(bougies)
+    b = piegee[700]
+    piegee[700] = Candle(b.open_time_ms, b.open, b.high, b.low * 0.80, b.close, 0.0)
+    store.ecrire("P00/USDT", piegee)
+    store.ecrire("P01/USDT", bougies_de_marche(2000, graine=2))
+    executer(tmp_path / "klines", folds_de_test(1),
+             [Variante("v", 2 * 3600_000, Barrieres(50.0, 10.0), 5.0)],
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bases", k_max=2)
+    morts = [t for t in _trades(tmp_path / "bases")
+             if t["pair"] == "P00/USDT" and t["exit_ts_ms"] == 700 * MINUTE_MS]
+    assert not morts, f"sortie remplie sur une bougie a volume nul : {morts}"

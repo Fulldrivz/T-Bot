@@ -1,0 +1,193 @@
+"""Magasin en colonnes numpy : le prealable au regime portefeuille.
+
+La spec S2.2 retient le regime PORTEFEUILLE (K = 3 a 5 positions simultanees
+toutes paires confondues). Simuler un portefeuille exige toutes les paires en
+pas de temps synchronise : on ne peut pas decider d'ouvrir sur ETH sans savoir
+combien de positions sont deja ouvertes ailleurs.
+
+Or l'univers entier en objets `Candle` ne tient pas en memoire : 543 Mo par
+paire, soit ~32 Go pour 60 paires. En colonnes numpy le gain mesure est de
+x10,9 (~3 Go pour l'univers entier), et la materialisation des `Candle` — qui
+represente 95 % du cout de chargement, 1,211 s sur 1,28 s — disparait du
+chemin chaud. Ce n'est pas une optimisation, c'est ce qui rend le regime
+retenu realisable.
+
+Deux regles fail-closed y sont gelees :
+  - une paire qui ne cote pas a un horodatage est ABSENTE du dictionnaire de
+    `prix_a`, jamais a zero : on ne peut pas y ouvrir de position, et un zero
+    la ferait passer pour un prix ;
+  - une vue demandee sur une paire absente leve, elle ne rend pas une serie
+    vide qu'un appelant pourrait sommer sans s'en apercevoir.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ABSENT = -1
+"""Marqueur d'absence dans la table d'indices : cette paire ne cote pas ici."""
+
+OUVERTURE, HAUT, BAS, CLOTURE = 0, 1, 2, 3
+"""Positions dans le quadruplet rendu par `MarcheAligne.prix_a`."""
+
+
+@dataclass(frozen=True, slots=True)
+class PaireColonnes:
+    """Une paire en six colonnes alignees. Aucun objet par bougie.
+
+    Les six tableaux ont exactement la meme longueur : l'indice i designe la
+    meme bougie dans tous. Une tranche `[a:b]` de chacun reste une VUE numpy,
+    donc borner une serie ne recopie rien.
+    """
+
+    pair: str
+    open_time_ms: np.ndarray
+    open: np.ndarray
+    high: np.ndarray
+    low: np.ndarray
+    close: np.ndarray
+    volume: np.ndarray
+
+    def __post_init__(self) -> None:
+        tailles = {a.size for a in self.tableaux()}
+        if len(tailles) != 1:
+            raise ValueError(
+                f"colonnes desalignees pour {self.pair!r} : tailles {sorted(tailles)} — "
+                "l'indice i doit designer la meme bougie dans les six colonnes"
+            )
+        if self.open_time_ms.size == 0:
+            raise ValueError(
+                f"aucune bougie pour {self.pair!r} sur cette fenetre — une serie vide "
+                "n'est pas une serie de zeros, et rien ne s'y valorise"
+            )
+
+    def tableaux(self) -> tuple[np.ndarray, ...]:
+        return (self.open_time_ms, self.open, self.high, self.low, self.close, self.volume)
+
+    def __len__(self) -> int:
+        return int(self.open_time_ms.size)
+
+
+def charger(racine: Path, pair: str) -> PaireColonnes:
+    """Lit une paire en colonnes numpy, sans materialiser un seul Candle.
+
+    La materialisation represente 95 % du cout de chargement (1,211 s sur 1,28 s)
+    et un facteur 10,9 en memoire. Le regime portefeuille exige 60 paires
+    simultanement : en objets ce serait 32 Go, en colonnes ~3 Go.
+    """
+    chemin = Path(racine) / f"{pair.replace('/', '_')}.parquet"
+    if not chemin.exists():
+        raise FileNotFoundError(f"aucune donnee stockee pour {pair!r} ({chemin})")
+    df = pd.read_parquet(chemin).sort_values("open_time_ms")
+    return PaireColonnes(
+        pair=pair,
+        open_time_ms=df["open_time_ms"].to_numpy(dtype=np.int64),
+        open=df["open"].to_numpy(dtype=np.float64),
+        high=df["high"].to_numpy(dtype=np.float64),
+        low=df["low"].to_numpy(dtype=np.float64),
+        close=df["close"].to_numpy(dtype=np.float64),
+        volume=df["volume"].to_numpy(dtype=np.float64),
+    )
+
+
+def fenetre(paire_colonnes: PaireColonnes, debut_ms: int, fin_ms: int) -> PaireColonnes:
+    """Sous-serie [debut_ms, fin_ms), borne superieure exclue.
+
+    Les six colonnes sont des VUES numpy sur les tableaux d'origine : borner
+    une paire au train ou au test d'un fold ne recopie pas ses 500 000 bougies.
+    """
+    if fin_ms <= debut_ms:
+        raise ValueError(f"fenetre vide : debut_ms={debut_ms} >= fin_ms={fin_ms}")
+    t = paire_colonnes.open_time_ms
+    debut = int(np.searchsorted(t, debut_ms, side="left"))
+    fin = int(np.searchsorted(t, fin_ms, side="left"))
+    return _tranche(paire_colonnes, debut, fin)
+
+
+def _tranche(c: PaireColonnes, debut: int, fin: int) -> PaireColonnes:
+    return PaireColonnes(
+        pair=c.pair,
+        open_time_ms=c.open_time_ms[debut:fin],
+        open=c.open[debut:fin],
+        high=c.high[debut:fin],
+        low=c.low[debut:fin],
+        close=c.close[debut:fin],
+        volume=c.volume[debut:fin],
+    )
+
+
+class MarcheAligne:
+    """Toutes les paires sur un axe temporel commun, en pas synchronise.
+
+    L'axe est l'union triee des horodatages de toutes les paires. Pour chaque
+    paire, une table d'indices vers ses propres colonnes, valant `ABSENT` la
+    ou elle ne cote pas — jamais un indice de repli, qui ferait valoriser une
+    position sur le prix d'une autre minute.
+    """
+
+    def __init__(self, paires: dict[str, PaireColonnes]):
+        if not paires:
+            raise ValueError("un marche aligne sans aucune paire n'a pas d'axe temporel")
+        self._paires = dict(paires)
+        self._axe = np.unique(
+            np.concatenate([c.open_time_ms for c in self._paires.values()])
+        )
+        self._indices = {nom: self._projeter(c) for nom, c in self._paires.items()}
+
+    def _projeter(self, colonnes: PaireColonnes) -> np.ndarray:
+        """Indice de chaque horodatage de l'axe dans les colonnes de la paire."""
+        positions = np.searchsorted(colonnes.open_time_ms, self._axe)
+        positions = np.clip(positions, 0, colonnes.open_time_ms.size - 1)
+        present = colonnes.open_time_ms[positions] == self._axe
+        return np.where(present, positions, ABSENT)
+
+    def horodatages(self) -> np.ndarray:
+        """L'axe temporel commun, trie et sans doublon."""
+        return self._axe
+
+    def paires(self) -> list[str]:
+        return sorted(self._paires)
+
+    def _verifier(self, indice: int) -> None:
+        if not 0 <= indice < self._axe.size:
+            raise IndexError(f"pas {indice} hors de l'axe de {self._axe.size} horodatages")
+
+    def prix_a(self, indice: int) -> dict[str, tuple[float, float, float, float]]:
+        """(open, high, low, close) de chaque paire QUI COTE a ce pas.
+
+        Une paire absente n'apparait pas dans le dictionnaire. Elle n'est pas a
+        zero : on ne peut ni la valoriser, ni y ouvrir de position a cet instant.
+        """
+        self._verifier(indice)
+        prix: dict[str, tuple[float, float, float, float]] = {}
+        for nom, table in self._indices.items():
+            j = int(table[indice])
+            if j == ABSENT:
+                continue
+            c = self._paires[nom]
+            prix[nom] = (float(c.open[j]), float(c.high[j]), float(c.low[j]), float(c.close[j]))
+        return prix
+
+    def vue_a(self, pair: str, indice: int) -> PaireColonnes:
+        """Les colonnes de `pair` bornees au pas courant INCLUS.
+
+        C'est ce qu'une strategie voit : le passe de la paire, jamais son
+        futur. Les colonnes rendues sont des vues numpy tronquees, donc le
+        futur n'est pas cache derriere une convention — il n'est pas la.
+
+        Leve KeyError si la paire ne cote pas a ce pas : rendre une vue
+        s'arretant a sa derniere cotation ferait passer un prix perime pour
+        le prix courant.
+        """
+        self._verifier(indice)
+        if pair not in self._indices:
+            raise KeyError(f"{pair!r} ne fait pas partie de ce marche aligne")
+        j = int(self._indices[pair][indice])
+        if j == ABSENT:
+            raise KeyError(
+                f"{pair!r} ne cote pas au pas {indice} ({int(self._axe[indice])}) — "
+                "fail-closed : aucune vue n'est rendue sur une paire qui ne cote pas"
+            )
+        return _tranche(self._paires[pair], 0, j + 1)

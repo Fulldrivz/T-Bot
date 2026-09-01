@@ -1,0 +1,196 @@
+"""Tests de la passe de mesure qui gele la grille de la campagne.
+
+Aucune donnee reelle ici : les series sont synthetiques et seedees, donc les
+quatre grandeurs qui decident sont reproductibles bit a bit d'une machine a
+l'autre. La passe sur donnees reelles, elle, est bornee par la troncature de
+reserve — testee plus bas, parce qu'une seule bougie de la reserve entree dans
+l'echantillon ferait du gel un mensonge ex-ante.
+"""
+
+import json
+
+import numpy as np
+import pytest
+
+from scripts.parametriser_grille import (
+    JOURS_RESERVE,
+    MS_PAR_JOUR,
+    geler,
+    grille_a_balayer,
+    mesurer_combinaison,
+    tronquer_hors_reserve,
+)
+from tbot.core.types import Candle
+from tbot.data.colonnes import PaireColonnes
+from tbot.engine.barrieres import Barrieres
+
+PAS_MS = 60_000
+"""Bougies 1 minute, comme le magasin."""
+
+
+def bougies_synthetiques(
+    n: int, derive: float, bruit: float, graine: int,
+    prix_initial: float = 100.0, pas_ms: int = PAS_MS,
+) -> list[Candle]:
+    """Marche geometrique seedee, a prix strictement positifs.
+
+    `derive` et `bruit` sont des LOG-rendements par barre : le prix est
+    `prix_initial * exp(cumsum(derive + bruit * z))`, donc jamais nul ni
+    negatif — `Candle` refuse tout prix <= 0. Les meches sont tirees HORS du
+    corps (facteur exp(+x) au-dessus, exp(-x) en dessous), ce qui garantit
+    high >= max(open, close) >= min(open, close) >= low par construction.
+    """
+    rng = np.random.default_rng(graine)
+    cloture = prix_initial * np.exp(np.cumsum(derive + bruit * rng.standard_normal(n)))
+    ouverture = np.concatenate(([prix_initial], cloture[:-1]))
+    haut_corps = np.maximum(ouverture, cloture) * np.exp(np.abs(rng.standard_normal(n)) * bruit)
+    bas_corps = np.minimum(ouverture, cloture) * np.exp(-np.abs(rng.standard_normal(n)) * bruit)
+    volume = 1.0 + np.abs(rng.standard_normal(n))
+    return [
+        Candle(
+            open_time_ms=i * pas_ms, open=float(ouverture[i]), high=float(haut_corps[i]),
+            low=float(bas_corps[i]), close=float(cloture[i]), volume=float(volume[i]),
+        )
+        for i in range(n)
+    ]
+
+
+def colonnes_synthetiques(n_jours: int, graine: int = 7) -> PaireColonnes:
+    """Une paire en colonnes, une bougie par jour : de quoi couvrir 400 jours
+    sans materialiser 576 000 bougies minute."""
+    bougies = bougies_synthetiques(
+        n=n_jours, derive=0.0, bruit=0.01, graine=graine, pas_ms=MS_PAR_JOUR
+    )
+    return PaireColonnes(
+        pair="TEST/USDT",
+        open_time_ms=np.array([b.open_time_ms for b in bougies], dtype=np.int64),
+        open=np.array([b.open for b in bougies], dtype=np.float64),
+        high=np.array([b.high for b in bougies], dtype=np.float64),
+        low=np.array([b.low for b in bougies], dtype=np.float64),
+        close=np.array([b.close for b in bougies], dtype=np.float64),
+        volume=np.array([b.volume for b in bougies], dtype=np.float64),
+    )
+
+
+def test_la_mesure_rend_les_quatre_grandeurs_qui_decident():
+    bougies = bougies_synthetiques(n=5000, derive=0.0, bruit=0.005, graine=1)
+    m = mesurer_combinaison(bougies, horizon_ms=4 * 3600_000,
+                            barrieres=Barrieres(3.0, 1.5), cout_pct=0.27)
+    for cle in ("n_trades", "part_time_stop", "part_tp", "edge_minimal_detectable"):
+        assert cle in m
+
+
+def test_une_barriere_plus_large_produit_moins_de_trades():
+    """C'est l'axe qui discrimine : 448 -> 110 trades par 30 jours."""
+    bougies = bougies_synthetiques(n=20000, derive=0.0, bruit=0.005, graine=2)
+    serre = mesurer_combinaison(bougies, 4 * 3600_000, Barrieres(2.0, 1.0), 0.27)
+    large = mesurer_combinaison(bougies, 4 * 3600_000, Barrieres(8.0, 4.0), 0.27)
+    assert large["n_trades"] < serre["n_trades"]
+
+
+def test_un_horizon_plus_long_reduit_la_part_de_time_stop():
+    """61,7 % a 1 h, 0,1 % a 3 j : au-dela de 12 h l'horizon ne discrimine plus."""
+    bougies = bougies_synthetiques(n=20000, derive=0.0, bruit=0.005, graine=3)
+    court = mesurer_combinaison(bougies, 3600_000, Barrieres(3.0, 1.5), 0.27)
+    long_ = mesurer_combinaison(bougies, 72 * 3600_000, Barrieres(3.0, 1.5), 0.27)
+    assert long_["part_time_stop"] < court["part_time_stop"]
+
+
+def test_la_contrainte_de_stop_est_signalee_et_non_contournee():
+    """TP >= 2 % et SL >= 2 x p75 sont incompatibles a 12 h : la mesure doit
+    le DIRE, pas choisir en silence laquelle relacher."""
+    bougies = bougies_synthetiques(n=20000, derive=0.0, bruit=0.02, graine=4)
+    m = mesurer_combinaison(bougies, 12 * 3600_000, Barrieres(2.0, 1.0), 0.27)
+    assert "stop_sous_le_bruit" in m
+    assert isinstance(m["stop_sous_le_bruit"], bool)
+
+
+def test_le_drapeau_de_stop_discrimine_au_lieu_d_etre_toujours_vrai():
+    """Un signal toujours allume ne signale rien : sur un marche calme et un
+    stop large, le stop n'est PAS sous le bruit."""
+    bougies = bougies_synthetiques(n=20000, derive=0.0, bruit=0.0002, graine=5)
+    m = mesurer_combinaison(bougies, 3600_000, Barrieres(8.0, 4.0), 0.27)
+    assert m["stop_sous_le_bruit"] is False
+    assert m["p75_bruit_pct"] > 0.0
+
+
+def test_les_trades_ne_se_chevauchent_pas():
+    """Une position a la fois. Des entrees chevauchantes multiplieraient
+    `n_trades` par la duree de l'horizon et diviseraient d'autant l'effet
+    minimal detectable : la campagne se croirait capable de trancher."""
+    bougies = bougies_synthetiques(n=6000, derive=0.0, bruit=0.0002, graine=6)
+    m = mesurer_combinaison(bougies, 60 * 60_000, Barrieres(8.0, 4.0), 0.27)
+    assert m["part_time_stop"] == 1.0, "les barrieres larges ne devaient pas etre touchees"
+    assert 80 <= m["n_trades"] <= 6000 // 60 + 1, (
+        f"{m['n_trades']} trades pour 6000 barres et un horizon de 60 barres — "
+        "les positions se chevauchent"
+    )
+
+
+def test_aucune_bougie_de_la_reserve_n_entre_dans_l_echantillon():
+    """Les 180 derniers jours de CHAQUE paire sont scelles pour le verdict
+    final. Une seule bougie de la reserve vue par la passe de gel rendrait la
+    grille choisie sur les donnees qui doivent la juger."""
+    colonnes = colonnes_synthetiques(400)
+    frontiere = int(colonnes.open_time_ms[-1]) - JOURS_RESERVE * MS_PAR_JOUR
+
+    mesurable = tronquer_hors_reserve(colonnes)
+
+    assert int(mesurable.open_time_ms[-1]) < frontiere
+    assert int(mesurable.open_time_ms.max()) < frontiere
+    # Borne EXCLUE : la bougie posee SUR la frontiere est scellee elle aussi.
+    # Si erreur il y a, elle doit sceller une bougie de trop, jamais une de moins.
+    assert len(mesurable) == 400 - JOURS_RESERVE - 1, (
+        f"{len(mesurable)} bougies conservees sur 400 pour une reserve de {JOURS_RESERVE} jours"
+    )
+
+
+def test_une_serie_entierement_dans_la_reserve_leve():
+    """Fail-closed : une paire trop courte n'est pas une paire mesurable sur
+    une fenetre vide, elle est une paire qu'on n'a pas le droit de mesurer."""
+    with pytest.raises(ValueError, match="reserve"):
+        tronquer_hors_reserve(colonnes_synthetiques(100))
+
+
+def test_le_gel_refuse_une_grille_qui_n_a_pas_ete_mesuree(tmp_path):
+    """Le gel est POSTERIEUR a la mesure. Sans le tableau, `--geler` gelerait
+    une grille choisie par raisonnement — exactement ce que la passe corrige."""
+    noms = [c.nom for c in grille_a_balayer()[:4]]
+    with pytest.raises(FileNotFoundError, match="mesuree"):
+        geler(noms, chemin=tmp_path / "gelee.json", tableau=tmp_path / "absent.md")
+
+
+def test_le_gel_tient_le_budget_de_multiplicite(tmp_path):
+    """Spec S7.3 : 4 a 6 variantes. Au-dela, Romano-Wolf mange l'effet."""
+    tableau = tmp_path / "candidate.md"
+    tableau.write_text("mesure")
+    noms = [c.nom for c in grille_a_balayer()]
+    for choix in (noms[:3], noms[:7]):
+        with pytest.raises(ValueError, match="4 a 6"):
+            geler(choix, chemin=tmp_path / "gelee.json", tableau=tableau)
+
+
+def test_le_gel_ecrit_les_variantes_et_un_hash_stable(tmp_path):
+    """Le hash est ce que le registre opposera au lanceur : il ne doit dependre
+    ni de l'ordre des variantes ni du moment ou on l'a calcule."""
+    tableau = tmp_path / "candidate.md"
+    tableau.write_text("mesure")
+    noms = [c.nom for c in grille_a_balayer()[:5]]
+    chemin = tmp_path / "gelee.json"
+
+    contenu = geler(noms, chemin=chemin, tableau=tableau)
+    inverse = geler(list(reversed(noms)), chemin=chemin, tableau=tableau)
+
+    assert contenu["hash_grille"] == inverse["hash_grille"]
+    assert [v["nom"] for v in contenu["variantes"]] == noms
+    assert json.loads(chemin.read_text())["hash_grille"] == contenu["hash_grille"]
+
+
+def test_une_variante_hors_grille_balayee_ne_peut_pas_etre_gelee(tmp_path):
+    """On ne gele que ce qui a ete mesure : une variante inventee apres coup
+    n'a pas de ligne dans le tableau, donc aucune mesure derriere elle."""
+    tableau = tmp_path / "candidate.md"
+    tableau.write_text("mesure")
+    noms = [c.nom for c in grille_a_balayer()[:3]] + ["6h-tp4-2c1"]
+    with pytest.raises(ValueError, match="hors grille"):
+        geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau)

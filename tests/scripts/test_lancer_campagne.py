@@ -118,9 +118,13 @@ def gel_reel(tmp_path, combien: int = 4) -> Path:
 
 class StrategieRythmee:
     """Emet une intention une interrogation sur trois. Assez de trades pour que
-    `long_aleatoire` ait un `n_trades`, pas assez pour saturer chaque pas."""
+    `long_aleatoire` ait un `n_trades`, pas assez pour saturer chaque pas.
 
-    def __init__(self, periode: int = 3) -> None:
+    Elle est fabriquee AVEC sa variante et n'emet que les barrieres gelees :
+    le moteur refuse desormais toute intention qui s'en ecarte."""
+
+    def __init__(self, variante, periode: int = 3) -> None:
+        self.barrieres = variante.barrieres
         self.periode = periode
         self._pas = 0
 
@@ -131,7 +135,7 @@ class StrategieRythmee:
         self._pas += 1
         if self._pas % self.periode:
             return None
-        return Intent(vue.pair, BARRIERES, "test : rythmee")
+        return Intent(vue.pair, self.barrieres, "test : rythmee")
 
 
 def serie(valeurs: list[float], depart: int = 0) -> dict[int, float]:

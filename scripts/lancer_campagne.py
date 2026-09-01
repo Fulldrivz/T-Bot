@@ -309,7 +309,7 @@ def _rendre_rapport(etat: dict) -> str:
 
 def lancer(
     racine_klines: Path, racine_bases: Path, registre: Registre, grille: dict,
-    strategie_fabrique: Callable[[], object], folds: list[Fold], sortie: Path,
+    strategie_fabrique: Callable[[campagne.Variante], object], folds: list[Fold], sortie: Path,
     spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3, n_tirages: int = N_TIRAGES,
     graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
     mesures: list[dict] | None = None,
@@ -356,10 +356,11 @@ def lancer(
     return code
 
 
-def _strategie_absente():
+def _strategie_absente(variante):
     raise NotImplementedError(
-        "aucune strategie n'est livree par SP3 : le lanceur en prend une en parametre "
-        "(`lancer(strategie_fabrique=...)`), et n'en fabrique aucune par defaut"
+        f"aucune strategie n'est livree par SP3 pour la variante {variante.nom!r} : le lanceur "
+        "en prend une en parametre (`lancer(strategie_fabrique=...)`), rappelee AVEC la variante "
+        "pour qu'elle connaisse les barrieres et l'horizon geles, et n'en fabrique aucune"
     )
 
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -70,20 +71,27 @@ def variantes_de_test(n: int) -> list[Variante]:
 
 
 class StrategieToujours:
-    """Emet une intention sur chaque paire interrogee : sature k_max."""
+    """Emet une intention sur chaque paire interrogee : sature k_max.
+
+    Elle est armee des barrieres de la VARIANTE : le moteur refuse desormais
+    toute intention qui s'en ecarte, et c'est ce refus qui rend le gel opposable."""
+
+    def __init__(self, barrieres: Barrieres = BARRIERES) -> None:
+        self.barrieres = barrieres
 
     def reset(self) -> None:
         return None
 
     def decider(self, vue: PaireColonnes) -> Intent:
-        return Intent(vue.pair, BARRIERES, "test : toujours")
+        return Intent(vue.pair, self.barrieres, "test : toujours")
 
 
 class StrategieUneFois:
     """Une seule entree par fold. `reset()` doit la rearmer, sinon le fold 1
     n'ouvrirait jamais et l'isolation ne serait pas observable."""
 
-    def __init__(self) -> None:
+    def __init__(self, barrieres: Barrieres = BARRIERES) -> None:
+        self.barrieres = barrieres
         self._fait = False
 
     def reset(self) -> None:
@@ -93,7 +101,12 @@ class StrategieUneFois:
         if self._fait:
             return None
         self._fait = True
-        return Intent(vue.pair, BARRIERES, "test : une fois")
+        return Intent(vue.pair, self.barrieres, "test : une fois")
+
+
+def fabrique_conforme(classe):
+    """Une strategie NEUVE par couple, armee des barrieres de sa variante."""
+    return lambda variante: classe(variante.barrieres)
 
 
 def _trades(racine_bases: Path) -> list[dict]:
@@ -215,7 +228,7 @@ def test_le_nombre_de_positions_simultanees_est_borne(tmp_path):
     que si toutes les paires avancent en pas de temps synchronise."""
     preparer_marche(tmp_path, paires=10, n_bougies=2000)
     executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
-             strategie_fabrique=lambda: StrategieToujours(),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
              racine_bases=tmp_path / "bases", k_max=3)
     assert max_positions_simultanees(tmp_path / "bases") <= 3
 
@@ -224,7 +237,7 @@ def test_l_open_notional_reel_est_propage(tmp_path):
     """Code en dur a 0.0, le plafond portefeuille de 75 % n'est JAMAIS opposant."""
     preparer_marche(tmp_path, paires=10, n_bougies=2000)
     executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
-             strategie_fabrique=lambda: StrategieToujours(),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
              racine_bases=tmp_path / "bases", k_max=5)
     assert exposition_max(tmp_path / "bases") <= 0.75 + 1e-9
 
@@ -234,7 +247,7 @@ def test_les_folds_sont_isoles(tmp_path):
     position derive de -26,2 % entre le fold 0 et le fold 5."""
     preparer_marche(tmp_path, paires=3, n_bougies=5000)
     executer(tmp_path / "klines", folds_de_test(3), variantes_de_test(1),
-             strategie_fabrique=lambda: StrategieUneFois(),
+             strategie_fabrique=fabrique_conforme(StrategieUneFois),
              racine_bases=tmp_path / "bases")
     capitaux = capitaux_initiaux_par_fold(tmp_path / "bases")
     assert capitaux == [CAPITAL_BASE] * 3
@@ -274,7 +287,7 @@ def test_la_censure_de_la_contrefactuelle_est_declaree(tmp_path):
     """
     preparer_marche(tmp_path, paires=10, n_bougies=2000)
     executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
-             strategie_fabrique=lambda: StrategieToujours(),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
              racine_bases=tmp_path / "bases", k_max=3)
     assert lignes_de_censure(tmp_path / "bases") > 0
 
@@ -289,5 +302,90 @@ def test_un_journal_au_dela_de_son_plafond_arrete_la_campagne(tmp_path):
     preparer_marche(tmp_path, paires=10, n_bougies=2000)
     with pytest.raises(JournalSature):
         executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
-                 strategie_fabrique=lambda: StrategieToujours(),
+                 strategie_fabrique=fabrique_conforme(StrategieToujours),
                  racine_bases=tmp_path / "bases", k_max=3, plafond_journal_octets=1)
+
+
+def sequences_de_trades(racine_bases: Path) -> dict[str, tuple[int, str]]:
+    """(nombre de trades, sha256 de la sequence) par run.
+
+    C'est l'empreinte du panel : elle resume paire, instants, motif de sortie
+    et prix de chaque trade, dans l'ordre du moteur. Deux campagnes qui rendent
+    le meme sha ont execute le MEME experiment, au bit pres.
+    """
+    conn = sqlite3.connect(Path(racine_bases) / "ledger.sqlite")
+    conn.row_factory = sqlite3.Row
+    par_run: dict[str, list[str]] = {}
+    for r in conn.execute("SELECT * FROM trades ORDER BY run_id, id"):
+        par_run.setdefault(r["run_id"], []).append(
+            f"{r['pair']}|{r['entry_ts_ms']}|{r['exit_ts_ms']}|{r['exit_reason']}"
+            f"|{r['entry_px']!r}|{r['exit_px']!r}"
+        )
+    conn.close()
+    return {
+        run: (len(lignes), hashlib.sha256("\n".join(lignes).encode()).hexdigest()[:16])
+        for run, lignes in par_run.items()
+    }
+
+
+def test_deux_variantes_aux_barrieres_differentes_ne_produisent_pas_les_memes_trades(tmp_path):
+    """Les barrieres GELEES lient la campagne, sinon la grille ne teste rien.
+
+    Mesure du panel avant correction, meme horizon et trois echelles de
+    barrieres distinctes (tp2/sl1, tp3/sl1,5, tp8/sl8) :
+        fold0|4h-tp2-2c1  n=20  sha=7649b19194f308e9
+        fold0|4h-tp3-2c1  n=20  sha=7649b19194f308e9
+        fold0|4h-tp8-1c1  n=20  sha=7649b19194f308e9
+    Trois sha identiques : l'axe que la passe de mesure designe comme LE
+    discriminant (448,0 -> 110,5 trades/30 j) etait inerte a la campagne.
+    """
+    preparer_marche(tmp_path, paires=4, n_bougies=3000)
+    variantes = [
+        Variante("4h-tp2-2c1", 4 * 3600_000, Barrieres(2.0, 1.0), 5.0),
+        Variante("4h-tp3-2c1", 4 * 3600_000, Barrieres(3.0, 1.5), 5.0),
+        Variante("4h-tp8-1c1", 4 * 3600_000, Barrieres(8.0, 8.0), 5.0),
+    ]
+    executer(tmp_path / "klines", folds_de_test(2), variantes,
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bases", k_max=3)
+    empreintes = sequences_de_trades(tmp_path / "bases")
+    for fold in (0, 1):
+        shas = [empreintes[f"fold{fold}|{v.nom}"][1] for v in variantes]
+        assert len(set(shas)) == len(variantes), (
+            f"fold {fold} : {len(set(shas))} experiences distinctes pour "
+            f"{len(variantes)} variantes gelees — {shas}"
+        )
+
+
+def test_une_intention_hors_des_barrieres_gelees_est_refusee(tmp_path):
+    """Fail-closed : la strategie ne choisit pas ses barrieres, la grille les gele.
+
+    Un rejet silencieux laisserait la campagne tourner sous d'autres barrieres
+    que celles que le registre a scellees — exactement le defaut mesure."""
+    preparer_marche(tmp_path, paires=3, n_bougies=2000)
+    with pytest.raises(ValueError, match="barrieres"):
+        executer(tmp_path / "klines", folds_de_test(1),
+                 [Variante("v", 2 * 3600_000, Barrieres(5.0, 2.5), 5.0)],
+                 strategie_fabrique=lambda _: StrategieToujours(Barrieres(2.0, 1.0)),
+                 racine_bases=tmp_path / "bases", k_max=3)
+
+
+def test_l_horizon_gele_de_la_variante_borne_le_time_stop(tmp_path):
+    """Le butoir est celui de la VARIANTE : deux horizons, deux durees de detention.
+
+    Barrieres larges (jamais touchees sur la fenetre) : la seule sortie
+    possible est le time-stop, donc la duree mesure exactement l'horizon."""
+    preparer_marche(tmp_path, paires=3, n_bougies=2000)
+    variantes = [
+        Variante("court", 30 * MINUTE_MS, Barrieres(50.0, 50.0), 5.0),
+        Variante("long", 120 * MINUTE_MS, Barrieres(50.0, 50.0), 5.0),
+    ]
+    executer(tmp_path / "klines", folds_de_test(1), variantes,
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bases", k_max=3)
+    durees = {}
+    for t in _trades(tmp_path / "bases"):
+        if t["exit_reason"] == "horizon":
+            durees.setdefault(t["run_id"], set()).add(t["exit_ts_ms"] - t["entry_ts_ms"])
+    assert durees["fold0|court"] == {30 * MINUTE_MS}
+    assert durees["fold0|long"] == {120 * MINUTE_MS}

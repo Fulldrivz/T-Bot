@@ -1,0 +1,58 @@
+import numpy as np
+import pytest
+
+from tbot.data.colonnes import PaireColonnes
+from tbot.strategie.seuils import heures_favorables, seuil_spike
+
+MINUTE_MS = 60_000
+HEURE_MS = 3_600_000
+
+
+def _minutes(closes: np.ndarray, debut_ms: int = 0, volume: float = 10.0) -> PaireColonnes:
+    n = len(closes)
+    ts = debut_ms + np.arange(n, dtype=np.int64) * MINUTE_MS
+    c = np.asarray(closes, dtype=np.float64)
+    return PaireColonnes("T/USDT", ts, c, c, c, c, np.full(n, volume))
+
+
+def test_le_seuil_spike_est_le_percentile_des_rendements_30_minutes():
+    rng = np.random.default_rng(1)
+    closes = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.001, 5000)))
+    p = _minutes(closes)
+    seuil = seuil_spike(p, 0, 5000 * MINUTE_MS)
+    r30 = closes[30:] / closes[:-30] - 1.0
+    assert seuil == pytest.approx(float(np.percentile(r30, 1.0)))
+    assert seuil < 0.0
+
+
+def test_le_seuil_spike_ignore_les_bougies_mortes():
+    closes = np.full(2000, 100.0)
+    closes[1000:] = 50.0                      # un « rendement » de -50 %...
+    p = _minutes(closes)
+    p.volume[900:1100] = 0.0                  # ...entierement porte par des bougies mortes
+    seuil_vivant = seuil_spike(_minutes(np.full(2000, 100.0)), 0, 2000 * MINUTE_MS)
+    assert seuil_spike(p, 0, 2000 * MINUTE_MS) == pytest.approx(seuil_vivant)
+
+
+def test_moins_de_mille_rendements_leve():
+    p = _minutes(np.full(500, 100.0))
+    with pytest.raises(ValueError, match="1000"):
+        seuil_spike(p, 0, 500 * MINUTE_MS)
+
+
+def test_les_heures_favorables_sont_les_k_meilleures_en_rendement_forward_net():
+    # 30 jours de minutes : l'heure 3 UTC monte de 0.6 %/h, les autres sont plates.
+    n = 30 * 24 * 60
+    closes = np.full(n, 100.0)
+    for i in range(1, n):
+        heure = ((i * MINUTE_MS) // HEURE_MS) % 24
+        closes[i] = closes[i - 1] * (1.0 + (0.0001 if heure == 3 else 0.0))
+    p = _minutes(closes)
+    heures = heures_favorables({"T/USDT": p}, 0, n * MINUTE_MS, horizon_ms=HEURE_MS, k=1)
+    assert heures == frozenset({3})
+
+
+def test_une_heure_sous_echantillonnee_leve():
+    p = _minutes(np.full(3 * 60, 100.0))      # 3 heures de donnees : 21 heures vides
+    with pytest.raises(ValueError, match="heure"):
+        heures_favorables({"T/USDT": p}, 0, 3 * 60 * MINUTE_MS, horizon_ms=HEURE_MS)

@@ -94,6 +94,19 @@ def ajouter_paire(racine: Path, pair: str, debut_ms: int, minutes: int, graine: 
         for b in bougies_de_marche(minutes, graine)])
 
 
+def mesure(edges: list[float], pnl_par_jour: dict, n_trades: int,
+           trades_par_paire: dict[str, int], jours_avec_trade: int, ts_max=None) -> dict:
+    """Une mesure de couple SIMULEE, avec toutes ses cles.
+
+    `agreger` exige la decomposition (`trades_par_paire`, `jours_avec_trade`) au
+    meme titre que les edges : une cle absente doit lever, jamais etre comblee par
+    un zero qui se lirait ensuite comme « ce couple n'a trade qu'une paire ».
+    """
+    return {"edges": edges, "pnl_par_jour": pnl_par_jour, "n_trades": n_trades,
+            "trades_par_paire": trades_par_paire, "jours_avec_trade": jours_avec_trade,
+            "ts_max": ts_max}
+
+
 def test_le_pseudo_fold_vit_entierement_dans_le_train():
     f = Fold(3, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
     p = pseudo_fold(f)
@@ -113,8 +126,8 @@ def test_un_train_trop_court_pour_la_geometrie_leve():
 
 def test_l_agregation_pondere_par_le_nombre_de_trades():
     lignes = agreger({
-        ("s", "v", 0): {"edges": [1.0, 1.0], "pnl_par_jour": {0: 0.02}, "n_trades": 2},
-        ("s", "v", 1): {"edges": [4.0], "pnl_par_jour": {1: 0.04}, "n_trades": 1},
+        ("s", "v", 0): mesure([1.0, 1.0], {0: 0.02}, 2, {"P00/USDT": 2}, 1),
+        ("s", "v", 1): mesure([4.0], {1: 0.04}, 1, {"P01/USDT": 1}, 1),
     })
     ligne = next(x for x in lignes if x["signal"] == "s" and x["variante"] == "v")
     assert ligne["edge_net_par_trade"] == pytest.approx(2.0)      # (1+1+4)/3
@@ -127,8 +140,8 @@ def test_deux_folds_au_meme_numero_de_jour_ne_s_ecrasent_pas():
     fusionne : deux folds dont un jour porte la meme cle donneraient sinon une
     concentration de 1.0 la ou la charge est parfaitement partagee."""
     lignes = agreger({
-        ("s", "v", 0): {"edges": [1.0], "pnl_par_jour": {7: 0.05}, "n_trades": 1},
-        ("s", "v", 1): {"edges": [1.0], "pnl_par_jour": {7: 0.05}, "n_trades": 1},
+        ("s", "v", 0): mesure([1.0], {7: 0.05}, 1, {"P00/USDT": 1}, 1),
+        ("s", "v", 1): mesure([1.0], {7: 0.05}, 1, {"P00/USDT": 1}, 1),
     })
     assert lignes[0]["concentration"] == pytest.approx(0.5)
 
@@ -136,7 +149,7 @@ def test_deux_folds_au_meme_numero_de_jour_ne_s_ecrasent_pas():
 def test_une_ligne_sans_trade_reste_au_tableau_mais_jamais_au_choix():
     """« Un fold sans trade est un resultat » : la ligne est CONSIGNEE, avec un
     edge qui n'existe pas plutot qu'un zero qui se comparerait a la barre."""
-    lignes = agreger({("muet", "v", 0): {"edges": [], "pnl_par_jour": {}, "n_trades": 0}})
+    lignes = agreger({("muet", "v", 0): mesure([], {}, 0, {}, 0)})
     assert lignes[0]["signal"] == "muet" and lignes[0]["n_trades_total"] == 0
     assert lignes[0]["edge_net_par_trade"] is None
     assert lignes[0]["concentration"] == 0.0
@@ -216,6 +229,55 @@ def test_la_passe_rend_toujours_les_quatre_signaux(tmp_path):
     assert couples == {(nom, v.nom) for nom in NOMS_SIGNAUX for v in VARIANTES}
     tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
     assert all(nom in tableau for nom in NOMS_SIGNAUX)
+
+
+def test_le_json_porte_la_decomposition_et_elle_redonne_l_agregat(tmp_path):
+    """L'artefact est auditable SANS re-calcul : chaque ligne porte sa
+    decomposition par fold, par paire et en jours de marche.
+
+    Le defaut mesure : le tableau n'ecrivait que sept scalaires, et savoir si
+    « 219 trades » venait de 219 tirages independants ou de 3 paires sur 30 jours
+    exigeait de RE-EXECUTER un fold entier. Les identites verifiees ici sont
+    exactement celles qui rendaient ce re-calcul necessaire — somme des n_trades
+    par fold, somme des trades par paire, et la moyenne ponderee des edges de fold
+    qui redonne l'edge agrege compare a la barre.
+    """
+    racine, fold, paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    document = json.loads((tmp_path / "out" / "signaux_candidats.json").read_text())
+    assert document["lignes"] == resultat["lignes"]
+
+    actives = [x for x in document["lignes"] if x["n_trades_total"] > 0]
+    assert actives, "sans une seule ligne active, l'identite porterait sur du vide"
+    for ligne in document["lignes"]:
+        folds = ligne["par_fold"]
+        assert [f["fold"] for f in folds] == sorted(f["fold"] for f in folds)
+        assert len(folds) == ligne["n_folds"]
+        assert sum(f["n_trades"] for f in folds) == ligne["n_trades_total"]
+        assert sum(ligne["trades_par_paire"].values()) == ligne["n_trades_total"]
+        assert set(ligne["trades_par_paire"]) <= set(paires)
+        assert ligne["jours_avec_trade"] == sum(f["jours_avec_trade"] for f in folds)
+        if ligne["n_trades_total"] == 0:
+            assert ligne["edge_net_par_trade"] is None and ligne["jours_avec_trade"] == 0
+            continue
+        # La moyenne des moyennes de fold, PONDEREE par n_trades, est l'agregat.
+        somme = sum(f["edge_net_par_trade"] * f["n_trades"]
+                    for f in folds if f["edge_net_par_trade"] is not None)
+        assert somme / ligne["n_trades_total"] == pytest.approx(ligne["edge_net_par_trade"])
+
+
+def test_la_decomposition_dit_sur_combien_de_paires_repose_un_agregat(tmp_path):
+    """La question que la revue n'a pu trancher qu'en rejouant un fold : les
+    trades d'une cellule sont-ils etales sur l'univers, ou epingles sur quelques
+    paires ? Le compte par paire y repond depuis le seul artefact."""
+    racine, fold, paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    active = max(resultat["lignes"], key=lambda x: x["n_trades_total"])
+    assert active["n_trades_total"] > 0, "la fixture doit produire au moins un trade"
+    assert active["trades_par_paire"], "un couple qui trade nomme les paires qu'il a tradees"
+    assert list(active["trades_par_paire"]) == sorted(active["trades_par_paire"])
+    assert 1 <= len(active["trades_par_paire"]) <= len(paires)
+    assert active["jours_avec_trade"] >= 1
 
 
 def test_la_passe_ne_lit_jamais_le_test_reel_du_fold(tmp_path):
@@ -304,9 +366,9 @@ def test_un_ts_hors_du_train_de_son_propre_fold_leve_en_nommant_le_fold(tmp_path
     univers_simule(monkeypatch, folds)
 
     def couples(ts_du_fold_1: int) -> dict:
-        return {(nom, VARIANTES[0].nom, k): {
-            "edges": [1.0], "pnl_par_jour": {k: 0.01}, "n_trades": 1,
-            "ts_max": 89 * JOUR_MS if k == 0 else ts_du_fold_1}
+        return {(nom, VARIANTES[0].nom, k): mesure(
+            [1.0], {k: 0.01}, 1, {"P00/USDT": 1}, 1,
+            ts_max=89 * JOUR_MS if k == 0 else ts_du_fold_1)
             for nom in NOMS_SIGNAUX for k in (0, 1)}
 
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
@@ -400,9 +462,9 @@ def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch
     prouvee serait relu plus tard comme une mesure valide. Ici un couple sort
     un trade A la frontiere du train — la borne est stricte."""
     fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
-    fuite = {(nom, VARIANTES[0].nom, 0): {
-        "edges": [1.0], "pnl_par_jour": {0: 0.01}, "n_trades": 1,
-        "ts_max": fold.train_fin_ms if nom == NOMS_SIGNAUX[0] else None}
+    fuite = {(nom, VARIANTES[0].nom, 0): mesure(
+        [1.0], {0: 0.01}, 1, {"P00/USDT": 1}, 1,
+        ts_max=fold.train_fin_ms if nom == NOMS_SIGNAUX[0] else None)
         for nom in NOMS_SIGNAUX}
     univers_simule(monkeypatch, [fold])
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
@@ -417,8 +479,8 @@ def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
     """Les quatre sont rendus, toujours : sans `sommet_de_marche`, « creux
     gagne » perdrait son refutateur et ne serait plus une mesure."""
     fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
-    partiel = {(NOMS_SIGNAUX[0], VARIANTES[0].nom, 0): {
-        "edges": [1.0], "pnl_par_jour": {0: 0.01}, "n_trades": 1, "ts_max": 1}}
+    partiel = {(NOMS_SIGNAUX[0], VARIANTES[0].nom, 0): mesure(
+        [1.0], {0: 0.01}, 1, {"P00/USDT": 1}, 1, ts_max=1)}
     univers_simule(monkeypatch, [fold])
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux", lambda *_a, **_k: partiel)
     with pytest.raises(ValueError, match="absents"):

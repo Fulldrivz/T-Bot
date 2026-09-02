@@ -25,7 +25,14 @@ La passe ne LIT jamais son journal — ses metriques viennent du ledger seul, vi
 NEUF, ses metriques sont extraites, et le repertoire est SUPPRIME avant le suivant :
 le pic disque vaut un seul couple (~4,5 Go au pire signal). Ce que la retention
 d'audit garantissait ici est remplace par la REPRODUCTIBILITE : le determinisme est
-prouve par sha, donc re-executer la passe regenere tout a l'identique.
+prouve par sha, donc re-executer la passe regenere tout a l'identique — et par la
+DECOMPOSITION que `decomposition_signaux` extrait de chaque couple avant la
+suppression, sans laquelle re-executer restait le seul moyen de savoir sur combien
+de paires et de jours de marche un agregat repose.
+
+`decomposition_signaux` porte la lecture d'un couple au ledger ; ce module garde la
+DECISION — l'agregation, le critere gele, le representant de chaque signal, le
+gagnant et les gardes.
 """
 
 import argparse
@@ -38,14 +45,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.armement_signaux import fabrique_du_fold, univers_mesurable  # noqa: E402
-from scripts.excedents_campagne import courbe_strategie  # noqa: E402
+from scripts.decomposition_signaux import (  # noqa: E402
+    cumul_par_paire,
+    mesurer_couple,
+    par_fold,
+)
 from scripts.lancer_campagne import charger_grille, variantes_de_grille  # noqa: E402
 from scripts.rapport_signaux import ecrire  # noqa: E402
-from tbot.core.costs import FEE_BPS_DEFAUT  # noqa: E402
-from tbot.core.ledger import Ledger  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
-from tbot.validation.campagne import Variante, run_id_de  # noqa: E402
+from tbot.validation.campagne import Variante  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
 
@@ -109,32 +118,8 @@ def pseudo_fold(fold: Fold) -> Fold:
     )
 
 
-def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Variante) -> dict:
-    """Ce qu'un couple (signal, variante, fold) a produit, lu du LEDGER seul.
-
-    Aucun PnL n'est recalcule ici : `courbe_strategie` est la meme lecture que celle
-    dont la campagne tire ses excedents — deux chiffres divergents sur le meme ledger,
-    c'est le defaut du legacy. `ts_max` vaut None quand le couple n'a rien trade : une
-    absence, jamais un zero qui se comparerait a la frontiere du train.
-    """
-    chemin_ledger = Path(racine_bases) / "ledger.sqlite"
-    run_id = run_id_de(pseudo.index, variante, prefixe)
-    rejeu = courbe_strategie(chemin_ledger, run_id, pseudo)
-    lignes = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT).raw_rows()
-    equity, precedent, pnl_par_jour = rejeu.courbe.equity_par_jour, 1.0, {}
-    for jour in sorted(equity):
-        pnl_par_jour[jour] = equity[jour] - precedent
-        precedent = equity[jour]
-    return {
-        "edges": [e for jour in sorted(rejeu.edges_par_jour) for e in rejeu.edges_par_jour[jour]],
-        "pnl_par_jour": pnl_par_jour,
-        "n_trades": rejeu.n_trades,
-        "ts_max": max((int(ligne["exit_ts_ms"]) for ligne in lignes), default=None),
-    }
-
-
 def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
-    """Une ligne par (signal, variante), tous folds confondus.
+    """Une ligne par (signal, variante), tous folds confondus, ET sa decomposition.
 
     L'edge est la moyenne de TOUS les edges concatenes : la ponderation par trade
     est acquise par construction, la ou une moyenne de moyennes par fold donnerait
@@ -142,14 +127,22 @@ def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
     sur les jours de TOUS les folds, en LISTE et non en dictionnaire fusionne : deux
     folds peuvent porter la meme cle de jour. Une ligne sans trade n'a pas d'edge —
     `None`, jamais 0.0, qui se lirait comme une mesure et se comparerait a la barre.
+
+    Les agregats seuls ne suffisaient pas : un artefact de decision doit etre
+    auditable SANS re-calcul, et le tableau precedent n'ecrivait que sept scalaires
+    par ligne. `par_fold`, `trades_par_paire` et `jours_avec_trade` accompagnent
+    donc chaque ligne — ils disent sur combien de paires et de journees de marche
+    reposent reellement les trades comptes, ce qu'un `n_trades_total` de 219 ne dit
+    pas quand ces 219 tirages viennent de 3 paires et de 30 jours.
     """
-    groupes: dict[tuple[str, str], list[dict]] = {}
+    groupes: dict[tuple[str, str], list[tuple[int, dict]]] = {}
     # Tri par la CLE seule : c'est l'ordre de concatenation des edges, donc
     # l'ordre de sommation en virgule flottante, donc la reproductibilite.
-    for (signal, variante, _fold), mesure in sorted(par_couple.items(), key=lambda kv: kv[0]):
-        groupes.setdefault((signal, variante), []).append(mesure)
+    for (signal, variante, fold), mesure in sorted(par_couple.items(), key=lambda kv: kv[0]):
+        groupes.setdefault((signal, variante), []).append((fold, mesure))
     lignes = []
-    for (signal, variante), mesures in sorted(groupes.items()):
+    for (signal, variante), couples in sorted(groupes.items()):
+        mesures = [m for _index, m in couples]
         edges = [e for m in mesures for e in m["edges"]]
         charges = [abs(v) for m in mesures for v in m["pnl_par_jour"].values()]
         total = sum(charges)
@@ -162,6 +155,9 @@ def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
             "concentration": max(charges) / total if total > 0.0 else 0.0,
             "n_trades_total": sum(trades),
             "n_folds": len(mesures),
+            "jours_avec_trade": sum(m["jours_avec_trade"] for m in mesures),
+            "trades_par_paire": cumul_par_paire(mesures),
+            "par_fold": par_fold(couples),
         })
     return lignes
 

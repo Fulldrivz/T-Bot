@@ -512,3 +512,47 @@ def test_l_univers_du_fold_est_tronque_au_nombre_de_la_spec(tmp_path):
     univers = paires_du_fold(tmp_path / "klines", folds_de_test(1)[0])
     assert len(univers) == TAILLE_UNIVERS_FOLD
     assert univers[0] == "P000/USDT" and "P060/USDT" not in univers
+
+
+def marche_en_rampe(racine: Path, volumes: dict[str, float], n: int) -> None:
+    """Prix strictement croissants, open et close distincts a chaque barre.
+
+    `open[i] = 100 + i` et `close[i] = 100 + i + 0.5` : un fill lu a la barre de
+    decision, a son open comme a son close, est discernable au centieme du fill
+    correct a l'ouverture de la barre suivante.
+    """
+    store = KlineStore(Path(racine) / "klines")
+    for pair, volume in volumes.items():
+        store.ecrire(pair, [
+            Candle(open_time_ms=i * MINUTE_MS, open=100.0 + i, high=100.0 + i + 0.6,
+                   low=100.0 + i - 0.1, close=100.0 + i + 0.5, volume=volume)
+            for i in range(n)
+        ])
+
+
+def test_le_fill_du_moteur_de_campagne_est_a_l_ouverture_de_la_barre_suivante(tmp_path):
+    """Spec S6.1 : « entree et sortie remplies a open[i+1] ».
+
+    Ce test existait pour `replay()` — que le lanceur n'appelle jamais — et pas
+    pour le moteur qui decide reellement. Le code etait juste ; c'est la garantie
+    de non-regression qui manquait sur le chemin qui rend le verdict.
+
+    Un fill au close de la barre de decision offrait 0,0275 % par aller-retour,
+    soit 10,2 % du plancher de cout, gratuitement a la strategie.
+    """
+    marche_en_rampe(tmp_path, {"AAA/USDT": 10.0, "ZZZ/USDT": 1000.0}, n=2000)
+    fold = folds_de_test(1)[0]
+    executer(tmp_path / "klines", [fold],
+             [Variante("v", 2 * 3600_000, Barrieres(50.0, 50.0), 5.0)],
+             strategie_fabrique=fabrique_conforme(StrategieUneFois),
+             racine_bases=tmp_path / "bases", k_max=1)
+    trades = _trades(tmp_path / "bases")
+    assert len(trades) == 1
+    entree = trades[0]
+    barre_de_decision = fold.test_debut_ms // MINUTE_MS
+    barre_de_fill = barre_de_decision + 1
+    assert entree["entry_ts_ms"] == barre_de_fill * MINUTE_MS
+    assert entree["entry_px"] == pytest.approx(100.0 + barre_de_fill)
+    # Les deux prix de la barre de DECISION, explicitement exclus.
+    assert entree["entry_px"] != pytest.approx(100.0 + barre_de_decision)
+    assert entree["entry_px"] != pytest.approx(100.0 + barre_de_decision + 0.5)

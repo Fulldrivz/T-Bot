@@ -81,17 +81,36 @@ class Registre:
         verdict: str,
         sha_git: str,
         hash_donnees: str,
-    ) -> None:
+        fenetre: tuple[int, int] | None = None,
+    ) -> int:
+        """Ajoute une ligne et rend son numero de campagne.
+
+        `fenetre` est la fenetre REELLEMENT executee (debut_ms, fin_ms). Les « jours
+        calendaires » du S7.3 n'en sont pas : `_jours_test`, `_agreger_par_jour` et
+        `courbe_strategie` decoupent en seaux de 24 h a partir de
+        `debut_ms + 90 j + horizon + 1 barre`. Sur les donnees reelles, decaler `--debut-ms`
+        de 6 h decale tous les seaux de 7,55 h et change d_t, le bootstrap et Romano-Wolf.
+        Sans elle au registre, deux operateurs partant du meme `sha_git` et du meme
+        `hash_donnees` ne peuvent pas savoir lequel a rendu le verdict consigne, alors que
+        `empreinte_donnees` promet « une campagne est rejouable, ou elle n'est pas ».
+
+        Les deux cles sont TOUJOURS ecrites, `null` comprises : une ligne de declaration de
+        gel n'a pas de fenetre executee, et un schema stable se relit sans deviner.
+        """
+        numero = len(self.campagnes())
         ligne = {
-            "campagne": len(self.campagnes()),
+            "campagne": numero,
             "hash_grille": hash_de_grille,
             "alpha_consomme": alpha_consomme,
             "verdict": verdict,
             "sha_git": sha_git,
             "hash_donnees": hash_donnees,
+            "debut_ms": None if fenetre is None else int(fenetre[0]),
+            "fin_ms": None if fenetre is None else int(fenetre[1]),
         }
         with self.chemin.open("a") as f:
             f.write(json.dumps(ligne, sort_keys=True) + "\n")
+        return numero
 
     def verifier_grille(self, hash_attendu: str) -> None:
         """Leve si la grille executee n'est pas celle qui a ete gelee.

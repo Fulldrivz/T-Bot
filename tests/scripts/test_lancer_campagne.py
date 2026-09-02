@@ -533,7 +533,7 @@ def test_le_lanceur_enchaine_les_neuf_etapes(tmp_path, capsys):
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
     )
     texte = capsys.readouterr().out
     assert texte.index("[2/9]") < texte.index("[3/9]") < texte.index("[8/9]")
@@ -544,7 +544,7 @@ def test_le_lanceur_enchaine_les_neuf_etapes(tmp_path, capsys):
     # sur les deux variantes. Asserter le code EXACT, pas « 1 ou 0 ».
     assert derniere["verdict"] == "0/2"
     assert code == 1
-    rapport = tmp_path / f"campagne_{grille['hash_gel']}.md"
+    rapport = tmp_path / f"campagne_{grille['hash_gel']}_c01.md"
     assert "Romano-Wolf" in rapport.read_text()
 
 
@@ -572,7 +572,7 @@ def test_la_declaration_precede_reellement_le_run(tmp_path, monkeypatch):
     lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
     )
     i_run = [e for e, _ in sequence].index("executer")
     i_declaration = next(i for i, (_, m) in enumerate(sequence) if "DECLARATION EX ANTE" in m)
@@ -591,14 +591,14 @@ def test_le_lanceur_imprime_la_conduite_ecrite_sur_zero_sur_n(tmp_path, capsys):
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
     )
     texte = capsys.readouterr().out
     assert registre.campagnes()[-1]["verdict"] == "0/1"
     assert code == 1
     assert "CONDUITE ECRITE" in texte
     assert "tranche de reserve" in texte
-    assert CONDUITE_ECRITE in (tmp_path / f"campagne_{grille['hash_gel']}.md").read_text()
+    assert CONDUITE_ECRITE in (tmp_path / f"campagne_{grille['hash_gel']}_c01.md").read_text()
 
 
 def test_le_lanceur_refuse_avant_de_calculer_quoi_que_ce_soit(tmp_path):
@@ -611,7 +611,7 @@ def test_le_lanceur_refuse_avant_de_calculer_quoi_que_ce_soit(tmp_path):
         lancer(
             racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
             grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(1),
-            sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+            sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
         )
     assert not (tmp_path / "bases").exists()
     assert len(registre.campagnes()) == 1
@@ -643,7 +643,7 @@ def test_le_lanceur_lit_les_mesures_du_document_gele(tmp_path, capsys):
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=document, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
     )
     assert "1.375" in capsys.readouterr().out
     assert registre.campagnes()[-1]["verdict"].startswith("0/4")
@@ -716,7 +716,7 @@ def test_aucun_trade_hors_de_l_univers_des_baselines(tmp_path):
     lancer(
         racine_klines=magasin, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=[FOLD_TROUE],
-        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
     )
     bases = bases_de_la_campagne(tmp_path / "bases", grille["hash_gel"],
                                  empreinte_donnees(magasin))
@@ -879,7 +879,7 @@ def test_la_chaine_geler_puis_lancer_aboutit_sans_ligne_ecrite_a_la_main(tmp_pat
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=document, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
     )
     assert code in (0, 1), "aucune garde ne doit tomber sur le chemin legitime"
     verdicts = [c["verdict"] for c in registre.campagnes()]
@@ -925,7 +925,7 @@ def test_deux_campagnes_dans_la_meme_racine_ont_des_ledgers_disjoints(tmp_path):
     def campagne_sur(folds, sortie):
         lancer(racine_klines=magasin, racine_bases=bases, registre=registre, grille=grille,
                strategie_fabrique=StrategieRythmee, folds=folds, sortie=sortie,
-               fin_ms=FIN_MS, n_tirages=200)
+               debut_ms=0, fin_ms=FIN_MS, n_tirages=200)
 
     campagne_sur(folds_de_test(1), tmp_path / "out1")
     apres_1 = _lignes_par_run(bases)
@@ -995,11 +995,11 @@ def test_une_variante_sans_trade_ne_detruit_pas_la_campagne(tmp_path, capsys):
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieJamais, folds=folds_de_test(2),
-        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200,
     )
     assert code == 1
     assert [c["verdict"] for c in registre.campagnes()] == ["gel", "0/2"]
-    assert (tmp_path / f"campagne_{grille['hash_gel']}.md").exists()
+    assert (tmp_path / f"campagne_{grille['hash_gel']}_c01.md").exists()
     assert "n'a ouvert aucun trade" in capsys.readouterr().out
 
 
@@ -1019,3 +1019,87 @@ def test_zero_operation_se_compare_a_zero_operation(tmp_path):
     assert sans["long_aleatoire"] == sans["cash"]
     avec = excedents_du_fold(courbe, prix, minutes, fold, plate, 5, graine=0)
     assert any(d != 0.0 for d in avec["long_aleatoire"].values())
+
+
+def test_les_quatre_codes_de_sortie_sont_distincts(tmp_path, monkeypatch, capsys):
+    """0 = retenue, 1 = 0/N, 2 = garde, 3 = panne technique.
+
+    1 et 3 etaient confondus : toute exception non prevue par la clause de garde
+    — NotImplementedError, sqlite3.IntegrityError, MemoryError — sortait en 1 par
+    la voie par defaut de l'interpreteur, donc exactement comme un « 0 sur N »
+    honnete. Or c'est sur ce signal que se branche la CONDUITE ECRITE du S9.
+    """
+    assert (lancer_campagne.CODE_RETENUE, lancer_campagne.CODE_ZERO_SUR_N,
+            lancer_campagne.CODE_GARDE, lancer_campagne.CODE_PANNE) == (0, 1, 2, 3)
+    assert code_de_sortie({"a": True}) == 0
+    assert code_de_sortie({"a": False}) == 1
+
+    racine = preparer_marche(tmp_path, paires=2, n_jours=220)
+    grille = grille_factice(1)
+    chemin = tmp_path / "grille_gelee.json"
+    chemin.write_text(json.dumps(grille))
+    commun = ["--grille", str(chemin), "--registre", str(tmp_path / "vide.jsonl"),
+              "--klines", str(racine), "--bases", str(tmp_path / "bases"),
+              "--sortie", str(tmp_path / "out"), "--debut-ms", "0",
+              "--fin-ms", str(400 * JOUR_MS)]
+
+    # Registre vide : une GARDE nommee, code 2.
+    assert lancer_campagne.main(commun) == 2
+    assert "GARDE" in capsys.readouterr().err
+
+    # Panne technique : une exception que la clause de garde n'attrape pas.
+    Registre(tmp_path / "vide.jsonl").enregistrer(grille["hash_gel"], 0.025, "gel", "s", "d")
+
+    def explose(*_args, **_kwargs):
+        raise RuntimeError("panne simulee : ni ValueError ni KeyError")
+
+    monkeypatch.setattr(lancer_campagne, "lancer", explose)
+    assert lancer_campagne.main(commun) == 3
+    sortie = capsys.readouterr().err
+    assert "PANNE TECHNIQUE" in sortie and "panne simulee" in sortie
+
+
+def test_la_ligne_de_verdict_porte_la_fenetre_executee(tmp_path):
+    """Les « jours calendaires » du S7.3 n'en sont pas : les seaux de 24 h partent
+    de `debut_ms + 90 j + horizon + 1 barre`. Sans la fenetre au registre, deux
+    operateurs partant du meme sha_git et du meme hash_donnees ne peuvent pas
+    savoir lequel a rendu le verdict consigne."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    verdict, numero = consigner_verdict(registre, "h", 0.0125, {"a": False}, "sha", "d",
+                                        fenetre=(1_733_967_180_000, 1_788_193_080_000))
+    ligne = registre.campagnes()[-1]
+    assert (verdict, numero) == ("0/1", 0)
+    assert (ligne["debut_ms"], ligne["fin_ms"]) == (1_733_967_180_000, 1_788_193_080_000)
+
+
+def test_une_ligne_de_gel_n_a_pas_de_fenetre_executee(tmp_path):
+    """Schema stable : les deux cles sont toujours ecrites, `null` comprises."""
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer("h", 0.025, "gel", "sha", "d")
+    ligne = registre.campagnes()[-1]
+    assert ligne["debut_ms"] is None and ligne["fin_ms"] is None
+
+
+def test_le_rapport_d_une_campagne_n_ecrase_pas_celui_de_la_precedente(tmp_path):
+    """Continuation 1 du S9 : « plus de donnees, avec la MEME grille » conserve le
+    meme `hash_gel`, et detruisait donc le rapport du « 0 sur N » qu'elle prolonge —
+    alors que le S9 pose que ce verdict est un RESULTAT FINAL, consigne."""
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    grille = grille_factice(1)
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_gel"], 0.025, "gel", "sha0", "d0")
+    sortie = tmp_path / "out"
+
+    def campagne():
+        lancer(racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+               grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(1),
+               sortie=sortie, debut_ms=0, fin_ms=FIN_MS, n_tirages=200)
+
+    campagne()
+    # « Plus de donnees, avec la MEME grille » : le hash de gel ne bouge pas.
+    KlineStore(racine).ecrire("P02/USDT", bougies_journalieres(220, 42))
+    campagne()
+
+    rapports = sorted(chemin.name for chemin in sortie.glob("*.md"))
+    assert rapports == [f"campagne_{grille['hash_gel']}_c01.md",
+                        f"campagne_{grille['hash_gel']}_c02.md"]

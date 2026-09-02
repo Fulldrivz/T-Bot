@@ -66,10 +66,41 @@ def test_le_contexte_ssl_utilise_certifi_et_verifie():
     assert ctx.check_hostname is True
 
 
+RACINE_DEPOT = Path(__file__).resolve().parent.parent.parent
+"""Racine du depot, ancree sur CE fichier et non sur le repertoire courant : un chemin
+relatif faisait dependre le garde-fou de l'endroit d'ou pytest est lance."""
+
+INTERRUPTEURS_TLS = ("CERT_NONE", "check_hostname = False", "verify=False", "SSL_VERIFY")
+
+
+def fichiers_python_du_depot() -> list[Path]:
+    """Tous les .py suivis, hors environnement virtuel et caches."""
+    exclus = {".venv", "__pycache__", ".git", ".superpowers"}
+    return [
+        chemin for chemin in sorted(RACINE_DEPOT.rglob("*.py"))
+        if not exclus & set(chemin.relative_to(RACINE_DEPOT).parts)
+    ]
+
+
 def test_aucun_interrupteur_de_desactivation_tls_dans_le_code():
-    src = Path("tbot/data/binance_client.py").read_text()
-    for interdit in ("CERT_NONE", "check_hostname = False", "verify=False", "SSL_VERIFY"):
-        assert interdit not in src, f"interrupteur TLS interdit trouve: {interdit}"
+    """Le garde-fou porte sur TOUT le depot, pas sur un seul fichier.
+
+    Ancre a `tbot/data/binance_client.py`, il ne lisait aucun des 16 fichiers ajoutes par
+    la branche, ni aucun de ceux que SP4 ecrira. La contrainte de depot dit « jamais de
+    desactivation TLS, un test le grep » : le test doit donc greper ce que la contrainte
+    couvre. Balayage anti-tautologie : il doit rester des fichiers a lire.
+    """
+    fichiers = fichiers_python_du_depot()
+    assert len(fichiers) > 30, f"balayage vide ou tronque : {len(fichiers)} fichiers"
+    assert any(f.name == "binance_client.py" for f in fichiers)
+    for chemin in fichiers:
+        if chemin.name == Path(__file__).name:
+            continue  # ce fichier NOMME les interrupteurs pour pouvoir les interdire
+        src = chemin.read_text(encoding="utf-8")
+        for interdit in INTERRUPTEURS_TLS:
+            assert interdit not in src, (
+                f"interrupteur TLS interdit trouve dans {chemin.relative_to(RACINE_DEPOT)} : "
+                f"{interdit}")
 
 
 def test_une_bougie_a_prix_illisible_est_rejetee_et_comptee():

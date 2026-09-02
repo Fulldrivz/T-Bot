@@ -21,6 +21,7 @@ strategie est injectee (SP4 la livrera).
 import argparse
 import json
 import sys
+import traceback
 from collections.abc import Callable
 from pathlib import Path
 
@@ -145,24 +146,35 @@ def declaration_ex_ante(variantes: list[dict], alpha: float, edge_economique: fl
 def consigner_verdict(
     registre: Registre, hash_grille: str, alpha: float, retenues: dict[str, bool],
     sha_git: str, hash_donnees: str, sous_puissantes: list[str] | tuple[str, ...] = (),
-) -> str:
+    fenetre: tuple[int, int] | None = None,
+) -> tuple[str, int]:
     """Le verdict au registre, append-only : immuable par construction.
 
     Les sous-puissantes sont nommees DANS le verdict : sans cela, leur echec statistique se
-    relirait plus tard comme une absence d'edge.
+    relirait plus tard comme une absence d'edge. Rend (verdict, numero de campagne).
     """
     verdict = f"{sum(1 for garde in retenues.values() if garde)}/{len(retenues)}"
     if sous_puissantes:
         verdict += f" — sous-puissantes : {', '.join(sorted(sous_puissantes))}"
-    registre.enregistrer(hash_grille, alpha, verdict, sha_git, hash_donnees)
-    return verdict
+    numero = registre.enregistrer(hash_grille, alpha, verdict, sha_git, hash_donnees, fenetre)
+    return verdict, numero
+
+
+CODE_RETENUE, CODE_ZERO_SUR_N, CODE_GARDE, CODE_PANNE = 0, 1, 2, 3
+"""Les quatre issues, distinctes par construction.
+
+1 et 3 etaient confondus : toute exception non prevue par la clause de garde — NotImplementedError,
+sqlite3.IntegrityError, MemoryError — sortait en 1 par la voie par defaut de l'interpreteur, donc
+exactement comme un « 0 sur N » honnete. Or c'est sur ce signal que se branche la CONDUITE ECRITE
+du S9 : un crash relu comme un « 0 sur N » declencherait le gel definitif des donnees sur une
+campagne qui n'a jamais produit de mesure."""
 
 
 def code_de_sortie(retenues: dict[str, bool]) -> int:
     """0 seulement si une variante au moins est retenue. « 0 sur N » est un resultat honnete et
     final, et reste un echec pour le script appelant.
     """
-    return 0 if any(retenues.values()) else 1
+    return CODE_RETENUE if any(retenues.values()) else CODE_ZERO_SUR_N
 
 
 def _correction_multiplicite(excedents, bloc, alpha, n_tirages, graine):
@@ -211,7 +223,7 @@ def _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages,
 def lancer(
     racine_klines: Path, racine_bases: Path, registre: Registre, grille: dict,
     strategie_fabrique: Callable[[campagne.Variante], object], folds: list[Fold], sortie: Path,
-    fin_ms: int, spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3,
+    debut_ms: int, fin_ms: int, spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3,
     n_tirages: int = N_TIRAGES, graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
     mesures: list[dict] | None = None,
 ) -> int:
@@ -220,7 +232,9 @@ def lancer(
     `mesures` est un OVERRIDE DE TEST : en usage reel les sigma et n viennent du document gele,
     sous la garde de `hash_gel`.
 
-    `fin_ms` est la borne DECLAREE de la fenetre, celle dont `decouper` retranche la reserve.
+    `debut_ms` et `fin_ms` sont la fenetre DECLAREE, celle dont `decouper` tire les folds et
+    donc les seaux de 24 h de tout l'appareil statistique. Elle est consignee au registre.
+    `fin_ms` est la borne dont `decouper` retranche la reserve.
     Elle est exigee, et non deduite des folds : c'est elle que la garde de frontiere oppose a
     l'ancre consignee au gel, et la deduire des folds rendrait la garde plus lache ou plus
     dure selon la facon dont l'appelant a tape son appel.
@@ -258,19 +272,26 @@ def lancer(
     etat = _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages, graine)
     etat |= {"hash_grille": grille["hash_gel"], "alpha": alpha,
              "sha_git": sha_git_courant(), "hash_donnees": hash_donnees}
-    etat["verdict"] = consigner_verdict(
+    etat["verdict"], numero = consigner_verdict(
         registre, grille["hash_gel"], alpha, etat["retenues"], etat["sha_git"],
-        etat["hash_donnees"], etat["sous_puissantes"],
+        etat["hash_donnees"], etat["sous_puissantes"], (debut_ms, fin_ms),
     )
-    print(f"[8/9] verdict consigne : {etat['verdict']}")
-    return _ecrire_le_rapport(etat, Path(sortie), grille["hash_gel"])
+    print(f"[8/9] verdict consigne : {etat['verdict']} (campagne {numero})")
+    return _ecrire_le_rapport(etat, Path(sortie), grille["hash_gel"], numero)
 
 
-def _ecrire_le_rapport(etat: dict, sortie: Path, hash_du_gel: str) -> int:
-    """Etape 9 : la conduite ecrite, le rapport humain, et le code de sortie."""
+def _ecrire_le_rapport(etat: dict, sortie: Path, hash_du_gel: str, numero: int) -> int:
+    """Etape 9 : la conduite ecrite, le rapport humain, et le code de sortie.
+
+    Le nom porte le NUMERO DE CAMPAGNE. La continuation 1 du S9 — « plus de donnees, avec la
+    MEME grille » — conserve le meme `hash_gel` : sans numero, elle detruisait le rapport du
+    « 0 sur N » qu'elle prolonge, alors que le S9 pose que ce verdict est un RESULTAT FINAL,
+    consigne. Le registre gardait la chaine des verdicts, mais la declaration ex ante, les
+    conditions en echec par variante et le jackknife de la campagne precedente etaient perdus.
+    """
     if not any(etat["retenues"].values()):
         print(CONDUITE_ECRITE)
-    chemin = sortie / f"campagne_{hash_du_gel}.md"
+    chemin = sortie / f"campagne_{hash_du_gel}_c{numero:02d}.md"
     chemin.parent.mkdir(parents=True, exist_ok=True)
     chemin.write_text(_rendre_rapport(etat))
     code = code_de_sortie(etat["retenues"])
@@ -305,11 +326,20 @@ def main(argv: list[str] | None = None) -> int:
             strategie_fabrique=_strategie_absente,
             folds=decouper(args.debut_ms, args.fin_ms,
                            max(v["horizon_ms"] for v in grille["variantes"])),
-            sortie=args.sortie, fin_ms=args.fin_ms, k_max=args.k_max,
+            sortie=args.sortie, debut_ms=args.debut_ms, fin_ms=args.fin_ms,
+            k_max=args.k_max,
         )
     except (ValueError, KeyError, FileNotFoundError, JournalSature) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)
-        return 2
+        return CODE_GARDE
+    except Exception:
+        # PANNE TECHNIQUE, code 3 : distincte du « 0 sur N » (code 1) et de la garde (code 2).
+        # Rien n'est avale — la trace complete part sur stderr — mais l'appelant automatise
+        # doit pouvoir distinguer « la campagne a tourne et n'a rien retenu » de « la campagne
+        # s'est ecrasee », sans quoi la conduite ecrite du S9 se declencherait sur un crash.
+        print("PANNE TECHNIQUE — aucun verdict n'a ete produit :", file=sys.stderr)
+        traceback.print_exc()
+        return CODE_PANNE
 
 
 if __name__ == "__main__":

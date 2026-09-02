@@ -64,18 +64,61 @@ def _chiffres(couple: dict) -> str:
             f"{en_texte(couple['concentration'])}")
 
 
-def _verdict_en_texte(vainqueur: dict | None, representants: dict[str, dict | None]) -> list[str]:
-    """Le verdict, et l'ABSTENTION consignee AVEC ses chiffres : un « non » dont
-    on ne peut pas relire de combien il a manque n'est pas une mesure."""
+def _barres_manquees(couple: dict, critere: dict) -> list[str]:
+    """Les criteres que ce couple MANQUE, chacun nomme avec son ecart chiffre.
+
+    Les trois chiffres etaient deja imprimes ; l'IMPUTATION ne l'etait pas, et le
+    lecteur devait remonter a la section « Critere de lancement » puis refaire les
+    trois comparaisons pour chacun des quatre representants. Le compte rendu de la
+    passe reelle s'y est trompe : « recale uniquement sur la frequence » pour une
+    cellule qui manquait AUSSI la barre d'edge, de 0.18896230141580395 point — un
+    ecart relatif plus grand que celui de la frequence. Un « non » dont on ne peut
+    pas relire SUR QUOI il a manque n'est pas une mesure.
+
+    Aucun arrondi ici non plus : l'ecart est rendu par `en_texte`, comme les
+    chiffres qu'il commente.
+    """
+    manquees = []
+    edge, barre = couple["edge_net_par_trade"], critere["edge_minimal_pct"]
+    if edge < barre:
+        manquees.append(f"edge {en_texte(edge)} < {en_texte(barre)} : "
+                        f"manque {en_texte(barre - edge)} pt")
+    mediane, plancher = couple["mediane_trades_par_fold"], critere["trades_minimum_median"]
+    if mediane < plancher:
+        manquees.append(f"mediane {en_texte(mediane)} < {en_texte(plancher)} : "
+                        f"manque {en_texte(plancher - mediane)} trades")
+    concentration, plafond = couple["concentration"], critere["concentration_max"]
+    if concentration > plafond:
+        manquees.append(f"concentration {en_texte(concentration)} > {en_texte(plafond)} : "
+                        f"depasse de {en_texte(concentration - plafond)}")
+    return manquees
+
+
+def _representant_en_texte(signal: str, couple: dict | None, critere: dict) -> str:
+    """Une ligne par signal : ses trois chiffres, PUIS les barres qu'il manque."""
+    if couple is None:
+        return f"- `{signal}` : muet — aucun trade, donc aucun edge a comparer"
+    manquees = _barres_manquees(couple, critere)
+    if not manquees:
+        return (f"- `{signal}` (`{couple['variante']}`) : {_chiffres(couple)} — "
+                "passe les trois criteres")
+    return (f"- `{signal}` (`{couple['variante']}`) : {_chiffres(couple)} — echoue sur "
+            f"{len(manquees)} critere(s) : " + " ; ".join(manquees))
+
+
+def _verdict_en_texte(vainqueur: dict | None, representants: dict[str, dict | None],
+                      critere: dict) -> list[str]:
+    """Le verdict, et l'ABSTENTION consignee AVEC ses chiffres ET l'imputation :
+    un « non » dont on ne peut relire ni de combien ni SUR QUOI il a manque n'est
+    pas une mesure."""
     if vainqueur is not None:
         return [f"**GAGNANT : `{vainqueur['signal']}`** par sa variante "
                 f"`{vainqueur['variante']}` — {_chiffres(vainqueur)}.", "",
                 "La campagne 1 passera CE signal sur les 5 variantes de la grille gelee."]
-    detail = [f"- `{signal}` : muet — aucun trade, donc aucun edge a comparer"
-              if couple is None else f"- `{signal}` (`{couple['variante']}`) : {_chiffres(couple)}"
+    detail = [_representant_en_texte(signal, couple, critere)
               for signal, couple in sorted(representants.items())]
     return ["**ABSTENTION** — aucun signal ne passe les trois criteres. Meilleur couple de "
-            "chaque signal :", "", *detail, "",
+            "chaque signal, avec les barres qu'il manque :", "", *detail, "",
             "Aucune campagne n'est lancee : le cran d'alpha reste au registre."]
 
 
@@ -119,7 +162,7 @@ def rendre(resultat: dict, geometrie: dict, critere: dict,
         "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
         "| Trades totaux | Folds |", "|---|---|---|---|---|---|---|",
         *_lignes_du_tableau(resultat["lignes"]), "", "## Verdict", "",
-        *_verdict_en_texte(resultat["gagnant"], representants), "",
+        *_verdict_en_texte(resultat["gagnant"], representants, critere), "",
     ])
 
 

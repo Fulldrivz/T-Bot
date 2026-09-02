@@ -28,12 +28,14 @@ from scripts.mesurer_signaux import (  # noqa: E402
     CODE_GAGNANT,
     CODE_GARDE,
     CODE_PANNE,
+    CRITERE,
     SPREAD_BPS_PASSE,
     agreger,
     executer_la_passe,
     gagnant,
     pseudo_fold,
 )
+from scripts.rapport_signaux import rendre  # noqa: E402
 from tbot.core.types import Candle  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.engine.barrieres import Barrieres  # noqa: E402
@@ -308,6 +310,66 @@ def test_l_abstention_est_consignee_avec_ses_chiffres(tmp_path):
             assert f"`{signal}` : muet" in tableau
         else:
             assert repr(couple["edge_net_par_trade"]) in tableau
+
+
+CELLULE_REELLE = {
+    "signal": "creux_de_marche", "variante": "12h-tp8-1c1",
+    "edge_net_par_trade": 0.31103769858419605,
+    "mediane_trades_par_fold": 14, "concentration": 0.09061871961445628,
+    "n_trades_total": 219, "n_folds": 15, "jours_avec_trade": 30,
+    "trades_par_paire": {}, "par_fold": [],
+}
+"""La seule cellule positive de la passe REELLE, avec ses chiffres exacts. Le
+compte rendu de la branche l'a dite « recalee uniquement sur la frequence » : elle
+manque DEUX barres sur trois, et c'est ce que le verdict doit imprimer."""
+
+
+def _resultat_nu(lignes: list[dict]) -> dict:
+    return {"lignes": lignes, "gagnant": None, "ts_max_consomme": 1,
+            "etancheite_par_fold": [{"fold": 0, "ts_max": 1, "train_fin_ms": 2,
+                                     "marge_jours": 0.0}],
+            "paires_ecartees_par_fold": [{"fold": 0, "ecartees": []}]}
+
+
+def test_le_verdict_impute_nommement_chaque_barre_manquee_avec_son_ecart():
+    """Les trois chiffres etaient la, l'imputation ne l'etait pas.
+
+    Sur la cellule REELLE, le verdict doit nommer DEUX criteres echoues, avec
+    l'ecart exact et sans arrondi : c'est le contre-exemple du recit « recale
+    uniquement sur la frequence », qui invitait a chercher des trades alors que
+    l'edge est a 62 % de sa barre.
+    """
+    texte = rendre(_resultat_nu([CELLULE_REELLE]), mesurer_signaux.GEOMETRIE, CRITERE,
+                   {"creux_de_marche": CELLULE_REELLE}, sha="0" * 40)
+    assert "echoue sur 2 critere(s)" in texte
+    assert "edge 0.31103769858419605 < 0.5 : manque 0.18896230141580395 pt" in texte
+    assert "mediane 14 < 30 : manque 16 trades" in texte
+    # La concentration est la seule barre TENUE : elle est chiffree, jamais imputee.
+    imputation = texte.split("echoue sur 2 critere(s) :")[1]
+    assert "concentration" not in imputation
+
+
+def test_le_verdict_impute_aussi_la_concentration_quand_elle_deborde():
+    """Le troisieme critere s'impute dans l'autre sens : un PLAFOND depasse, pas
+    un plancher manque. Sans ce cas, la barre de concentration ne serait jamais
+    exercee par le rendu — elle ne l'a jamais ete par la passe reelle (max 0,0969)."""
+    trop_concentre = {**CELLULE_REELLE, "edge_net_par_trade": 0.9,
+                      "mediane_trades_par_fold": 40, "concentration": 0.35}
+    texte = rendre(_resultat_nu([trop_concentre]), mesurer_signaux.GEOMETRIE, CRITERE,
+                   {"creux_de_marche": trop_concentre}, sha="0" * 40)
+    assert "echoue sur 1 critere(s)" in texte
+    assert "concentration 0.35 > 0.2 : depasse de " in texte
+
+
+def test_l_imputation_du_verdict_est_ecrite_par_la_passe_reelle(tmp_path):
+    """Bout-en-bout : le .md que la passe ecrit porte l'imputation, pas seulement
+    le rendu appele a la main."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    assert resultat["gagnant"] is None, "la fixture doit produire une abstention"
+    verdict = (tmp_path / "out" / "signaux_candidats.md").read_text().split("## Verdict")[1]
+    assert "echoue sur" in verdict
+    assert "manque" in verdict
 
 
 def test_un_fold_trop_court_arrete_la_passe_avant_toute_mesure(tmp_path):

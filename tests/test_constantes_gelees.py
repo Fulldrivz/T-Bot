@@ -1,0 +1,104 @@
+"""Les constantes GELEES de la spec, epinglees verbatim.
+
+Ces nombres sont les plus porteurs du lot : ils sont geles AVANT toute mesure, et
+c'est ce gel qui fait qu'un « non » est un resultat plutot qu'un reglage. Ils
+n'etaient pourtant asseres nulle part. Les tests du critere n'utilisaient que des
+litteraux ENCADRANTS — edge 0.3 doit echouer et 0.9 passer, mediane 10 echouer et
+40 passer, concentration 0.35 echouer et 0.10 passer — ce qui borne les seuils
+dans des intervalles larges : (0.3 ; 0.9], (10 ; 40], [0.10 ; 0.35).
+
+Mesure de la vague finale : sous mutation `EDGE_MINIMAL_PCT` 0.5 -> 0.31 et
+`TRADES_MINIMUM_MEDIAN` 30 -> 14, la suite ENTIERE restait verte — et le verdict
+de la passe reelle basculait d'ABSTENTION a « GAGNANT : creux_de_marche ». Sous
+mutation du defaut `k` de `heures_favorables` 3 -> 24, la saisonnalite tirait
+24 h sur 24, cessant d'etre un signal de seance, et la suite restait verte elle
+aussi. Une derive de constante gelee doit MORDRE, pas passer.
+
+L'egalite est verbatim, jamais un encadrement : c'est le point du test. Les
+defauts de signature sont lus par `inspect`, parce que c'est le defaut lui-meme
+qu'une mutation deplace.
+"""
+
+import inspect
+
+from scripts import lancer_campagne, mesurer_signaux
+from tbot.strategie.seuils import heures_favorables, seuil_spike
+from tbot.validation import campagne
+
+
+def defaut(fonction, parametre: str):
+    """Le defaut declare d'un parametre. Leve s'il n'en a pas : un parametre
+    devenu obligatoire n'est pas « un defaut inchange »."""
+    valeur = inspect.signature(fonction).parameters[parametre].default
+    if valeur is inspect.Parameter.empty:
+        raise ValueError(f"{fonction.__name__}({parametre}) n'a plus de defaut")
+    return valeur
+
+
+def test_les_trois_barres_du_critere_de_lancement_sont_celles_de_la_spec():
+    """§6 : edge net train >= 0,5 %/trade, mediane >= 30 trades/fold,
+    concentration <= 20 %. La derive qui passait la suite est exactement celle
+    qui transforme l'abstention reelle (+0,311 %/trade, mediane 14) en GAGNANT."""
+    assert mesurer_signaux.EDGE_MINIMAL_PCT == 0.5
+    assert mesurer_signaux.TRADES_MINIMUM_MEDIAN == 30
+    assert mesurer_signaux.CONCENTRATION_MAX == 0.20
+
+
+def test_le_critere_publie_est_exactement_le_critere_applique():
+    """Source unique : le dictionnaire imprime au tableau EST celui que
+    `passe_le_critere` oppose. Un tableau qui annoncerait une autre barre que
+    celle appliquee serait un faux."""
+    assert mesurer_signaux.CRITERE == {
+        "edge_minimal_pct": 0.5,
+        "trades_minimum_median": 30,
+        "concentration_max": 0.20,
+    }
+
+
+def test_le_cout_aller_retour_de_la_passe_est_le_plancher_de_la_spec():
+    """S1.3 : 2 x 10 bps de frais + 7 bps de spread = 0,27 % l'aller-retour. A
+    5 bps la campagne facturait le spread median NU et perdait la marge de
+    slippage que la spec avait ajoutee pour proteger la barre."""
+    assert mesurer_signaux.SPREAD_BPS_PASSE == 7.0
+    assert mesurer_signaux.GEOMETRIE["spread_bps"] == 7.0
+
+
+def test_le_seuil_de_spike_est_le_p01_sur_mille_observations_au_moins():
+    """S6.2 : p01 des rendements 30 min VIVANTS, et pas moins de 1000
+    observations pour un percentile honnete — c'est ce plancher qui a ecarte
+    BERA/USDT (722) plutot que de lui inventer un seuil."""
+    assert defaut(seuil_spike, "percentile") == 1.0
+    assert defaut(seuil_spike, "minimum_obs") == 1000
+
+
+def test_la_saisonnalite_retient_TROIS_heures_et_pas_le_cadran_entier():
+    """§4 : top-3 des heures UTC. A k = 24 la saisonnalite tire 24 h sur 24,
+    c'est-a-dire cesse d'etre un signal de seance ; a k = 1 elle devient muette.
+    Les deux derives passaient la suite entiere."""
+    assert defaut(heures_favorables, "k") == 3
+
+
+def test_la_fenetre_de_record_vaut_soixante_jours_des_deux_cotes():
+    """Le signal MESURE doit etre le signal DEPLOYABLE. Mesurer a 60 et armer a
+    90 deployait un signal strictement plus rare que celui qui aurait franchi la
+    barre de frequence (37 jours ouverts sur 450 contre 30)."""
+    assert mesurer_signaux.FENETRE_RECORD_PASSE_JOURS == 60
+    assert lancer_campagne.FENETRE_RECORD_JOURS == 60
+    assert mesurer_signaux.GEOMETRIE["fenetre_record_jours"] == 60
+
+
+def test_le_regime_de_capacite_vaut_trois_positions_simultanees():
+    """`k_max` decide QUI est trade : les paires sont servies dans l'ordre de
+    volume et la capacite s'epuise au 3e creneau. Le regime de la comparaison
+    doit etre celui du deploiement, sinon la selection ne vaut rien."""
+    assert mesurer_signaux.K_MAX_PASSE == 3
+    assert mesurer_signaux.GEOMETRIE["k_max"] == 3
+    assert defaut(campagne.executer, "k_max") == 3
+
+
+def test_la_geometrie_du_pseudo_fold_est_celle_qui_a_ete_gelee():
+    """60 j de seuils, 1 j de purge — la purge excede l'horizon maximal de 12 h
+    de la grille. Raccourcir la fenetre de seuils reviendrait a choisir la
+    geometrie apres avoir vu les donnees."""
+    assert mesurer_signaux.SEUILS_JOURS == 60
+    assert mesurer_signaux.PURGE_JOURS == 1

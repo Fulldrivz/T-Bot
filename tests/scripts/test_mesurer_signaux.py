@@ -13,6 +13,7 @@ structurellement invivable a violer sur cette fixture.
 """
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -299,15 +300,67 @@ def test_un_ts_hors_du_train_de_son_propre_fold_leve_en_nommant_le_fold(tmp_path
     assert not (tmp_path / "fuite" / "signaux_candidats.md").exists()
 
 
-def test_une_passe_rejouee_dans_le_meme_repertoire_de_bases_leve(tmp_path):
-    """Les `run_id` de la passe sont stables : rejouer par-dessus AJOUTERAIT
-    les trades de la seconde passe a ceux de la premiere (le defaut mesure au
-    registre : 68 lignes apres la 1re campagne, 135 apres la 2e), gonflant le
-    `n_trades` dont le critere tire sa mediane. Fail-closed, avant toute mesure.
+def test_la_passe_ne_laisse_que_son_tableau_derriere_elle(tmp_path):
+    """Les bases de chaque couple sont rendues des leurs metriques extraites.
+
+    La passe ne LIT jamais son journal — le ledger porte toutes ses metriques —
+    et le retenir coutait ~172 Go projetes contre 50 Go de disque (tache 9). Ce
+    que la retention garantissait est remplace par la reproductibilite : le
+    determinisme est prouve par sha, re-executer regenere tout a l'identique.
     """
     racine, fold, _paires = marche_et_fold(tmp_path)
     executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
-    with pytest.raises(ValueError, match="ledger"):
+    restes = sorted(p.name for p in (tmp_path / "out" / "bases").iterdir())
+    assert restes == [], f"la passe a laisse des bases derriere elle : {restes}"
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
+        "bases", "signaux_candidats.json", "signaux_candidats.md"]
+
+
+class _BasesArchivees:
+    """Un `shutil` de test : il COPIE le repertoire du couple avant de le supprimer.
+
+    C'est le seul moyen de comparer ce que la passe a extrait AVANT la suppression
+    a ce qu'on lirait sur les MEMES bases conservees."""
+
+    def __init__(self, archive: Path) -> None:
+        self.archive = archive
+
+    def rmtree(self, chemin) -> None:
+        shutil.copytree(chemin, self.archive / Path(chemin).name)
+        shutil.rmtree(chemin)
+
+
+def test_les_metriques_extraites_valent_celles_des_bases_conservees(tmp_path, monkeypatch):
+    """La suppression ne change RIEN a ce qui est mesure : l'extraction precede,
+    et relire les bases conservees rend le meme dictionnaire, `ts_max` compris."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    monkeypatch.setattr(mesurer_signaux, "shutil", _BasesArchivees(tmp_path / "archive"))
+    par_couple = mesurer_signaux._mesurer_les_signaux(racine, [fold], VARIANTES,
+                                                      tmp_path / "bases")
+    pseudo = pseudo_fold(fold)
+    assert list((tmp_path / "bases").iterdir()) == []
+    assert any(m["n_trades"] > 0 for m in par_couple.values()), "l'egalite porterait sur du vide"
+    for nom in NOMS_SIGNAUX:
+        conservees = tmp_path / "archive" / f"fold{pseudo.index}-{nom}"
+        for variante in VARIANTES:
+            relu = mesurer_signaux.mesurer_couple(
+                conservees, mesurer_signaux.PREFIXE_PASSE + nom, pseudo, variante)
+            assert relu == par_couple[(nom, variante.nom, pseudo.index)]
+
+
+def test_rejouer_est_sain_mais_un_residu_de_couple_est_refuse(tmp_path):
+    """Deux consequences d'une meme regle. Rejouer la passe dans le meme
+    repertoire est desormais sur PAR CONSTRUCTION : chaque couple a rendu ses
+    bases. Ce qui reste interdit, c'est d'ecrire par-dessus un residu du meme
+    nom — bases d'une passe interrompue — dont les trades se reliraient sous
+    les memes `run_id` (n_trades gonfle, mediane faussee).
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")      # sain, et prouve
+    residu = tmp_path / "out" / "bases" / f"fold{fold.index}-{NOMS_SIGNAUX[0]}"
+    residu.mkdir(parents=True)
+    with pytest.raises(ValueError, match="existe deja"):
         executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
 
 

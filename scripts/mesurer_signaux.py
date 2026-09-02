@@ -11,10 +11,25 @@ trade agrege, ET ce couple satisfait : edge >= 0,5 %/trade, mediane >= 30
 trades/fold, concentration <= 20 %. Sinon : ABSTENTION, consignee, code 1 —
 le cran d'alpha reste au registre. La campagne, elle, passera le signal gagnant
 sur LES 5 VARIANTES de la grille gelee entiere.
+
+Le journal contrefactuel n'est PAS retenu par la passe, et c'est un choix, pas un
+oubli. Il est retenu pour les CAMPAGNES : 48 couples, regime sature, et c'est le
+verdict qui engage de l'argent. La passe, elle, compte 300 couples (4 signaux x 5
+variantes x 15 folds) et tourne au regime SELECTIF — un signal muet n'ouvre rien,
+`k_max` ne sature jamais, et chacune des 60 paires ecrit sa ligne de rejet a chaque
+barre : 2,5 M lignes par couple au maximum structurel, 359 o la ligne, 11,46 Go par
+fold, ~172 Go projetes pour 15 folds contre 50 Go de disque et un plafond de 10 Go
+par journal (mesure de la tache 9 : mort en `JournalSature` au 19e couple du fold 0).
+La passe ne LIT jamais son journal — ses metriques viennent du ledger seul, via
+`courbe_strategie`. Chaque couple (fold, signal) recoit donc un repertoire de bases
+NEUF, ses metriques sont extraites, et le repertoire est SUPPRIME avant le suivant :
+le pic disque vaut un seul couple (~4,5 Go au pire signal). Ce que la retention
+d'audit garantissait ici est remplace par la REPRODUCTIBILITE : le determinisme est
+prouve par sha, donc re-executer la passe regenere tout a l'identique.
 """
 
 import argparse
-import json
+import shutil
 import statistics
 import sys
 import traceback
@@ -23,8 +38,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.armement_signaux import fabrique_du_fold  # noqa: E402
-from scripts.excedents_campagne import courbe_strategie, sha_git_courant  # noqa: E402
+from scripts.excedents_campagne import courbe_strategie  # noqa: E402
 from scripts.lancer_campagne import charger_grille, variantes_de_grille  # noqa: E402
+from scripts.rapport_signaux import ecrire  # noqa: E402
 from tbot.core.costs import FEE_BPS_DEFAUT  # noqa: E402
 from tbot.core.ledger import Ledger  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
@@ -45,6 +61,15 @@ SPREAD_BPS_PASSE = 7.0        # 2 x 10 bps de frais + 7 bps de spread = 0,27 % (
 EDGE_MINIMAL_PCT = 0.5
 TRADES_MINIMUM_MEDIAN = 30
 CONCENTRATION_MAX = 0.20
+
+GEOMETRIE = {"seuils_jours": SEUILS_JOURS, "purge_jours": PURGE_JOURS,
+             "fenetre_record_jours": FENETRE_RECORD_PASSE_JOURS,
+             "spread_bps": SPREAD_BPS_PASSE}
+CRITERE = {"edge_minimal_pct": EDGE_MINIMAL_PCT,
+           "trades_minimum_median": TRADES_MINIMUM_MEDIAN,
+           "concentration_max": CONCENTRATION_MAX}
+"""Ce que la passe consigne d'elle-meme, mesure et rapport lisant LA MEME source :
+un tableau qui annoncerait une autre geometrie que celle mesuree serait un faux."""
 
 PREFIXE_PASSE = "passe-"
 """Entre dans le `run_id` : passe et campagne partagent un repertoire de bases
@@ -179,10 +204,14 @@ def gagnant(lignes: list[dict]) -> dict | None:
 def _mesurer_les_signaux(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante], racine_bases: Path,
 ) -> dict[tuple, dict]:
-    """Les 4 signaux x variantes x folds, un pseudo-fold a la fois.
+    """Les 4 signaux x variantes x folds, un couple (fold, signal) a la fois.
 
-    L'univers du pseudo-fold est arrete AVANT l'armement et servi aux deux :
-    l'indice et les seuils se mesurent sur les paires que le moteur tradera.
+    Chaque couple recoit un repertoire de bases NEUF et le rend AUSSITOT : ses
+    metriques extraites, le repertoire est supprime avant le couple suivant. Le
+    pic disque vaut un seul couple au lieu des ~172 Go que la passe accumulait
+    (doctrine de retention : docstring du module). L'univers du pseudo-fold est
+    arrete AVANT l'armement et servi aux deux : l'indice et les seuils se
+    mesurent sur les paires que le moteur tradera.
     """
     horizons = frozenset(v.horizon_ms for v in variantes)
     par_couple: dict[tuple, dict] = {}
@@ -190,14 +219,20 @@ def _mesurer_les_signaux(
         pseudo = pseudo_fold(fold)
         univers = paires_du_fold(racine_klines, pseudo)
         for nom in NOMS_SIGNAUX:
-            prefixe = f"{PREFIXE_PASSE}{nom}"
+            prefixe, bases = f"{PREFIXE_PASSE}{nom}", racine_bases / f"fold{pseudo.index}-{nom}"
+            if bases.exists():
+                raise ValueError(
+                    f"{bases} existe deja : la passe ecrit dans un repertoire NEUF par couple "
+                    "et le supprime ensuite ; un residu ferait relire les trades d'une passe "
+                    "precedente sous les memes run_id (n_trades gonfle, mediane faussee)")
             fabrique = fabrique_du_fold(racine_klines, pseudo, univers, nom,
                                         FENETRE_RECORD_PASSE_JOURS, horizons)
-            campagne.executer(racine_klines, [pseudo], variantes, fabrique, racine_bases,
+            campagne.executer(racine_klines, [pseudo], variantes, fabrique, bases,
                               univers_par_fold={pseudo.index: univers}, prefixe_run=prefixe)
             for variante in variantes:
                 par_couple[(nom, variante.nom, pseudo.index)] = mesurer_couple(
-                    racine_bases, prefixe, pseudo, variante)
+                    bases, prefixe, pseudo, variante)
+            shutil.rmtree(bases)      # tout est extrait : le journal a fini son office
     return par_couple
 
 
@@ -247,14 +282,7 @@ def executer_la_passe(
         raise ValueError(f"index de fold repete dans {indices} : le `run_id` ne porte que "
                          "l'index, deux folds homonymes partageraient leur ledger")
     racine_sortie = Path(racine_sortie)
-    bases = racine_sortie / "bases"
-    if (bases / "ledger.sqlite").exists():
-        raise ValueError(
-            f"{bases} porte deja un ledger : les `run_id` de la passe sont stables, et "
-            "rejouer la-dedans ajouterait ces trades a ceux de la passe precedente sous le "
-            "meme identifiant (n_trades gonfle, mediane faussee). Effacer ce repertoire est "
-            "un geste explicite, pas un effet de bord")
-    par_couple = _mesurer_les_signaux(racine_klines, folds, variantes, bases)
+    par_couple = _mesurer_les_signaux(racine_klines, folds, variantes, racine_sortie / "bases")
     lignes = agreger(par_couple)
     absents = set(NOMS_SIGNAUX) - {x["signal"] for x in lignes}
     if absents:
@@ -264,104 +292,13 @@ def executer_la_passe(
     ts_max = max((p["ts_max"] for p in preuves if p["ts_max"] is not None), default=None)
     resultat = {"lignes": lignes, "gagnant": gagnant(lignes), "ts_max_consomme": ts_max,
                 "etancheite_par_fold": preuves}
-    _ecrire(resultat, racine_sortie)
+    representants = {s: meilleur_couple(lignes, s) for s in sorted({x["signal"] for x in lignes})}
+    ecrire(resultat, racine_sortie, GEOMETRIE, CRITERE, representants)
     return resultat
 
 
-def _en_texte(valeur) -> str:
-    """La valeur telle quelle, jamais arrondie : c'est un edge de 0,4999 lu
-    « 0,50 » qui lancerait une campagne que le critere refuse."""
-    return "—" if valeur is None else repr(valeur)
-
-
-def _lignes_du_tableau(lignes: list[dict]) -> list[str]:
-    return [
-        f"| `{x['signal']}` | `{x['variante']}` | {_en_texte(x['edge_net_par_trade'])} "
-        f"| {_en_texte(x['mediane_trades_par_fold'])} | {_en_texte(x['concentration'])} "
-        f"| {x['n_trades_total']} | {x['n_folds']} |"
-        for x in lignes
-    ]
-
-
-def _preuves_du_tableau(preuves: list[dict]) -> list[str]:
-    return [f"| {p['fold']} | {_en_texte(p['ts_max'])} | {p['train_fin_ms']} "
-            f"| {_en_texte(p['marge_jours'])} |" for p in preuves]
-
-
-def _verdict_en_texte(vainqueur: dict | None, lignes: list[dict]) -> list[str]:
-    """Le verdict, et l'ABSTENTION consignee AVEC ses chiffres : un « non »
-    dont on ne peut pas relire de combien il a manque n'est pas une mesure."""
-    if vainqueur is not None:
-        return [f"**GAGNANT : `{vainqueur['signal']}`** par sa variante "
-                f"`{vainqueur['variante']}` — edge {_en_texte(vainqueur['edge_net_par_trade'])} "
-                f"%/trade, mediane {_en_texte(vainqueur['mediane_trades_par_fold'])} "
-                f"trades/fold, concentration {_en_texte(vainqueur['concentration'])}.", "",
-                "La campagne 1 passera CE signal sur les 5 variantes de la grille gelee."]
-    detail = []
-    for signal in sorted({x["signal"] for x in lignes}):
-        x = meilleur_couple(lignes, signal)
-        detail.append(f"- `{signal}` : muet — aucun trade, donc aucun edge a comparer"
-                      if x is None else
-                      f"- `{signal}` (`{x['variante']}`) : edge "
-                      f"{_en_texte(x['edge_net_par_trade'])} %/trade, mediane "
-                      f"{_en_texte(x['mediane_trades_par_fold'])} trades/fold, concentration "
-                      f"{_en_texte(x['concentration'])}")
-    return ["**ABSTENTION** — aucun signal ne passe les trois criteres. Meilleur couple de "
-            "chaque signal :", "", *detail, "",
-            "Aucune campagne n'est lancee : le cran d'alpha reste au registre."]
-
-
-def _rendre_tableau(resultat: dict, sha: str) -> str:
-    """Le format de `grille_candidate.md` : en-tete, geometrie, preuve
-    d'etancheite, tableau brut, verdict. Aucun chiffre n'y est arrondi — la
-    seule difference assumee avec `grille_candidate.md`, qui affiche a 4
-    decimales : ici, quatre decimales suffisent a masquer le franchissement de
-    la barre de 0,5 %/trade dont depend le lancement de la campagne 1."""
-    preuves = resultat["etancheite_par_fold"]
-    return "\n".join([
-        "# Signaux candidats — la passe qui departage, train-only", "",
-        f"Geometrie, gelee avant la mesure : pour chaque fold reel, un pseudo-fold "
-        f"entierement dans le train — seuils sur train[0;{SEUILS_JOURS} j), purge "
-        f"{PURGE_JOURS} j, jeu sur train[{SEUILS_JOURS + PURGE_JOURS} j; fin du train). "
-        f"Univers : `paires_du_fold` du pseudo-train. Record d'indice : "
-        f"{FENETRE_RECORD_PASSE_JOURS} jours. Cout aller-retour = 0.27 % "
-        f"(spread_bps = {SPREAD_BPS_PASSE}). Folds reels : {len(preuves)}.", "",
-        "## Preuve d'etancheite — PAR FOLD : dernier ts consomme vs frontiere de SON train", "",
-        "Les trains de folds glissants se chevauchent : l'invariant est que la mesure d'un "
-        "fold reste dans le train de CE fold, jamais qu'elle reste avant le premier.", "",
-        "| Fold reel | ts max consomme (sortie de trade) | train_fin du fold | marge (jours) |",
-        "|---|---|---|---|", *_preuves_du_tableau(preuves), "",
-        f"ts max consomme, tous folds confondus : "
-        f"{_en_texte(resultat['ts_max_consomme'])} — SHA git : {sha}", "",
-        "## Critere de lancement, gele AVANT toute mesure", "",
-        f"edge >= {EDGE_MINIMAL_PCT} %/trade ET mediane >= {TRADES_MINIMUM_MEDIAN} "
-        f"trades/fold ET concentration <= {CONCENTRATION_MAX}.", "",
-        "## Tableau brut", "",
-        "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
-        "| Trades totaux | Folds |", "|---|---|---|---|---|---|---|",
-        *_lignes_du_tableau(resultat["lignes"]), "", "## Verdict", "",
-        *_verdict_en_texte(resultat["gagnant"], resultat["lignes"]), "",
-    ])
-
-
-def _ecrire(resultat: dict, racine_sortie: Path) -> None:
-    """Le tableau humain et les donnees brutes, memes chiffres, sans arrondi."""
-    sha = sha_git_courant()
-    racine_sortie.mkdir(parents=True, exist_ok=True)
-    (racine_sortie / "signaux_candidats.md").write_text(_rendre_tableau(resultat, sha))
-    (racine_sortie / "signaux_candidats.json").write_text(json.dumps({
-        **resultat, "sha_git": sha, "n_folds": len(resultat["etancheite_par_fold"]),
-        "geometrie": {"seuils_jours": SEUILS_JOURS, "purge_jours": PURGE_JOURS,
-                      "fenetre_record_jours": FENETRE_RECORD_PASSE_JOURS,
-                      "spread_bps": SPREAD_BPS_PASSE},
-        "critere": {"edge_minimal_pct": EDGE_MINIMAL_PCT,
-                    "trades_minimum_median": TRADES_MINIMUM_MEDIAN,
-                    "concentration_max": CONCENTRATION_MAX},
-    }, indent=2, sort_keys=True))
-
-
 def main(argv: list[str] | None = None) -> int:
-    """La passe en ligne de commande. 0 gagnant, 1 abstention, 2 garde."""
+    """La passe en ligne de commande. 0 gagnant, 1 abstention, 2 garde, 3 panne."""
     parseur = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parseur.add_argument("--klines", type=Path, default=KLINES)
     parseur.add_argument("--sortie", type=Path, default=SORTIE)

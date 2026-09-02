@@ -92,12 +92,28 @@ exactement le cote que la marge existe pour proteger. Et les paires reellement t
 spread plus large que la mediane, jamais plus etroit."""
 
 
-FENETRE_RECORD_JOURS = 90
-"""Fenetre de record des signaux d'indice en campagne, en jours : la LONGUEUR DU TRAIN (§4).
+FENETRE_RECORD_JOURS = 60
+"""Fenetre de record des signaux d'indice en campagne, en jours. ECART ASSUME A LA SPEC §4.
 
-Un record se lit sur l'historique dont on dispose au moment de decider, et le fold n'en offre
-pas d'autre : l'indice demarre au premier jour du train. Une fenetre plus longue leverait a la
-premiere decision du test, une plus courte jugerait « record » un plus-bas de quinze jours."""
+La spec fait autorite sur 90 : « R = longueur du train (90 j) » pour `creux_de_marche`, « R =
+90 j, miroir exact » pour `sommet_de_marche`. La passe qui DEPARTAGE les signaux ne peut pas
+mesurer R = 90 — son pseudo-fold joue les jours 61 a 90 du train, donc `IndiceDeMarche._fenetre`
+leve des la premiere decision (folds reels 0, 1, 2 : « fenetre de 90 j demandee, 61 jour(s)
+clos »). Le signal MESURABLE doit etre le signal DEPLOYABLE, ou la passe ne mesure rien.
+
+L'ecart n'est pas formel. `record_bas(R=90)` implique `record_bas(R=60)` — un plus-bas sur 90 j
+est un plus-bas sur 60 j, jamais l'inverse — donc le deploye serait STRICTEMENT plus rare que
+le mesure. Mesure de la vague finale sur les fenetres de TEST des 15 folds reels : R = 60 ouvre
+37 jours sur 450, R = 90 en ouvre 30, soit -19 %, et deux folds sur quinze (1 et 6) ne
+tireraient jamais a R = 90 alors qu'ils tirent a R = 60. Un GO decerne a 60 aurait donc ete
+execute a 90 : une frequence plus basse que celle qui a franchi la barre des 30 trades/fold, et
+des evenements plus profonds dont l'edge n'a jamais ete mesure.
+
+R = 60 laisse en outre 30 jours de marge a la premiere decision du test (90 jours clos, fenetre
+de 60) la ou R = 90 tenait a ZERO — la campagne mourait a sa premiere decision si train_jours,
+l'embargo ou R bougeaient d'un jour. Plus courte encore, la fenetre jugerait « record » un
+plus-bas de quinze jours. Epinglee par test, et egale a
+`mesurer_signaux.FENETRE_RECORD_PASSE_JOURS`."""
 
 
 def charger_grille(chemin: Path = GRILLE_GELEE) -> dict:

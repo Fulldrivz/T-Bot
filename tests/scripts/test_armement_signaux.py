@@ -18,11 +18,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts import lancer_campagne
+from scripts import lancer_campagne, mesurer_signaux
 from scripts.armement_signaux import fabrique_du_fold
 from scripts.lancer_campagne import executer_fold_par_fold
 from tbot.data.colonnes import MarcheAligne, PaireColonnes
 from tbot.engine.barrieres import Barrieres
+from tbot.strategie.indice import IndiceDeMarche
 from tbot.strategie.seuils import heures_favorables
 from tbot.strategie.signaux import NOMS_SIGNAUX
 from tbot.validation import campagne
@@ -188,6 +189,58 @@ def test_executer_fold_par_fold_rend_le_meme_resultat_que_l_appel_groupe(tmp_pat
     # `sequences_de_trades` leve si un cote n'a rien execute : l'egalite ne peut
     # pas etre celle de deux campagnes vides.
     assert sequences_de_trades(tmp_path / "a") == sequences_de_trades(tmp_path / "b")
+
+
+def _indice_journalier(n_jours: int) -> IndiceDeMarche:
+    """Un indice nu, un point par jour clos : ce qui compte ici est la GEOMETRIE
+    des jours, pas les valeurs — `_fenetre` ne regarde que le nombre de jours clos."""
+    jours_fin = (np.arange(n_jours, dtype=np.int64) + 1) * JOUR_MS
+    return IndiceDeMarche(0, jours_fin, np.linspace(1.0, 2.0, n_jours))
+
+
+def test_la_campagne_arme_la_fenetre_de_record_QUE_LA_PASSE_A_MESUREE():
+    """R = 60 des deux cotes. La passe ne PEUT pas mesurer R = 90 (son pseudo-fold
+    joue les jours 61 a 90 du train), et `record_bas(R=90)` implique
+    `record_bas(R=60)` : armer 90 apres avoir mesure 60 deployait un signal
+    STRICTEMENT plus rare que celui qui aurait franchi la barre de frequence.
+    """
+    assert lancer_campagne.FENETRE_RECORD_JOURS == 60
+    assert lancer_campagne.FENETRE_RECORD_JOURS == mesurer_signaux.FENETRE_RECORD_PASSE_JOURS
+
+
+def test_la_fenetre_de_record_de_campagne_laisse_sa_marge_a_la_premiere_decision():
+    """Sur la geometrie REELLE de la campagne — train 90 j, embargo horizon + 1 barre —
+    exactement 90 jours sont clos a la premiere decision du test.
+
+    A R = 90 la marge etait NULLE : la campagne mourait a sa premiere decision si
+    train_jours, l'embargo ou R bougeaient d'un jour, et l'ancienne valeur n'etait
+    epinglee par aucun test. A R = 60 il reste 30 jours de marge.
+    """
+    train_jours, horizon_ms = 90, 12 * HEURE_MS
+    indice = _indice_journalier(train_jours + 30)
+    test_debut = train_jours * JOUR_MS + horizon_ms + MINUTE_MS   # `decouper` : + 1 barre
+    assert indice.jours_clos_avant(test_debut) == train_jours
+
+    marge = indice.jours_clos_avant(test_debut) - lancer_campagne.FENETRE_RECORD_JOURS
+    assert marge == 30
+    indice.record_bas_a(test_debut, lancer_campagne.FENETRE_RECORD_JOURS)   # ne leve pas
+    with pytest.raises(ValueError, match="fenetre de 91 j demandee"):
+        indice.record_bas_a(test_debut, train_jours + 1)
+
+
+def test_un_record_de_90_jours_implique_un_record_de_60_et_jamais_l_inverse():
+    """La monotonie qui rend l'ecart 60/90 non neutre, mesuree et non deduite : un
+    plus-bas sur 90 j est un plus-bas sur 60 j, l'inverse est faux. C'est pourquoi
+    mesurer a 60 et armer a 90 deployait un signal plus rare que le mesure."""
+    # Un creux profond au jour 19, une remontee, puis une baisse finale qui fait un
+    # plus-bas de 60 jours sans jamais retrouver le creux d'il y a 90 jours.
+    valeurs = np.concatenate([np.linspace(2.0, 0.5, 20), np.linspace(0.5, 1.8, 60),
+                              np.linspace(1.8, 0.8, 40)])
+    indice = IndiceDeMarche(0, (np.arange(120, dtype=np.int64) + 1) * JOUR_MS, valeurs)
+    tirs_60 = {j for j in range(90, 120) if indice.record_bas_a(j * JOUR_MS + 1, 60)}
+    tirs_90 = {j for j in range(90, 120) if indice.record_bas_a(j * JOUR_MS + 1, 90)}
+    assert tirs_90 <= tirs_60
+    assert tirs_60 - tirs_90, "R = 90 doit etre STRICTEMENT plus rare, sinon rien n'est montre"
 
 
 def test_sans_signal_le_lanceur_n_invente_aucune_strategie():

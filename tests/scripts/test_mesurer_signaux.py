@@ -483,6 +483,43 @@ def test_la_passe_ne_laisse_que_son_tableau_derriere_elle(tmp_path):
         ["bases", md.name, js.name])
 
 
+def test_le_regime_de_capacite_est_nomme_servi_et_consigne(tmp_path, monkeypatch):
+    """`k_max` valait 3 par le DEFAUT du moteur, jamais nomme par la passe, alors
+    que `lancer_campagne` expose `--k-max` : rien ne liait le regime sous lequel
+    les quatre signaux ont ete compares a celui sous lequel le gagnant serait arme.
+
+    Il decide pourtant qui est trade — les paires sont servies dans l'ordre de
+    volume et la capacite s'epuise au 3e creneau. La passe le passe desormais
+    explicitement au moteur ET le consigne au tableau.
+    """
+    recu: dict = {}
+    vrai_executer = mesurer_signaux.campagne.executer
+
+    def espion(*args, **kwargs):
+        recu["k_max"] = kwargs.get("k_max")
+        return vrai_executer(*args, **kwargs)
+
+    monkeypatch.setattr(mesurer_signaux.campagne, "executer", espion)
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+
+    assert recu["k_max"] == mesurer_signaux.K_MAX_PASSE == 3
+    assert mesurer_signaux.GEOMETRIE["k_max"] == 3
+    document = json.loads(livrable(tmp_path / "out", "json").read_text())
+    assert document["geometrie"]["k_max"] == 3
+    assert "k_max = 3" in livrable(tmp_path / "out", "md").read_text()
+
+
+def test_le_tableau_annonce_la_fenetre_de_record_que_la_campagne_armera(tmp_path):
+    """La passe mesurait R = 60 et la campagne armait R = 90, sans que le tableau
+    ne le dise : le signal mesure n'etait pas le signal deployable. Les deux
+    valeurs sont desormais la meme, et le tableau l'ecrit."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    tableau = livrable(tmp_path / "out", "md").read_text()
+    assert "Record d'indice : 60 jours — LA MEME fenetre que la campagne armerait" in tableau
+
+
 def test_le_livrable_porte_sa_fenetre_sa_grille_et_son_code(tmp_path):
     """L'artefact ne consignait que le SHA du CODE — invariant a la grille, a la
     fenetre et aux donnees, alors que ce sont elles qui font le tableau.

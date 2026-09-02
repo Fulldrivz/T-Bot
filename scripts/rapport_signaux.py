@@ -217,9 +217,10 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
         f"Geometrie, gelee avant la mesure : pour chaque fold reel, un pseudo-fold "
         f"entierement dans le train — seuils sur train[0;{seuils} j), purge {purge} j, jeu "
         f"sur train[{seuils + purge} j; fin du train). Univers : `paires_du_fold` du "
-        f"pseudo-train. Record d'indice : {geometrie['fenetre_record_jours']} jours. Cout "
-        f"aller-retour = 0.27 % (spread_bps = {geometrie['spread_bps']}). Folds reels : "
-        f"{len(preuves)}.", "",
+        f"pseudo-train. Record d'indice : {geometrie['fenetre_record_jours']} jours — LA MEME "
+        f"fenetre que la campagne armerait. Capacite : k_max = {geometrie['k_max']} positions "
+        f"simultanees toutes paires. Cout aller-retour = 0.27 % (spread_bps = "
+        f"{geometrie['spread_bps']}). Folds reels : {len(preuves)}.", "",
         "## Preuve d'etancheite — PAR FOLD : dernier ts consomme vs frontiere de SON train", "",
         "Les trains de folds glissants se chevauchent : l'invariant est que la mesure d'un "
         "fold reste dans le train de CE fold, jamais qu'elle reste avant le premier.", "",

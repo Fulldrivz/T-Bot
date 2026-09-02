@@ -67,13 +67,21 @@ SEUILS_JOURS = 60
 PURGE_JOURS = 1
 FENETRE_RECORD_PASSE_JOURS = 60
 SPREAD_BPS_PASSE = 7.0        # 2 x 10 bps de frais + 7 bps de spread = 0,27 % (S1.3)
+K_MAX_PASSE = 3
+"""Positions simultanees TOUTES PAIRES, le regime sous lequel les quatre signaux sont
+compares. Il valait deja 3 — le defaut de `campagne.executer` — mais la passe ne le
+NOMMAIT pas, alors que `lancer_campagne` expose `--k-max` : rien ne liait le regime de
+capacite de la comparaison a celui sous lequel le gagnant serait arme. Or il decide qui
+est trade : les paires sont servies dans l'ordre de volume et la capacite s'epuise au
+3e creneau, donc un `--k-max` different au lancement invaliderait la selection. Passe
+explicitement au moteur et consigne au tableau."""
 EDGE_MINIMAL_PCT = 0.5
 TRADES_MINIMUM_MEDIAN = 30
 CONCENTRATION_MAX = 0.20
 
 GEOMETRIE = {"seuils_jours": SEUILS_JOURS, "purge_jours": PURGE_JOURS,
              "fenetre_record_jours": FENETRE_RECORD_PASSE_JOURS,
-             "spread_bps": SPREAD_BPS_PASSE}
+             "k_max": K_MAX_PASSE, "spread_bps": SPREAD_BPS_PASSE}
 CRITERE = {"edge_minimal_pct": EDGE_MINIMAL_PCT,
            "trades_minimum_median": TRADES_MINIMUM_MEDIAN,
            "concentration_max": CONCENTRATION_MAX}
@@ -249,6 +257,7 @@ def _mesurer_les_signaux(
             fabrique = fabrique_du_fold(racine_klines, pseudo, univers, nom,
                                         FENETRE_RECORD_PASSE_JOURS, horizons)
             campagne.executer(racine_klines, [pseudo], variantes, fabrique, bases,
+                              k_max=K_MAX_PASSE,
                               univers_par_fold={pseudo.index: univers}, prefixe_run=prefixe)
             for variante in variantes:
                 par_couple[(nom, variante.nom, pseudo.index)] = mesurer_couple(

@@ -212,10 +212,13 @@ def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> Rejeu:
     Rendue en multiple du capital de depart, comme les quatre baselines.
     """
     ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT)
+    try:
+        lignes = ledger.raw_rows()      # la seule lecture : rien ne suit sur la connexion
+    finally:
+        ledger.close()
     jours = list(range(fold.test_debut_ms, fold.test_fin_ms, JOUR_MS))
     pnl_par_jour = dict.fromkeys(jours, 0.0)
     edges: dict[int, list[float]] = {j: [] for j in jours}
-    lignes = ledger.raw_rows()
     for ligne in lignes:
         if ligne["exit_ts_ms"] is None:
             raise ValueError(

@@ -14,6 +14,7 @@ structurellement invivable a violer sur cette fixture.
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -607,6 +608,69 @@ def test_une_identite_sans_grille_ou_a_fenetre_inversee_leve():
         Identite(0, 1, "   ")
     with pytest.raises(ValueError, match="fenetre inversee"):
         Identite(10, 10, "c184ee9ac8ac792e")
+
+
+def _connexion_fermee(conn) -> bool:
+    """Vrai si la connexion refuse toute requete parce qu'elle est close."""
+    try:
+        conn.execute("SELECT 1")
+    except sqlite3.ProgrammingError as ferme:
+        return "closed" in str(ferme)
+    return False
+
+
+def test_aucune_connexion_sqlite_ne_survit_a_la_suppression_des_bases(tmp_path, monkeypatch):
+    """La cause du residu observe en reel : `shutil.rmtree` tombait sur des bases
+    encore OUVERTES.
+
+    Aucune connexion n'etait fermee nulle part — 20 par couple, ~1 200 sur la
+    passe reelle — et `rmtree` ne fait qu'un `unlink` : POSIX ne rend les blocs
+    qu'a la fermeture du dernier descripteur. Le pic disque reellement non rendu
+    valait 11 980 800 o contre 4 173 824 o budgetes (facteur 2,87), borne par la
+    seule cadence du ramasse-miettes. Ici on ne mesure pas des octets — on mesure
+    la propriete qui les libere : toute connexion ouverte pendant la passe est
+    fermee quand la passe rend la main.
+    """
+    ouvertes: list = []
+    vrai_connect = sqlite3.connect
+
+    def espion(*args, **kwargs):
+        connexion = vrai_connect(*args, **kwargs)
+        ouvertes.append(connexion)
+        return connexion
+
+    monkeypatch.setattr(sqlite3, "connect", espion)
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+
+    assert ouvertes, "sans une seule connexion ouverte, le test ne mesure rien"
+    survivantes = [c for c in ouvertes if not _connexion_fermee(c)]
+    assert not survivantes, f"{len(survivantes)} connexion(s) sqlite sur {len(ouvertes)} ouverte(s)"
+    assert livrables(tmp_path / "out", "md"), "la passe doit avoir produit son tableau"
+
+
+def test_les_bases_sont_fermees_meme_quand_le_fold_leve(tmp_path, monkeypatch):
+    """La fermeture tombe dans un `finally` : une panne en plein fold ne laisse
+    pas de descripteur ouvert sur des bases que l'operateur devra nettoyer."""
+    ouvertes: list = []
+    vrai_connect = sqlite3.connect
+
+    def espion(*args, **kwargs):
+        connexion = vrai_connect(*args, **kwargs)
+        ouvertes.append(connexion)
+        return connexion
+
+    def pas_qui_casse(*_a, **_k):
+        raise MemoryError("simulation : le moteur tombe en plein fold")
+
+    monkeypatch.setattr(sqlite3, "connect", espion)
+    monkeypatch.setattr(mesurer_signaux.campagne, "avancer_un_pas", pas_qui_casse)
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    with pytest.raises(MemoryError):
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+
+    assert ouvertes, "sans une seule connexion ouverte, le test ne mesure rien"
+    assert all(_connexion_fermee(c) for c in ouvertes)
 
 
 class _BasesArchivees:

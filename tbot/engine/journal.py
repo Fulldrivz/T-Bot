@@ -66,6 +66,16 @@ class Journal:
         """
         self.conn.commit()
 
+    def close(self) -> None:
+        """Ferme la connexion sqlite. IDEMPOTENT : deux appels ne levent pas.
+
+        Ne commite rien : en mode batch c'est `flush()` qui le fait, et le faire ici
+        transformerait une fermeture en ecriture. Voir `Ledger.close` pour la mesure
+        qui motive l'ajout — un repertoire de bases supprime dont les descripteurs
+        restaient ouverts n'etait pas rendu au systeme de fichiers.
+        """
+        self.conn.close()
+
     def taux_de_rejet(self) -> float:
         row = self.conn.execute(
             "SELECT COUNT(*) AS total,"

@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from tbot.core.ledger import Ledger, MissingMark, ReconciliationError
@@ -168,3 +170,45 @@ def test_le_notionnel_deploye_cumule_les_entrees(tmp_path):
 
 def test_notional_deploye_vaut_zero_sur_un_ledger_vide(tmp_path):
     assert make_ledger(tmp_path).notional_deploye() == 0.0
+
+
+def connexion_fermee(conn) -> bool:
+    """Vrai si la connexion refuse toute requete parce qu'elle est close.
+
+    On INTERROGE la connexion plutot que de croire un drapeau : c'est le
+    descripteur rendu au systeme qui est en jeu, pas un booleen de notre cru.
+    """
+    try:
+        conn.execute("SELECT 1")
+    except sqlite3.ProgrammingError as ferme:
+        return "closed" in str(ferme)
+    return False
+
+
+def test_le_ledger_se_ferme_et_la_fermeture_est_idempotente(tmp_path):
+    """AJOUT D'API du harnais. `rmtree` ne fait qu'un `unlink` et POSIX ne rend
+    les blocs qu'a la fermeture du dernier descripteur : sans `close()`, l'heure
+    a laquelle une base supprimee est rendue au systeme etait decidee par le
+    ramasse-miettes. Deux appels ne doivent pas lever — un `finally` peut tomber
+    sur un ledger deja ferme."""
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", 1.0, 100.0, 0.0, 1_000)
+    assert not connexion_fermee(led.conn)
+    led.close()
+    assert connexion_fermee(led.conn)
+    led.close()
+    assert connexion_fermee(led.conn)
+
+
+def test_la_fermeture_ne_perd_aucune_ecriture_deja_faite(tmp_path):
+    """`close()` ne commite ni n'annule : chaque ecriture l'a deja ete par la
+    methode qui l'a faite. Une fermeture qui perdrait une ligne emporterait la
+    piste d'audit du fold, qui est ce qu'on veut lire apres un incident."""
+    led = make_ledger(tmp_path)
+    led.record_entry("d1", "BTC/USDT", 1.0, 100.0, 0.0, 1_000)
+    led.record_exit("d1", 110.0, 0.0, 2_000, "tp")
+    attendu = led.raw_rows()
+    led.close()
+    relu = make_ledger(tmp_path)
+    assert relu.raw_rows() == attendu
+    relu.close()

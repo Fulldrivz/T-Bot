@@ -239,6 +239,21 @@ class Ledger:
         ).fetchone()
         return float(row["s"])
 
+    def close(self) -> None:
+        """Ferme la connexion sqlite. IDEMPOTENT : deux appels ne levent pas.
+
+        AJOUT D'API, sans effet sur la comptabilite : rien n'est commite ni annule
+        ici, chaque ecriture l'a deja ete par la methode qui l'a faite. La passe
+        supprime le repertoire de bases de chaque couple des ses metriques
+        extraites ; `rmtree` ne fait qu'un `unlink`, et POSIX ne rend les blocs
+        qu'a la fermeture du DERNIER descripteur. Sans fermeture explicite, l'heure
+        a laquelle chaque base est reellement rendue au systeme etait decidee par le
+        ramasse-miettes — mesure : jusqu'a quatre couples deja supprimes encore
+        alloues en meme temps, 11 980 800 o non rendus contre 4 173 824 o budgetes
+        (facteur 2,87), et un `journal.sqlite-journal` orphelin observe en reel.
+        """
+        self.conn.close()
+
     def raw_rows(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
             "SELECT * FROM trades WHERE run_id=?", (self.run_id,)

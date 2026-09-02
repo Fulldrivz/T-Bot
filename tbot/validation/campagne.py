@@ -121,34 +121,44 @@ def _executer_un_fold(
         "ordre": list(ordre),
     }
     strategie.reset()
-    axe = marche.horodatages()
-    depart = int(np.searchsorted(axe, fold.test_debut_ms, side="left"))
-    fin = int(np.searchsorted(axe, fold.test_fin_ms, side="left"))
-    if fin - depart < 2:
-        raise ValueError(f"fenetre de test du fold {fold.index} trop courte : {fin - depart} pas")
-    ctx["indice"] = depart
     try:
-        for indice in range(depart, fin):
-            ctx["indice"] = indice
-            avancer_un_pas(ctx, indice, fin)
-    finally:
-        # Meme sur interruption : une position orpheline bloquerait la
-        # reconciliation et reproduirait le defaut du systeme precedent. La
-        # cloture se fait a la barre REELLEMENT atteinte : fermer a la
-        # derniere barre du test apres une interruption au milieu vaudrait
-        # remplir a un prix que le moteur n'a jamais vu.
+        axe = marche.horodatages()
+        depart = int(np.searchsorted(axe, fold.test_debut_ms, side="left"))
+        fin = int(np.searchsorted(axe, fold.test_fin_ms, side="left"))
+        if fin - depart < 2:
+            raise ValueError(
+                f"fenetre de test du fold {fold.index} trop courte : {fin - depart} pas")
+        ctx["indice"] = depart
         try:
-            cloturer_fold(ctx, ctx["indice"])
+            for indice in range(depart, fin):
+                ctx["indice"] = indice
+                avancer_un_pas(ctx, indice, fin)
         finally:
-            # Imbrique : une cloture qui leve ne doit pas emporter la piste
-            # d'audit du fold, qui est ce qu'on veut lire apres un incident.
-            ctx["journal"].flush()
-    verifier_plafond(ctx["chemin_journal"], ctx["plafond_journal_octets"])
-    ctx["ledger"].reconcile(marks={})
-    return ResultatFold(
-        rendement=(ctx["ledger"].cash() - CAPITAL_BASE) / CAPITAL_BASE,
-        rendement_sur_notionnel=rendement_sur_notionnel(ctx["ledger"]),
-    )
+            # Meme sur interruption : une position orpheline bloquerait la
+            # reconciliation et reproduirait le defaut du systeme precedent. La
+            # cloture se fait a la barre REELLEMENT atteinte : fermer a la
+            # derniere barre du test apres une interruption au milieu vaudrait
+            # remplir a un prix que le moteur n'a jamais vu.
+            try:
+                cloturer_fold(ctx, ctx["indice"])
+            finally:
+                # Imbrique : une cloture qui leve ne doit pas emporter la piste
+                # d'audit du fold, qui est ce qu'on veut lire apres un incident.
+                ctx["journal"].flush()
+        verifier_plafond(ctx["chemin_journal"], ctx["plafond_journal_octets"])
+        ctx["ledger"].reconcile(marks={})
+        return ResultatFold(
+            rendement=(ctx["ledger"].cash() - CAPITAL_BASE) / CAPITAL_BASE,
+            rendement_sur_notionnel=rendement_sur_notionnel(ctx["ledger"]),
+        )
+    finally:
+        # Les deux connexions sqlite sont rendues ICI, apres le verdict et apres
+        # le flush : rien n'est commite ni annule par la fermeture, la piste
+        # d'audit du fold est intacte. Le pilote de la passe supprime ensuite le
+        # repertoire du couple, et `rmtree` sur des bases encore ouvertes ne rend
+        # pas les blocs au systeme de fichiers.
+        ctx["journal"].close()
+        ctx["ledger"].close()
 
 
 def executer(

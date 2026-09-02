@@ -79,7 +79,13 @@ def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Var
     chemin_ledger = Path(racine_bases) / "ledger.sqlite"
     run_id = run_id_de(pseudo.index, variante, prefixe)
     rejeu = courbe_strategie(chemin_ledger, run_id, pseudo)
-    lignes = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT).raw_rows()
+    ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT)
+    try:
+        lignes = ledger.raw_rows()
+    finally:
+        # Ferme AVANT que le pilote ne supprime le repertoire du couple : `rmtree`
+        # sur une base encore ouverte ne rend pas ses blocs au systeme de fichiers.
+        ledger.close()
     equity, precedent, pnl_par_jour = rejeu.courbe.equity_par_jour, 1.0, {}
     for jour in sorted(equity):
         pnl_par_jour[jour] = equity[jour] - precedent

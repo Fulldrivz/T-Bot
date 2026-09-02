@@ -13,6 +13,7 @@ structurellement invivable a violer sur cette fixture.
 """
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from scripts.mesurer_signaux import (  # noqa: E402
     CODE_ABSTENTION,
     CODE_GAGNANT,
     CODE_GARDE,
+    CODE_PANNE,
     SPREAD_BPS_PASSE,
     agreger,
     executer_la_passe,
@@ -34,9 +36,10 @@ from scripts.mesurer_signaux import (  # noqa: E402
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation.campagne import Variante  # noqa: E402
-from tbot.validation.folds import JOUR_MS, Fold  # noqa: E402
+from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
 from tests.validation.test_campagne import preparer_marche  # noqa: E402
 
+RACINE = Path(__file__).resolve().parent.parent.parent
 HEURE_MS = 3_600_000
 TRAIN_JOURS = 62
 """Le plus court train que la geometrie gelee accepte : 60 j de seuils, 1 j de
@@ -59,6 +62,23 @@ def marche_et_fold(tmp_path, paires: int = 3) -> tuple:
     train_fin = TRAIN_JOURS * JOUR_MS
     fold = Fold(0, 0, train_fin, train_fin + JOUR_MS, train_fin + 31 * JOUR_MS)
     return tmp_path / "klines", fold, [f"P{k:02d}/USDT" for k in range(paires)]
+
+
+def marche_et_folds_glissants(tmp_path, paires: int = 3) -> tuple:
+    """DEUX folds reels produits par `decouper` lui-meme, trains chevauchants.
+
+    Calendrier comprime — train 62 j (le minimum de la geometrie gelee), test 1 j,
+    glissement 1 j, reserve 1 j — mais c'est la MEME fonction que la campagne
+    utilisera, avec le MEME chevauchement de trains que tout glissement inferieur
+    a la longueur du train produit. Le marche s'arrete au `train_fin` du DERNIER
+    fold : aucune fenetre de test reelle n'existe.
+    """
+    folds = decouper(0, 66 * JOUR_MS, max(v.horizon_ms for v in VARIANTES),
+                     train_jours=TRAIN_JOURS, test_jours=1, glissement_jours=1,
+                     reserve_jours=1)
+    assert len(folds) == 2, f"la fixture doit rendre 2 folds glissants, pas {len(folds)}"
+    preparer_marche(tmp_path, paires=paires, n_bougies=(TRAIN_JOURS + 1) * 1440)
+    return tmp_path / "klines", folds
 
 
 def test_le_pseudo_fold_vit_entierement_dans_le_train():
@@ -164,6 +184,10 @@ def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
     assert document["sha_git"] and len(document["sha_git"]) == 40
     assert document["ts_max_consomme"] == resultat["ts_max_consomme"]
     assert document["lignes"] == resultat["lignes"]
+    assert document["etancheite_par_fold"] == [
+        {"fold": 0, "ts_max": resultat["ts_max_consomme"],
+         "train_fin_ms": fold.train_fin_ms,
+         "marge_jours": (fold.train_fin_ms - resultat["ts_max_consomme"]) / JOUR_MS}]
     tableau = (sortie / "signaux_candidats.md").read_text()
     assert document["sha_git"] in tableau
     assert str(fold.train_fin_ms) in tableau
@@ -220,6 +244,61 @@ def test_un_fold_trop_court_arrete_la_passe_avant_toute_mesure(tmp_path):
         executer_la_passe(racine, [court], VARIANTES, tmp_path / "out")
 
 
+def test_deux_folds_glissants_reels_passent_la_garde_et_produisent_le_tableau(tmp_path):
+    """Le cas que `min(train_fin des folds)` tuait, et qui est POURTANT etanche.
+
+    Sous folds glissants, le train du fold k commence plus tard : le jeu de son
+    pseudo-fold depasse le `train_fin` du fold 0 des k = 1. Les trains se
+    chevauchent par construction du glissement, et c'est legitime — l'invariant
+    est que la mesure du fold k reste dans le train DU FOLD K. L'assertion
+    centrale est la seconde : elle prouve que ce test exerce reellement le cas
+    que l'ancienne garde globale rejetait, et non un cas trivialement etanche.
+    """
+    racine, folds = marche_et_folds_glissants(tmp_path)
+    resultat = executer_la_passe(racine, folds, VARIANTES, tmp_path / "out")
+
+    preuves = {p["fold"]: p for p in resultat["etancheite_par_fold"]}
+    assert sorted(preuves) == [f.index for f in folds]
+    for fold in folds:
+        assert preuves[fold.index]["train_fin_ms"] == fold.train_fin_ms
+        assert preuves[fold.index]["ts_max"] < fold.train_fin_ms
+    # Ce que l'ancienne garde globale refusait : le fold 1 consomme AU-DELA du
+    # train du fold 0, sans jamais sortir du sien.
+    assert preuves[1]["ts_max"] >= folds[0].train_fin_ms
+
+    assert {x["n_folds"] for x in resultat["lignes"]} == {2}      # l'agregation multi-fold
+    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    assert all(str(f.train_fin_ms) in tableau for f in folds)
+    document = json.loads((tmp_path / "out" / "signaux_candidats.json").read_text())
+    assert document["etancheite_par_fold"] == resultat["etancheite_par_fold"]
+
+
+def test_un_ts_hors_du_train_de_son_propre_fold_leve_en_nommant_le_fold(tmp_path, monkeypatch):
+    """L'invariant est PAR FOLD, dans les deux sens : un ts du fold 1 au-dela du
+    train du fold 0 est legitime, le meme ts au-dela du train DU FOLD 1 ne l'est
+    pas — et la garde nomme le fold fautif, pas un chiffre global anonyme."""
+    folds = [Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS),
+             Fold(1, 30 * JOUR_MS, 120 * JOUR_MS, 121 * JOUR_MS, 151 * JOUR_MS)]
+
+    def couples(ts_du_fold_1: int) -> dict:
+        return {(nom, VARIANTES[0].nom, k): {
+            "edges": [1.0], "pnl_par_jour": {k: 0.01}, "n_trades": 1,
+            "ts_max": 89 * JOUR_MS if k == 0 else ts_du_fold_1}
+            for nom in NOMS_SIGNAUX for k in (0, 1)}
+
+    monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
+                        lambda *_a, **_k: couples(119 * JOUR_MS))
+    resultat = executer_la_passe(racine_klines=tmp_path / "klines", folds=folds,
+                                 variantes=VARIANTES, racine_sortie=tmp_path / "sain")
+    assert resultat["ts_max_consomme"] == 119 * JOUR_MS > folds[0].train_fin_ms
+
+    monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
+                        lambda *_a, **_k: couples(120 * JOUR_MS))
+    with pytest.raises(ValueError, match="etancheite rompue au fold 1"):
+        executer_la_passe(tmp_path / "klines", folds, VARIANTES, tmp_path / "fuite")
+    assert not (tmp_path / "fuite" / "signaux_candidats.md").exists()
+
+
 def test_une_passe_rejouee_dans_le_meme_repertoire_de_bases_leve(tmp_path):
     """Les `run_id` de la passe sont stables : rejouer par-dessus AJOUTERAIT
     les trades de la seconde passe a ceux de la premiere (le defaut mesure au
@@ -251,7 +330,7 @@ def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch
         for nom in NOMS_SIGNAUX}
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
                         lambda *_a, **_k: fuite)
-    with pytest.raises(ValueError, match="etancheite"):
+    with pytest.raises(ValueError, match="etancheite rompue au fold 0"):
         executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out")
     assert not (tmp_path / "out" / "signaux_candidats.md").exists()
     assert not (tmp_path / "out" / "signaux_candidats.json").exists()
@@ -317,3 +396,66 @@ def test_la_cli_rend_deux_quand_une_garde_tombe(tmp_path, monkeypatch):
     # La grille gelee absente est la meme garde, levee plus tot.
     monkeypatch.undo()
     assert mesurer_signaux.main(_cli(tmp_path)) == CODE_GARDE
+
+
+PREAMBULE = (
+    "import sys\n"
+    f"sys.path.insert(0, {str(RACINE)!r})\n"
+    "from scripts import mesurer_signaux\n"
+    "from tbot.validation.journal_campagne import JournalSature\n"
+    'GRILLE = {"variantes": ['
+    '{"nom": "1h", "horizon_ms": 3600000, "tp_pct": 3.0, "sl_pct": 3.0},'
+    '{"nom": "12h", "horizon_ms": 43200000, "tp_pct": 8.0, "sl_pct": 8.0}]}\n'
+)
+"""Le prelude des lancements en SOUS-PROCESSUS. Le code de sortie est le seul
+canal que lit un appelant automatise, et `main()` appele en process ne le
+traverse pas : une exception qui echappe a ses clauses sortirait alors par
+`pytest`, pas par l'interpreteur. Seul un vrai processus mesure le vrai code."""
+
+
+def _code_de_sortie(tmp_path, corps: str, grille: str = "") -> int:
+    """Lance `mesurer_signaux.main()` dans un interpreteur NEUF et rend son code."""
+    argv = ["--klines", str(tmp_path / "klines"), "--sortie", str(tmp_path / "out"),
+            "--grille", grille or str(tmp_path / "absente.json"),
+            "--debut-ms", "0", "--fin-ms", str(400 * JOUR_MS)]
+    script = tmp_path / "lancement.py"
+    script.write_text(f"{PREAMBULE}{corps}\nraise SystemExit(mesurer_signaux.main({argv!r}))\n")
+    return subprocess.run([sys.executable, str(script)], capture_output=True,
+                          text=True, cwd=str(RACINE)).returncode
+
+
+GAGNANT_FACTICE = ('mesurer_signaux.charger_grille = lambda _c: GRILLE\n'
+                   'mesurer_signaux.executer_la_passe = lambda *a, **k: '
+                   '{"gagnant": {"signal": "saisonnalite", "variante": "1h"}}')
+ABSTENTION_FACTICE = ('mesurer_signaux.charger_grille = lambda _c: GRILLE\n'
+                      'mesurer_signaux.executer_la_passe = lambda *a, **k: {"gagnant": None}')
+PANNE_DU_MOTEUR = (
+    'mesurer_signaux.charger_grille = lambda _c: GRILLE\n'
+    'def _panne(*a, **k):\n'
+    '    raise JournalSature("journal sature : le moteur partage s\'est arrete")\n'
+    'mesurer_signaux.executer_la_passe = _panne')
+
+
+def test_le_code_de_sortie_zero_dit_un_gagnant(tmp_path):
+    assert _code_de_sortie(tmp_path, GAGNANT_FACTICE) == CODE_GAGNANT
+
+
+def test_le_code_de_sortie_un_dit_une_abstention(tmp_path):
+    assert _code_de_sortie(tmp_path, ABSTENTION_FACTICE) == CODE_ABSTENTION
+
+
+def test_le_code_de_sortie_deux_dit_une_garde(tmp_path):
+    """Bout-en-bout reel, sans aucun monkeypatch : la grille gelee est absente."""
+    assert _code_de_sortie(tmp_path, "") == CODE_GARDE
+
+
+def test_une_panne_du_moteur_sort_en_trois_jamais_en_abstention(tmp_path):
+    """`JournalSature`, `ReconciliationError`, sqlite, `MemoryError` : le moteur
+    partage leve autre chose qu'un `ValueError`, et sans le code 3 ces pannes
+    sortaient en 1 par la voie par defaut de l'interpreteur — donc exactement
+    comme une ABSTENTION. C'est la confusion 1/3 que `lancer_campagne` a deja
+    fermee ; un appelant automatise lirait « aucun signal ne passe le critere »
+    la ou rien n'a ete mesure."""
+    code = _code_de_sortie(tmp_path, PANNE_DU_MOTEUR)
+    assert code == CODE_PANNE
+    assert code != CODE_ABSTENTION

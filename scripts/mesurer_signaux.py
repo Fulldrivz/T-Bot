@@ -17,6 +17,7 @@ import argparse
 import json
 import statistics
 import sys
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -46,12 +47,14 @@ TRADES_MINIMUM_MEDIAN = 30
 CONCENTRATION_MAX = 0.20
 
 PREFIXE_PASSE = "passe-"
-"""Entre dans le `run_id` : la passe et une campagne peuvent partager un
-repertoire de bases sans que l'une relise les trades de l'autre."""
+"""Entre dans le `run_id` : passe et campagne partagent un repertoire de bases
+sans que l'une relise les trades de l'autre."""
 
-CODE_GAGNANT, CODE_ABSTENTION, CODE_GARDE = 0, 1, 2
-"""Trois issues distinctes. L'abstention (1) est un RESULTAT — elle laisse le
-cran d'alpha au registre ; la garde (2) dit qu'aucune mesure n'a eu lieu."""
+CODE_GAGNANT, CODE_ABSTENTION, CODE_GARDE, CODE_PANNE = 0, 1, 2, 3
+"""Quatre issues, distinctes par construction — la convention de `lancer_campagne`.
+L'abstention (1) est un RESULTAT, elle laisse le cran d'alpha au registre ; la garde (2)
+dit qu'une regle a refuse ; la panne (3) dit que le moteur s'est arrete sans mesurer.
+Confondre 1 et 3 ferait relire un crash comme « aucun signal ne passe le critere »."""
 
 
 def pseudo_fold(fold: Fold) -> Fold:
@@ -67,10 +70,10 @@ def pseudo_fold(fold: Fold) -> Fold:
     duree_ms = fold.train_fin_ms - fold.train_debut_ms
     if duree_ms < minimum_ms:
         raise ValueError(
-            f"train de {duree_ms / JOUR_MS:.4f} j au fold {fold.index} : la geometrie de la "
-            f"passe ({SEUILS_JOURS} j de seuils, {PURGE_JOURS} j de purge, 1 j de jeu au "
-            f"moins) en exige {minimum_ms // JOUR_MS}, et raccourcir la fenetre de seuils "
-            "reviendrait a choisir la geometrie apres avoir vu les donnees"
+            f"train de {duree_ms} ms ({duree_ms / JOUR_MS} j) au fold {fold.index} : la "
+            f"geometrie ({SEUILS_JOURS} j de seuils, {PURGE_JOURS} j de purge, 1 j de jeu "
+            f"au moins) en exige {minimum_ms // JOUR_MS}, et raccourcir la fenetre de "
+            "seuils reviendrait a choisir la geometrie apres avoir vu les donnees"
         )
     return Fold(
         fold.index,
@@ -84,11 +87,10 @@ def pseudo_fold(fold: Fold) -> Fold:
 def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Variante) -> dict:
     """Ce qu'un couple (signal, variante, fold) a produit, lu du LEDGER seul.
 
-    Aucun PnL n'est recalcule ici : `courbe_strategie` est la meme lecture que
-    celle dont la campagne tire ses excedents. Deux chiffres divergents sur le
-    meme ledger, c'est le defaut du legacy (quatre sommes de PnL discordantes).
-    `ts_max` vaut None quand le couple n'a rien trade — une absence, jamais un
-    zero qui se comparerait ensuite a la frontiere du train.
+    Aucun PnL n'est recalcule ici : `courbe_strategie` est la meme lecture que celle
+    dont la campagne tire ses excedents — deux chiffres divergents sur le meme ledger,
+    c'est le defaut du legacy. `ts_max` vaut None quand le couple n'a rien trade : une
+    absence, jamais un zero qui se comparerait a la frontiere du train.
     """
     chemin_ledger = Path(racine_bases) / "ledger.sqlite"
     run_id = run_id_de(pseudo.index, variante, prefixe)
@@ -109,13 +111,12 @@ def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Var
 def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
     """Une ligne par (signal, variante), tous folds confondus.
 
-    L'edge est la moyenne de TOUS les edges concatenes : la ponderation par
-    trade est acquise par construction, la ou une moyenne de moyennes par fold
-    donnerait le meme poids a un fold de 3 trades qu'a un fold de 300. La
-    concentration porte sur les jours de TOUS les folds, en LISTE et non en
-    dictionnaire fusionne : deux folds peuvent porter la meme cle de jour.
-    Une ligne sans trade n'a pas d'edge — `None`, jamais 0.0, qui se lirait
-    comme une mesure et se comparerait a la barre.
+    L'edge est la moyenne de TOUS les edges concatenes : la ponderation par trade
+    est acquise par construction, la ou une moyenne de moyennes par fold donnerait
+    le meme poids a un fold de 3 trades qu'a un fold de 300. La concentration porte
+    sur les jours de TOUS les folds, en LISTE et non en dictionnaire fusionne : deux
+    folds peuvent porter la meme cle de jour. Une ligne sans trade n'a pas d'edge —
+    `None`, jamais 0.0, qui se lirait comme une mesure et se comparerait a la barre.
     """
     groupes: dict[tuple[str, str], list[dict]] = {}
     # Tri par la CLE seule : c'est l'ordre de concatenation des edges, donc
@@ -200,6 +201,33 @@ def _mesurer_les_signaux(
     return par_couple
 
 
+def etancheite_par_fold(par_couple: dict[tuple, dict], folds: list[Fold]) -> list[dict]:
+    """La preuve d'etancheite, FOLD PAR FOLD — parce que l'invariant est par fold.
+
+    Un `min(train_fin)` global serait FAUX sous folds glissants : le train du fold k
+    commence 30k jours plus tard, donc le jeu de son pseudo-fold (jours 61 a 90 de SON
+    train) depasse le `train_fin` du fold 0 des k = 1, et la garde tuait la passe reelle
+    alors qu'aucune mesure ne fuyait. Les trains de folds differents se chevauchent par
+    construction du glissement, et c'est legitime ; ce qui ne l'est pas, c'est qu'une
+    mesure sorte du train de SON PROPRE fold. Leve en nommant le fold fautif.
+    """
+    frontieres = {f.index: f.train_fin_ms for f in folds}
+    preuves = []
+    for index in sorted(frontieres):
+        frontiere = frontieres[index]
+        ts_max = max((m["ts_max"] for (_s, _v, k), m in par_couple.items()
+                      if k == index and m["ts_max"] is not None), default=None)
+        if ts_max is not None and ts_max >= frontiere:
+            raise ValueError(
+                f"etancheite rompue au fold {index} : dernier horodatage consomme {ts_max} "
+                f">= {frontiere}, la frontiere de SON train — la passe aurait vu ce que la "
+                "campagne doit juger sur ce fold")
+        preuves.append({
+            "fold": index, "ts_max": ts_max, "train_fin_ms": frontiere,
+            "marge_jours": None if ts_max is None else (frontiere - ts_max) / JOUR_MS})
+    return preuves
+
+
 def executer_la_passe(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante], racine_sortie: Path,
 ) -> dict:
@@ -223,24 +251,20 @@ def executer_la_passe(
     if (bases / "ledger.sqlite").exists():
         raise ValueError(
             f"{bases} porte deja un ledger : les `run_id` de la passe sont stables, et "
-            "rejouer dans le meme repertoire ajouterait les trades de cette passe a ceux de "
-            "la precedente sous le meme identifiant (n_trades gonfle, mediane faussee). "
-            "Effacer ou deplacer ce repertoire est un geste explicite, pas un effet de bord")
+            "rejouer la-dedans ajouterait ces trades a ceux de la passe precedente sous le "
+            "meme identifiant (n_trades gonfle, mediane faussee). Effacer ce repertoire est "
+            "un geste explicite, pas un effet de bord")
     par_couple = _mesurer_les_signaux(racine_klines, folds, variantes, bases)
     lignes = agreger(par_couple)
     absents = set(NOMS_SIGNAUX) - {x["signal"] for x in lignes}
     if absents:
         raise ValueError(f"signaux absents du tableau : {sorted(absents)} — les quatre sont "
                          "rendus, le controle miroir n'est pas optionnel")
-    ts_max = max((m["ts_max"] for m in par_couple.values() if m["ts_max"] is not None),
-                 default=None)
-    frontiere = min(f.train_fin_ms for f in folds)
-    if ts_max is not None and ts_max >= frontiere:
-        raise ValueError(
-            f"etancheite rompue : dernier horodatage consomme {ts_max} >= {frontiere}, la "
-            "frontiere du premier train. La passe aurait vu ce que la campagne doit juger")
-    resultat = {"lignes": lignes, "gagnant": gagnant(lignes), "ts_max_consomme": ts_max}
-    _ecrire(resultat, frontiere, len(folds), racine_sortie)
+    preuves = etancheite_par_fold(par_couple, folds)
+    ts_max = max((p["ts_max"] for p in preuves if p["ts_max"] is not None), default=None)
+    resultat = {"lignes": lignes, "gagnant": gagnant(lignes), "ts_max_consomme": ts_max,
+                "etancheite_par_fold": preuves}
+    _ecrire(resultat, racine_sortie)
     return resultat
 
 
@@ -257,6 +281,11 @@ def _lignes_du_tableau(lignes: list[dict]) -> list[str]:
         f"| {x['n_trades_total']} | {x['n_folds']} |"
         for x in lignes
     ]
+
+
+def _preuves_du_tableau(preuves: list[dict]) -> list[str]:
+    return [f"| {p['fold']} | {_en_texte(p['ts_max'])} | {p['train_fin_ms']} "
+            f"| {_en_texte(p['marge_jours'])} |" for p in preuves]
 
 
 def _verdict_en_texte(vainqueur: dict | None, lignes: list[dict]) -> list[str]:
@@ -282,14 +311,13 @@ def _verdict_en_texte(vainqueur: dict | None, lignes: list[dict]) -> list[str]:
             "Aucune campagne n'est lancee : le cran d'alpha reste au registre."]
 
 
-def _rendre_tableau(resultat: dict, frontiere: int, n_folds: int, sha: str) -> str:
+def _rendre_tableau(resultat: dict, sha: str) -> str:
     """Le format de `grille_candidate.md` : en-tete, geometrie, preuve
     d'etancheite, tableau brut, verdict. Aucun chiffre n'y est arrondi — la
     seule difference assumee avec `grille_candidate.md`, qui affiche a 4
     decimales : ici, quatre decimales suffisent a masquer le franchissement de
     la barre de 0,5 %/trade dont depend le lancement de la campagne 1."""
-    ts_max = resultat["ts_max_consomme"]
-    marge = "—" if ts_max is None else repr((frontiere - ts_max) / JOUR_MS)
+    preuves = resultat["etancheite_par_fold"]
     return "\n".join([
         "# Signaux candidats — la passe qui departage, train-only", "",
         f"Geometrie, gelee avant la mesure : pour chaque fold reel, un pseudo-fold "
@@ -297,13 +325,14 @@ def _rendre_tableau(resultat: dict, frontiere: int, n_folds: int, sha: str) -> s
         f"{PURGE_JOURS} j, jeu sur train[{SEUILS_JOURS + PURGE_JOURS} j; fin du train). "
         f"Univers : `paires_du_fold` du pseudo-train. Record d'indice : "
         f"{FENETRE_RECORD_PASSE_JOURS} jours. Cout aller-retour = 0.27 % "
-        f"(spread_bps = {SPREAD_BPS_PASSE}). Folds reels : {n_folds}.", "",
-        "## Preuve d'etancheite — dernier horodatage consomme vs frontiere du train", "",
-        "| Grandeur | Valeur |", "|---|---|",
-        f"| ts max consomme (sortie de trade) | {_en_texte(ts_max)} |",
-        f"| min(train_fin) des folds reels | {frontiere} |",
-        f"| marge (jours) | {marge} |",
-        f"| SHA git | {sha} |", "",
+        f"(spread_bps = {SPREAD_BPS_PASSE}). Folds reels : {len(preuves)}.", "",
+        "## Preuve d'etancheite — PAR FOLD : dernier ts consomme vs frontiere de SON train", "",
+        "Les trains de folds glissants se chevauchent : l'invariant est que la mesure d'un "
+        "fold reste dans le train de CE fold, jamais qu'elle reste avant le premier.", "",
+        "| Fold reel | ts max consomme (sortie de trade) | train_fin du fold | marge (jours) |",
+        "|---|---|---|---|", *_preuves_du_tableau(preuves), "",
+        f"ts max consomme, tous folds confondus : "
+        f"{_en_texte(resultat['ts_max_consomme'])} — SHA git : {sha}", "",
         "## Critere de lancement, gele AVANT toute mesure", "",
         f"edge >= {EDGE_MINIMAL_PCT} %/trade ET mediane >= {TRADES_MINIMUM_MEDIAN} "
         f"trades/fold ET concentration <= {CONCENTRATION_MAX}.", "",
@@ -315,14 +344,13 @@ def _rendre_tableau(resultat: dict, frontiere: int, n_folds: int, sha: str) -> s
     ])
 
 
-def _ecrire(resultat: dict, frontiere: int, n_folds: int, racine_sortie: Path) -> None:
+def _ecrire(resultat: dict, racine_sortie: Path) -> None:
     """Le tableau humain et les donnees brutes, memes chiffres, sans arrondi."""
     sha = sha_git_courant()
     racine_sortie.mkdir(parents=True, exist_ok=True)
-    (racine_sortie / "signaux_candidats.md").write_text(
-        _rendre_tableau(resultat, frontiere, n_folds, sha))
+    (racine_sortie / "signaux_candidats.md").write_text(_rendre_tableau(resultat, sha))
     (racine_sortie / "signaux_candidats.json").write_text(json.dumps({
-        **resultat, "sha_git": sha, "frontiere_train_fin_ms": frontiere, "n_folds": n_folds,
+        **resultat, "sha_git": sha, "n_folds": len(resultat["etancheite_par_fold"]),
         "geometrie": {"seuils_jours": SEUILS_JOURS, "purge_jours": PURGE_JOURS,
                       "fenetre_record_jours": FENETRE_RECORD_PASSE_JOURS,
                       "spread_bps": SPREAD_BPS_PASSE},
@@ -351,6 +379,14 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, KeyError, FileNotFoundError) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)
         return CODE_GARDE
+    except Exception:
+        # PANNE TECHNIQUE, code 3. Le moteur partage leve autre chose qu'un ValueError —
+        # `JournalSature`, `ReconciliationError`, sqlite3, MemoryError — et sans ce code
+        # elles sortaient en 1 par la voie par defaut de l'interpreteur, donc exactement
+        # comme une ABSTENTION. Rien n'est avale : la trace complete part sur stderr.
+        print("PANNE TECHNIQUE — aucune mesure n'a ete produite :", file=sys.stderr)
+        traceback.print_exc()
+        return CODE_PANNE
     if resultat["gagnant"] is None:
         print("ABSTENTION : aucun signal ne passe les trois criteres geles.", file=sys.stderr)
         return CODE_ABSTENTION

@@ -14,7 +14,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tbot.data.colonnes import MarcheAligne, PaireColonnes  # noqa: E402
+from tbot.data.colonnes import (  # noqa: E402
+    MarcheAligne,
+    PaireColonnes,
+    charger,
+    fenetre,
+)
 from tbot.strategie.gabarit import StrategieSignal  # noqa: E402
 from tbot.strategie.indice import construire_indice  # noqa: E402
 from tbot.strategie.seuils import heures_favorables, seuil_spike  # noqa: E402
@@ -38,6 +43,42 @@ FabriqueDeVariante = Callable[[Variante], StrategiePortefeuille]
 """Ce qu'attend `campagne.executer` : une strategie NEUVE par variante."""
 
 SIGNAUX_D_INDICE = {"creux_de_marche": CreuxDeMarche, "sommet_de_marche": SommetDeMarche}
+
+MOTIF_NON_MESURABLE = "il en faut au moins"
+"""La signature d'un seuil NON MESURABLE, telle que `seuils.py` la leve. Elle seule vaut
+exclusion : tout autre `ValueError` — colonnes desalignees, fenetre inversee — est un bug,
+et un bug relu « paire ecartee » disparaitrait dans une note de bas de tableau."""
+
+
+def univers_mesurable(
+    racine_klines: Path, pseudo: Fold, paires: list[str],
+) -> tuple[list[str], list[dict]]:
+    """L'univers du pseudo-fold, prive des paires dont le seuil n'est pas mesurable.
+
+    Une paire cotee depuis peu n'a pas les 1000 rendements 30 min qu'exige un p01 honnete
+    sur la fenetre de seuils (mesure reelle : `BERA/USDT`, 722). Elle est ECARTEE du
+    pseudo-fold ENTIER — pour les quatre signaux, qui competitionnent sur le MEME univers
+    ou la comparaison ment. C'est le precedent du harnais : une volatilite non mesurable
+    ecarte la paire, elle ne la classe pas plate. L'exclusion est DISCLOSEE au tableau,
+    jamais silencieuse. Rend (retenues, ecartees).
+    """
+    retenues: list[str] = []
+    ecartees: list[dict] = []
+    for pair in paires:
+        # Les colonnes de la SEULE fenetre de seuils, paire par paire : un
+        # `MarcheAligne` refuserait une vue sur une paire qui ne cote pas au
+        # dernier pas — c'est-a-dire precisement celles qu'on vient chercher.
+        colonnes = fenetre(charger(racine_klines, pair),
+                           pseudo.train_debut_ms, pseudo.train_fin_ms)
+        try:
+            seuil_spike(colonnes, pseudo.train_debut_ms, pseudo.train_fin_ms)
+        except ValueError as motif:
+            if MOTIF_NON_MESURABLE not in str(motif):
+                raise            # un bug reste un bug : il ne devient pas une exclusion
+            ecartees.append({"paire": pair, "raison": str(motif)})
+            continue
+        retenues.append(pair)
+    return retenues, ecartees
 
 
 def _vues_completes(marche: MarcheAligne, paires: list[str]) -> dict[str, PaireColonnes]:

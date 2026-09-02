@@ -22,7 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from scripts import mesurer_signaux  # noqa: E402
+from scripts import armement_signaux, mesurer_signaux  # noqa: E402
 from scripts.mesurer_signaux import (  # noqa: E402
     CODE_ABSTENTION,
     CODE_GAGNANT,
@@ -34,11 +34,14 @@ from scripts.mesurer_signaux import (  # noqa: E402
     gagnant,
     pseudo_fold,
 )
+from tbot.core.types import Candle  # noqa: E402
+from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation.campagne import Variante  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
-from tests.validation.test_campagne import preparer_marche  # noqa: E402
+from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
+from tests.validation.test_campagne import bougies_de_marche, preparer_marche  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent.parent
 HEURE_MS = 3_600_000
@@ -80,6 +83,15 @@ def marche_et_folds_glissants(tmp_path, paires: int = 3) -> tuple:
     assert len(folds) == 2, f"la fixture doit rendre 2 folds glissants, pas {len(folds)}"
     preparer_marche(tmp_path, paires=paires, n_bougies=(TRAIN_JOURS + 1) * 1440)
     return tmp_path / "klines", folds
+
+
+def ajouter_paire(racine: Path, pair: str, debut_ms: int, minutes: int, graine: int) -> None:
+    """Une paire cotee depuis PEU : ses bougies commencent tard dans la fenetre de
+    seuils, donc `seuil_spike` n'a pas ses 1000 rendements 30 min. C'est le cas reel
+    qui a tue la passe au premier contact (`BERA/USDT` : 722 < 1000)."""
+    KlineStore(Path(racine)).ecrire(pair, [
+        Candle(debut_ms + b.open_time_ms, b.open, b.high, b.low, b.close, b.volume)
+        for b in bougies_de_marche(minutes, graine)])
 
 
 def test_le_pseudo_fold_vit_entierement_dans_le_train():
@@ -245,6 +257,15 @@ def test_un_fold_trop_court_arrete_la_passe_avant_toute_mesure(tmp_path):
         executer_la_passe(racine, [court], VARIANTES, tmp_path / "out")
 
 
+def univers_simule(monkeypatch, folds: list[Fold]) -> None:
+    """Court-circuite le pre-filtre pour les tests qui SIMULENT des mesures : ils
+    n'ont pas de marche, et c'est la garde d'aval qu'ils exercent."""
+    monkeypatch.setattr(
+        mesurer_signaux, "_univers_par_fold",
+        lambda *_a, **_k: ({f.index: ["P00/USDT"] for f in folds},
+                           [{"fold": f.index, "ecartees": []} for f in folds]))
+
+
 def test_deux_folds_glissants_reels_passent_la_garde_et_produisent_le_tableau(tmp_path):
     """Le cas que `min(train_fin des folds)` tuait, et qui est POURTANT etanche.
 
@@ -280,6 +301,7 @@ def test_un_ts_hors_du_train_de_son_propre_fold_leve_en_nommant_le_fold(tmp_path
     pas — et la garde nomme le fold fautif, pas un chiffre global anonyme."""
     folds = [Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS),
              Fold(1, 30 * JOUR_MS, 120 * JOUR_MS, 121 * JOUR_MS, 151 * JOUR_MS)]
+    univers_simule(monkeypatch, folds)
 
     def couples(ts_du_fold_1: int) -> dict:
         return {(nom, VARIANTES[0].nom, k): {
@@ -335,8 +357,9 @@ def test_les_metriques_extraites_valent_celles_des_bases_conservees(tmp_path, mo
     et relire les bases conservees rend le meme dictionnaire, `ts_max` compris."""
     racine, fold, _paires = marche_et_fold(tmp_path)
     monkeypatch.setattr(mesurer_signaux, "shutil", _BasesArchivees(tmp_path / "archive"))
+    univers, _ecartees = mesurer_signaux._univers_par_fold(racine, [fold])
     par_couple = mesurer_signaux._mesurer_les_signaux(racine, [fold], VARIANTES,
-                                                      tmp_path / "bases")
+                                                      tmp_path / "bases", univers)
     pseudo = pseudo_fold(fold)
     assert list((tmp_path / "bases").iterdir()) == []
     assert any(m["n_trades"] > 0 for m in par_couple.values()), "l'egalite porterait sur du vide"
@@ -381,6 +404,7 @@ def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch
         "edges": [1.0], "pnl_par_jour": {0: 0.01}, "n_trades": 1,
         "ts_max": fold.train_fin_ms if nom == NOMS_SIGNAUX[0] else None}
         for nom in NOMS_SIGNAUX}
+    univers_simule(monkeypatch, [fold])
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
                         lambda *_a, **_k: fuite)
     with pytest.raises(ValueError, match="etancheite rompue au fold 0"):
@@ -395,9 +419,79 @@ def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
     fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
     partiel = {(NOMS_SIGNAUX[0], VARIANTES[0].nom, 0): {
         "edges": [1.0], "pnl_par_jour": {0: 0.01}, "n_trades": 1, "ts_max": 1}}
+    univers_simule(monkeypatch, [fold])
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux", lambda *_a, **_k: partiel)
     with pytest.raises(ValueError, match="absents"):
         executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out")
+
+
+def test_une_paire_non_mesurable_est_ecartee_du_pseudo_fold_entier(tmp_path):
+    """Une paire trop jeune pour la fenetre de seuils ne tue plus la passe : elle
+    est ECARTEE des quatre signaux — le meme univers pour tous, ou la comparaison
+    ment — et l'exclusion est DISCLOSEE, chiffree, dans le .md comme dans le .json.
+    """
+    racine, fold, paires = marche_et_fold(tmp_path)
+    ajouter_paire(racine, "JEUNE/USDT", 59 * JOUR_MS, minutes=900, graine=99)
+    pseudo = pseudo_fold(fold)
+    assert "JEUNE/USDT" in paires_du_fold(racine, pseudo), "le pre-filtre ne mordrait pas"
+
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    exclusions = resultat["paires_ecartees_par_fold"]
+    assert [x["fold"] for x in exclusions] == [pseudo.index]
+    ecartees = exclusions[0]["ecartees"]
+    assert [x["paire"] for x in ecartees] == ["JEUNE/USDT"]
+    assert "870" in ecartees[0]["raison"] and "1000" in ecartees[0]["raison"]
+
+    # Les 4 signaux ont bien tourne, sur l'univers REDUIT et sur lui seul.
+    assert {x["signal"] for x in resultat["lignes"]} == set(NOMS_SIGNAUX)
+    univers, _ = mesurer_signaux._univers_par_fold(racine, [fold])
+    attendu = [p for p in paires_du_fold(racine, pseudo) if p != "JEUNE/USDT"]
+    assert univers[pseudo.index] == attendu       # l'ordre par volume est PRESERVE
+    assert set(attendu) == set(paires)            # et rien d'autre n'a ete retire
+
+    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    assert "JEUNE/USDT" in tableau and ecartees[0]["raison"] in tableau
+    document = json.loads((tmp_path / "out" / "signaux_candidats.json").read_text())
+    assert document["paires_ecartees_par_fold"] == exclusions
+
+
+def test_aucune_ecartee_se_dit_explicitement(tmp_path):
+    """Zero exclusion se lit « aucune » : une absence de ligne ne se distingue
+    pas d'une section qu'on aurait oublie d'ecrire."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    assert resultat["paires_ecartees_par_fold"] == [{"fold": 0, "ecartees": []}]
+    assert "- fold 0 : aucune" in (tmp_path / "out" / "signaux_candidats.md").read_text()
+
+
+def test_un_univers_entierement_non_mesurable_arrete_la_passe(tmp_path):
+    """Garde legitime, code 2 : un fold dont AUCUNE paire ne porte de seuil
+    mesurable ne departage rien, et la passe le dit en nommant le fold plutot
+    que de juger les quatre signaux sur un univers vide."""
+    racine = tmp_path / "klines"
+    for k in range(3):
+        ajouter_paire(racine, f"J{k:02d}/USDT", 59 * JOUR_MS, minutes=900, graine=k + 1)
+    fold = Fold(0, 0, TRAIN_JOURS * JOUR_MS, TRAIN_JOURS * JOUR_MS + JOUR_MS,
+                TRAIN_JOURS * JOUR_MS + 31 * JOUR_MS)
+    with pytest.raises(ValueError, match="univers vide au fold 0"):
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    assert not (tmp_path / "out" / "signaux_candidats.md").exists()
+
+
+def test_un_bug_de_seuil_n_est_jamais_converti_en_exclusion(tmp_path, monkeypatch):
+    """SEULE la non-mesurabilite declaree ecarte une paire. Un desalignement de
+    colonnes ou une fenetre inversee sont des BUGS : les relire « paire ecartee »
+    les ferait disparaitre dans une note de bas de tableau, univers ampute et
+    tableau produit quand meme."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+
+    def seuil_qui_bugue(*_a, **_k):
+        raise ValueError("colonnes desalignees pour 'P00/USDT' : 3 tableaux de tailles 5/7/5")
+
+    monkeypatch.setattr(armement_signaux, "seuil_spike", seuil_qui_bugue)
+    with pytest.raises(ValueError, match="desalignees"):
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    assert not (tmp_path / "out" / "signaux_candidats.md").exists()
 
 
 def _grille_factice() -> dict:

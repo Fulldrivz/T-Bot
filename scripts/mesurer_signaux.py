@@ -37,7 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.armement_signaux import fabrique_du_fold  # noqa: E402
+from scripts.armement_signaux import fabrique_du_fold, univers_mesurable  # noqa: E402
 from scripts.excedents_campagne import courbe_strategie  # noqa: E402
 from scripts.lancer_campagne import charger_grille, variantes_de_grille  # noqa: E402
 from scripts.rapport_signaux import ecrire  # noqa: E402
@@ -201,23 +201,48 @@ def gagnant(lignes: list[dict]) -> dict | None:
     return sorted(admissibles, key=lambda x: (-x["edge_net_par_trade"], x["signal"]))[0]
 
 
+def _univers_par_fold(
+    racine_klines: Path, folds: list[Fold],
+) -> tuple[dict[int, list[str]], list[dict]]:
+    """Un univers filtre par pseudo-fold, et la disclosure qui l'accompagne.
+
+    Un univers VIDE apres filtrage arrete la passe en nommant le fold : il ne porte
+    aucun seuil mesurable, et le taire ferait juger les quatre signaux sur rien.
+    """
+    univers: dict[int, list[str]] = {}
+    exclusions: list[dict] = []
+    for fold in folds:
+        pseudo = pseudo_fold(fold)
+        retenues, ecartees = univers_mesurable(
+            racine_klines, pseudo, paires_du_fold(racine_klines, pseudo))
+        if not retenues:
+            raise ValueError(
+                f"univers vide au fold {fold.index} apres le filtre de mesurabilite : "
+                f"{len(ecartees)} paire(s) ecartee(s), aucune ne porte de seuil mesurable "
+                "sur sa fenetre de seuils")
+        univers[pseudo.index] = retenues
+        exclusions.append({"fold": pseudo.index, "ecartees": ecartees})
+    return univers, exclusions
+
+
 def _mesurer_les_signaux(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante], racine_bases: Path,
+    univers_par_fold: dict[int, list[str]],
 ) -> dict[tuple, dict]:
     """Les 4 signaux x variantes x folds, un couple (fold, signal) a la fois.
 
     Chaque couple recoit un repertoire de bases NEUF et le rend AUSSITOT : ses
     metriques extraites, le repertoire est supprime avant le couple suivant. Le
     pic disque vaut un seul couple au lieu des ~172 Go que la passe accumulait
-    (doctrine de retention : docstring du module). L'univers du pseudo-fold est
-    arrete AVANT l'armement et servi aux deux : l'indice et les seuils se
-    mesurent sur les paires que le moteur tradera.
+    (doctrine de retention : docstring du module). L'univers arrive DEJA filtre
+    de ses paires non mesurables et sert aux quatre signaux comme au moteur :
+    l'indice et les seuils se mesurent sur les paires que le moteur tradera.
     """
     horizons = frozenset(v.horizon_ms for v in variantes)
     par_couple: dict[tuple, dict] = {}
     for fold in folds:
         pseudo = pseudo_fold(fold)
-        univers = paires_du_fold(racine_klines, pseudo)
+        univers = univers_par_fold[pseudo.index]
         for nom in NOMS_SIGNAUX:
             prefixe, bases = f"{PREFIXE_PASSE}{nom}", racine_bases / f"fold{pseudo.index}-{nom}"
             if bases.exists():
@@ -282,7 +307,9 @@ def executer_la_passe(
         raise ValueError(f"index de fold repete dans {indices} : le `run_id` ne porte que "
                          "l'index, deux folds homonymes partageraient leur ledger")
     racine_sortie = Path(racine_sortie)
-    par_couple = _mesurer_les_signaux(racine_klines, folds, variantes, racine_sortie / "bases")
+    univers, exclusions = _univers_par_fold(racine_klines, folds)
+    par_couple = _mesurer_les_signaux(racine_klines, folds, variantes,
+                                      racine_sortie / "bases", univers)
     lignes = agreger(par_couple)
     absents = set(NOMS_SIGNAUX) - {x["signal"] for x in lignes}
     if absents:
@@ -291,7 +318,7 @@ def executer_la_passe(
     preuves = etancheite_par_fold(par_couple, folds)
     ts_max = max((p["ts_max"] for p in preuves if p["ts_max"] is not None), default=None)
     resultat = {"lignes": lignes, "gagnant": gagnant(lignes), "ts_max_consomme": ts_max,
-                "etancheite_par_fold": preuves}
+                "etancheite_par_fold": preuves, "paires_ecartees_par_fold": exclusions}
     representants = {s: meilleur_couple(lignes, s) for s in sorted({x["signal"] for x in lignes})}
     ecrire(resultat, racine_sortie, GEOMETRIE, CRITERE, representants)
     return resultat

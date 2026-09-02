@@ -42,6 +42,22 @@ def _preuves_du_tableau(preuves: list[dict]) -> list[str]:
             f"| {en_texte(p['marge_jours'])} |" for p in preuves]
 
 
+def _exclusions_en_texte(exclusions: list[dict]) -> list[str]:
+    """Les paires ecartees du pseudo-fold, AVEC leur raison chiffree.
+
+    Une exclusion tue est une substitution silencieuse : le tableau porterait un
+    univers different de celui annonce, et personne ne pourrait le savoir. Zero
+    ecartee se dit « aucune », pas par une absence de ligne.
+    """
+    lignes = []
+    for entree in exclusions:
+        hors = entree["ecartees"]
+        lignes.append(f"- fold {entree['fold']} : "
+                      + (f"{len(hors)} paire(s) ecartee(s)" if hors else "aucune"))
+        lignes += [f"  - `{x['paire']}` — {x['raison']}" for x in hors]
+    return lignes
+
+
 def _chiffres(couple: dict) -> str:
     return (f"edge {en_texte(couple['edge_net_par_trade'])} %/trade, mediane "
             f"{en_texte(couple['mediane_trades_par_fold'])} trades/fold, concentration "
@@ -63,8 +79,9 @@ def _verdict_en_texte(vainqueur: dict | None, representants: dict[str, dict | No
             "Aucune campagne n'est lancee : le cran d'alpha reste au registre."]
 
 
-def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max, sha: str) -> list[str]:
-    """En-tete, geometrie et preuve d'etancheite PAR FOLD."""
+def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max, sha: str,
+            exclusions: list[dict]) -> list[str]:
+    """En-tete, geometrie, preuve d'etancheite PAR FOLD et paires ecartees."""
     seuils, purge = geometrie["seuils_jours"], geometrie["purge_jours"]
     return [
         "# Signaux candidats — la passe qui departage, train-only", "",
@@ -80,6 +97,11 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max, sha: st
         "| Fold reel | ts max consomme (sortie de trade) | train_fin du fold | marge (jours) |",
         "|---|---|---|---|", *_preuves_du_tableau(preuves), "",
         f"ts max consomme, tous folds confondus : {en_texte(ts_max)} — SHA git : {sha}", "",
+        "## Paires ecartees — seuil non mesurable sur la fenetre de seuils", "",
+        "Une paire dont le seuil ne se mesure pas est ECARTEE du pseudo-fold entier, pour "
+        "les QUATRE signaux : ils competitionnent sur le meme univers, ou la comparaison "
+        "ment. Exclusion disclosee, jamais substitution silencieuse.", "",
+        *_exclusions_en_texte(exclusions), "",
         "## Critere de lancement, gele AVANT toute mesure", "",
         f"edge >= {critere['edge_minimal_pct']} %/trade ET mediane >= "
         f"{critere['trades_minimum_median']} trades/fold ET concentration <= "
@@ -92,7 +114,7 @@ def rendre(resultat: dict, geometrie: dict, critere: dict,
     """Le document entier, dans le format de `grille_candidate.md`."""
     return "\n".join([
         *_entete(geometrie, critere, resultat["etancheite_par_fold"],
-                 resultat["ts_max_consomme"], sha),
+                 resultat["ts_max_consomme"], sha, resultat["paires_ecartees_par_fold"]),
         "## Tableau brut", "",
         "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
         "| Trades totaux | Folds |", "|---|---|---|---|---|---|---|",

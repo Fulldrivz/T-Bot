@@ -1,0 +1,229 @@
+"""Tests de l'armement : la fabrique fermee sur le fold, et le lanceur fold-par-fold.
+
+Aucune campagne reelle. Le marche synthetique, les folds, les variantes et la
+strategie factice viennent TELS QUELS de `tests/validation/test_campagne.py` :
+l'equivalence « boucle fold-par-fold == appel groupe » ne vaut que si elle se
+prouve sur la fixture du harnais lui-meme, jamais sur une fixture parallele
+ecrite pour l'occasion, qui pourrait etre complaisante.
+
+La fenetre de `folds_de_test` (600 minutes de train) ne suffit pas a armer les
+quatre signaux — `heures_favorables` exige 100 observations pour CHACUNE des 24
+heures UTC. Les tests de la fabrique se donnent donc un fold plus long sur le
+MEME marche synthetique ; seul le decoupage change.
+"""
+
+import dataclasses
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from scripts import lancer_campagne
+from scripts.armement_signaux import fabrique_du_fold
+from scripts.lancer_campagne import executer_fold_par_fold
+from tbot.data.colonnes import MarcheAligne, PaireColonnes
+from tbot.engine.barrieres import Barrieres
+from tbot.strategie.seuils import heures_favorables
+from tbot.strategie.signaux import NOMS_SIGNAUX
+from tbot.validation import campagne
+from tbot.validation.campagne import Variante
+from tbot.validation.folds import JOUR_MS, Fold
+from tbot.validation.marche_du_fold import marche_du_fold, paires_du_fold
+from tests.validation.test_campagne import (
+    StrategieToujours,
+    fabrique_conforme,
+    folds_de_test,
+    preparer_marche,
+    sequences_de_trades,
+    variantes_de_test,
+)
+
+MINUTE_MS = 60_000
+HEURE_MS = 3_600_000
+TRAIN_MINUTES = 4_000
+"""~66 h de train : de quoi peupler les 24 heures UTC (100 observations
+chacune, sinon `heures_favorables` leve) et depasser les 1 000 rendements
+30 min qu'exige `seuil_spike`."""
+EMBARGO_MINUTES = 60
+N_BOUGIES = 6_000
+VARIANTE = Variante("t", HEURE_MS, Barrieres(3.0, 3.0), 7.0)
+
+
+def marche_et_fold(tmp_path, paires: int = 4) -> tuple:
+    """Le marche synthetique de `test_campagne`, sur un fold assez long pour que
+    les QUATRE signaux soient armables. Rend (racine, fold, paires du fold)."""
+    preparer_marche(tmp_path, paires=paires, n_bougies=N_BOUGIES)
+    racine = tmp_path / "klines"
+    test_debut = (TRAIN_MINUTES + EMBARGO_MINUTES) * MINUTE_MS
+    fold = Fold(0, 0, TRAIN_MINUTES * MINUTE_MS, test_debut, N_BOUGIES * MINUTE_MS)
+    return racine, fold, paires_du_fold(racine, fold)
+
+
+@pytest.mark.parametrize("nom", NOMS_SIGNAUX)
+def test_la_fabrique_arme_chaque_variante_avec_ses_barrieres(tmp_path, nom):
+    """La fabrique rend une strategie portant LA variante qu'on lui donne : c'est
+    par elle que les barrieres et l'horizon geles lient la campagne."""
+    racine, fold, paires = marche_et_fold(tmp_path)
+    fabrique = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
+                                horizons_ms=frozenset({HEURE_MS}))
+    strategie = fabrique(VARIANTE)
+    assert strategie.variante is VARIANTE
+    assert strategie.signal.nom == nom
+    assert strategie.variante.barrieres == Barrieres(3.0, 3.0)
+
+
+def test_un_nom_de_signal_inconnu_leve(tmp_path):
+    """Fail-closed AVANT tout chargement : un nom hors `NOMS_SIGNAUX` n'a pas de
+    signal de repli, et en fabriquer un silencieusement ferait tourner la
+    campagne sur autre chose que ce que le lanceur a nomme."""
+    racine, fold, paires = marche_et_fold(tmp_path)
+    with pytest.raises(ValueError, match="signal"):
+        fabrique_du_fold(racine, fold, paires, "martingale", fenetre_record_jours=30,
+                         horizons_ms=frozenset({HEURE_MS}))
+
+
+def test_une_fabrique_sans_horizon_a_servir_leve(tmp_path):
+    """La saisonnalite mesure ses heures PAR HORIZON, et doit le faire avant de
+    lacher le marche : une fabrique sans horizon annonce ne peut servir personne."""
+    racine, fold, paires = marche_et_fold(tmp_path)
+    with pytest.raises(ValueError, match="horizon"):
+        fabrique_du_fold(racine, fold, paires, "saisonnalite", fenetre_record_jours=30,
+                         horizons_ms=frozenset())
+
+
+def _tenu_par(fabrique) -> list:
+    """Tout ce que la FERMETURE de la fabrique retient.
+
+    On descend les conteneurs et les dataclasses, jamais les classes ni les
+    modules : par eux, tout objet du programme serait « atteignable » et la
+    mesure ne dirait plus rien.
+    """
+    a_voir = [cellule.cell_contents for cellule in (fabrique.__closure__ or ())]
+    vus: set[int] = set()
+    tenus: list = []
+    while a_voir:
+        objet = a_voir.pop()
+        if id(objet) in vus:
+            continue
+        vus.add(id(objet))
+        tenus.append(objet)
+        if isinstance(objet, dict):
+            a_voir += [*objet.keys(), *objet.values()]
+        elif isinstance(objet, list | tuple | set | frozenset):
+            a_voir += list(objet)
+        elif dataclasses.is_dataclass(objet) and not isinstance(objet, type):
+            a_voir += [getattr(objet, champ.name) for champ in dataclasses.fields(objet)]
+    return tenus
+
+
+@pytest.mark.parametrize("nom", NOMS_SIGNAUX)
+def test_rien_du_marche_charge_ne_survit_a_la_fabrique(tmp_path, nom):
+    """~100 Mo par fold : une fermeture qui capturerait les vues retiendrait le
+    marche ENTIER pendant toute la campagne, et l'appel fold-par-fold cumulerait
+    un fold apres l'autre au lieu de ne payer qu'un pic transitoire.
+
+    Les vues sont des tranches numpy : elles gardent vivant le tableau source.
+    Le test refuse donc a la fois les objets du marche et tout tableau qui n'est
+    pas proprietaire de ses donnees.
+    """
+    racine, fold, paires = marche_et_fold(tmp_path)
+    fabrique = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
+                                horizons_ms=frozenset({HEURE_MS}))
+    tenus = _tenu_par(fabrique)
+    assert tenus, f"la fabrique de {nom!r} ne ferme sur rien : le test ne mesure plus rien"
+    survivants = [o for o in tenus if isinstance(o, MarcheAligne | PaireColonnes)]
+    assert not survivants, f"{len(survivants)} objet(s) du marche retenus par {nom!r}"
+    vues = [o for o in tenus if isinstance(o, np.ndarray) and o.base is not None]
+    assert not vues, f"{len(vues)} tableau(x) non proprietaire(s) retenu(s) par {nom!r}"
+    assert fabrique(VARIANTE).signal.nom == nom      # et elle reste utilisable
+
+
+def test_la_saisonnalite_sert_les_heures_de_l_horizon_de_la_variante(tmp_path):
+    """Precalcul PAR HORIZON : chaque variante recoit les heures mesurees a SON
+    horizon, celles-la memes que `heures_favorables` rend sur le train. Un
+    horizon jamais annonce leve (KeyError) plutot que de servir ceux d'un autre.
+    """
+    racine, fold, paires = marche_et_fold(tmp_path)
+    horizons = frozenset({HEURE_MS, 2 * HEURE_MS})
+    fabrique = fabrique_du_fold(racine, fold, paires, "saisonnalite", 30, horizons)
+
+    marche = marche_du_fold(racine, paires, fold)
+    vues = {p: marche.vue_a(p, len(marche.horodatages()) - 1) for p in paires}
+    for horizon in sorted(horizons):
+        attendues = heures_favorables(vues, fold.train_debut_ms, fold.train_fin_ms, horizon)
+        variante = Variante(f"v{horizon}", horizon, Barrieres(3.0, 3.0), 7.0)
+        assert fabrique(variante).signal.heures == attendues
+    with pytest.raises(KeyError):
+        fabrique(Variante("jamais", 3 * HEURE_MS, Barrieres(3.0, 3.0), 7.0))
+
+
+def _rendements(resultats: dict) -> dict:
+    return {nom: {index: r.rendement_sur_notionnel for index, r in par_fold.items()}
+            for nom, par_fold in resultats.items()}
+
+
+def test_executer_fold_par_fold_rend_le_meme_resultat_que_l_appel_groupe(tmp_path):
+    """Le refactor du lanceur ne change RIEN au resultat : meme fabrique
+    fold-agnostique, un appel groupe contre une boucle, resultats identiques.
+
+    L'egalite porte sur les rendements ET sur la sequence de trades de chaque
+    run (paire, instants, motif de sortie, prix) : deux campagnes qui rendent
+    les memes empreintes ont execute le MEME experiment, au bit pres. C'est ce
+    qui autorise a appeler `executer` fold par fold sans toucher au harnais.
+    """
+    preparer_marche(tmp_path, paires=4, n_bougies=3000)
+    racine = tmp_path / "klines"
+    folds, variantes = folds_de_test(2), variantes_de_test(2)
+    fabrique = fabrique_conforme(StrategieToujours)
+    univers = {f.index: paires_du_fold(racine, f) for f in folds}
+
+    groupe = campagne.executer(racine, folds, variantes, fabrique, tmp_path / "a",
+                               univers_par_fold=univers)
+    boucle = executer_fold_par_fold(racine, folds, variantes, lambda _fold: fabrique,
+                                    tmp_path / "b", univers)
+
+    assert _rendements(groupe) == _rendements(boucle)
+    assert set(_rendements(boucle)) == {v.nom for v in variantes}
+    assert all(set(par_fold) == {f.index for f in folds} for par_fold in boucle.values())
+    # `sequences_de_trades` leve si un cote n'a rien execute : l'egalite ne peut
+    # pas etre celle de deux campagnes vides.
+    assert sequences_de_trades(tmp_path / "a") == sequences_de_trades(tmp_path / "b")
+
+
+def test_sans_signal_le_lanceur_n_invente_aucune_strategie():
+    """Le defaut n'est pas une strategie neutre, c'est un refus : `_strategie_absente`
+    leve. `_fabrique_par_fold` doit le rendre TEL QUEL pour chaque fold, sans jamais
+    le remplacer par un signal choisi a la place de l'operateur."""
+    fabrique = lancer_campagne._fabrique_par_fold(
+        Path("."), {}, [], None, lancer_campagne._strategie_absente)
+    fold = Fold(0, 0, 1, 2, 3)
+    assert fabrique(fold) is lancer_campagne._strategie_absente
+    with pytest.raises(NotImplementedError):
+        fabrique(fold)(VARIANTE)
+
+
+def test_le_flag_signal_est_clos_sur_les_noms_connus(tmp_path, monkeypatch):
+    """Le choix de la CLI est restreint a `NOMS_SIGNAUX` : un nom libre laisserait
+    la campagne s'armer d'autre chose que ce que le registre pourra relire, et
+    n'echouerait qu'apres le chargement du premier marche."""
+    recu: dict = {}
+
+    def faux_lancer(**kwargs):
+        recu.clear()
+        recu.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(lancer_campagne, "charger_grille",
+                        lambda _chemin: {"variantes": [{"horizon_ms": HEURE_MS}]})
+    monkeypatch.setattr(lancer_campagne, "lancer", faux_lancer)
+    commun = ["--registre", str(tmp_path / "r.jsonl"), "--bases", str(tmp_path / "bases"),
+              "--sortie", str(tmp_path / "out"), "--klines", str(tmp_path / "klines"),
+              "--debut-ms", "0", "--fin-ms", str(400 * JOUR_MS)]
+
+    assert lancer_campagne.main([*commun, "--signal", "fade_de_spike"]) == 0
+    assert recu["nom_signal"] == "fade_de_spike"
+    assert lancer_campagne.main(commun) == 0
+    assert recu["nom_signal"] is None
+    assert recu["strategie_fabrique"] is lancer_campagne._strategie_absente
+    with pytest.raises(SystemExit):
+        lancer_campagne.main([*commun, "--signal", "martingale"])

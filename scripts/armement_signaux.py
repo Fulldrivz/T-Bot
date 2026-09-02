@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""La fabrique par fold : indice + seuils du train + gabarit, pour un signal nomme.
+
+Les signaux d'indice et les seuils sont PAR FOLD ; `strategie_fabrique(variante)`
+ne connait pas le fold. Ce module ferme la fabrique sur le fold : le lanceur
+appelle `campagne.executer` fold par fold avec la fabrique de chacun. Le harnais
+n'est pas touche — `executer([fold], ...)` est semantiquement identique a l'appel
+groupe (le `run_id` porte deja le fold), et un test le prouve.
+"""
+
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tbot.data.colonnes import MarcheAligne, PaireColonnes  # noqa: E402
+from tbot.strategie.gabarit import StrategieSignal  # noqa: E402
+from tbot.strategie.indice import construire_indice  # noqa: E402
+from tbot.strategie.seuils import heures_favorables, seuil_spike  # noqa: E402
+from tbot.strategie.signaux import (  # noqa: E402
+    NOMS_SIGNAUX,
+    CreuxDeMarche,
+    FadeDeSpike,
+    Saisonnalite,
+    SommetDeMarche,
+)
+from tbot.validation import campagne  # noqa: E402
+from tbot.validation.campagne import (  # noqa: E402
+    ResultatFold,
+    StrategiePortefeuille,
+    Variante,
+)
+from tbot.validation.folds import Fold  # noqa: E402
+from tbot.validation.marche_du_fold import marche_du_fold  # noqa: E402
+
+FabriqueDeVariante = Callable[[Variante], StrategiePortefeuille]
+"""Ce qu'attend `campagne.executer` : une strategie NEUVE par variante."""
+
+SIGNAUX_D_INDICE = {"creux_de_marche": CreuxDeMarche, "sommet_de_marche": SommetDeMarche}
+
+
+def _vues_completes(marche: MarcheAligne, paires: list[str]) -> dict[str, PaireColonnes]:
+    """Les colonnes entieres du fold, par paire. Ce sont des TRANCHES numpy :
+    elles retiennent le tableau source, donc elles ne doivent jamais survivre a
+    `fabrique_du_fold`."""
+    n = len(marche.horodatages())          # methode, pas attribut : c'est l'axe commun
+    return {p: marche.vue_a(p, n - 1) for p in paires}
+
+
+def fabrique_du_fold(
+    racine_klines: Path, fold: Fold, paires: list[str], nom_signal: str,
+    fenetre_record_jours: int, horizons_ms: frozenset[int],
+) -> FabriqueDeVariante:
+    """Construit indice et seuils du TRAIN du fold, puis rend la fabrique.
+
+    TOUT ce qui depend du marche (indice, seuils, heures) est precalcule ICI,
+    avant le retour : le marche sort de portee et `executer` rechargera le
+    sien. Pic transitoire d'un fold (~100 Mo), documente au budget
+    d'`excedents_campagne`. Une fermeture qui capturerait `vues` retiendrait le
+    marche entier pendant TOUTE la campagne — c'est la fuite que cette
+    structure interdit, et qu'un test mesure sur la fermeture rendue.
+
+    `horizons_ms` : les horizons DISTINCTS des variantes a servir — la
+    saisonnalite mesure ses heures par horizon, et doit le faire avant de
+    lacher le marche. Un horizon jamais annonce leve a l'appel, plutot que de
+    servir les heures d'un autre.
+    """
+    if nom_signal not in NOMS_SIGNAUX:
+        raise ValueError(f"signal inconnu : {nom_signal!r} (attendus : {NOMS_SIGNAUX})")
+    if not horizons_ms:
+        raise ValueError("aucun horizon : une fabrique sans variante a servir n'existe pas")
+    marche = marche_du_fold(racine_klines, paires, fold)
+    if nom_signal in SIGNAUX_D_INDICE:
+        # L'indice couvre train ET test : il est LU pendant le test, et
+        # `IndiceDeMarche` ne rend que les jours clos avant l'instant demande.
+        indice = construire_indice(marche, paires, fold.train_debut_ms, fold.test_fin_ms)
+        signal_fixe = SIGNAUX_D_INDICE[nom_signal](indice, fenetre_record_jours)
+        return lambda variante: StrategieSignal(signal_fixe, variante)
+    vues = _vues_completes(marche, paires)
+    if nom_signal == "fade_de_spike":
+        seuils = {p: seuil_spike(v, fold.train_debut_ms, fold.train_fin_ms)
+                  for p, v in vues.items()}
+        del vues, marche                                 # rien du marche ne survit
+        signal_spike = FadeDeSpike(seuils)
+        return lambda variante: StrategieSignal(signal_spike, variante)
+    # saisonnalite : les heures se mesurent PAR HORIZON, toutes maintenant.
+    heures_par_horizon = {h: heures_favorables(vues, fold.train_debut_ms, fold.train_fin_ms, h)
+                          for h in sorted(horizons_ms)}
+    del vues, marche                                     # rien du marche ne survit
+
+    def fabrique(variante: Variante) -> StrategiePortefeuille:
+        return StrategieSignal(Saisonnalite(heures_par_horizon[variante.horizon_ms]), variante)
+
+    return fabrique
+
+
+def executer_fold_par_fold(
+    racine_klines: Path, folds: list[Fold], variantes: list[Variante],
+    fabrique_de_fold: Callable[[Fold], FabriqueDeVariante],
+    racine_bases: Path, univers_par_fold: dict[int, list[str]], prefixe_run: str = "",
+    **kwargs,
+) -> dict[str, dict[int, ResultatFold]]:
+    """`campagne.executer`, un fold a la fois : c'est ainsi qu'une fabrique fermee sur le fold
+    (indice, seuils du train) devient possible SANS TOUCHER AU HARNAIS.
+
+    `strategie_fabrique(variante)` ne connait pas le fold, or les signaux d'indice et les seuils
+    sont par fold. Plutot que d'elargir le contrat du harnais, on l'appelle avec `folds=[fold]`
+    et la fabrique de ce fold-la. `executer([fold], ...)` est semantiquement identique a l'appel
+    groupe — le `run_id` porte deja le fold, et l'orchestrateur ne cumule rien d'un fold a
+    l'autre — et un test le prouve : memes rendements, memes sequences de trades au bit pres.
+    """
+    resultats: dict[str, dict[int, ResultatFold]] = {v.nom: {} for v in variantes}
+    for fold in folds:
+        partiel = campagne.executer(
+            racine_klines, [fold], variantes, fabrique_de_fold(fold), racine_bases,
+            univers_par_fold={fold.index: univers_par_fold[fold.index]},
+            prefixe_run=prefixe_run, **kwargs,
+        )
+        for nom, par_fold in partiel.items():
+            resultats[nom].update(par_fold)
+    return resultats

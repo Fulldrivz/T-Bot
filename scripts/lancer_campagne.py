@@ -14,8 +14,9 @@ budget du registre, Bonferroni affiche a cote ; (6) jackknife de bloc ; (7) port
 verdict consigne ; (9) code de sortie non nul des qu'une garde tombe ou que le verdict est 0/N.
 
 Fail-closed partout. Un `PuissanceInsuffisante` n'est JAMAIS lu comme « pas d'edge » : la variante
-est marquee sous-puissante jusque dans le verdict. Aucun ordre reel, aucune strategie : la
-strategie est injectee (SP4 la livrera).
+est marquee sous-puissante jusque dans le verdict. Aucun ordre reel, aucune strategie inventee :
+la strategie est INJECTEE — soit par `strategie_fabrique`, soit par `--signal`, qui arme un signal
+SP4 sur le train de chaque fold. Sans l'un ni l'autre, le defaut leve.
 """
 
 import argparse
@@ -27,6 +28,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# `executer_fold_par_fold` est range avec la fabrique qu'il sert, parce que le lanceur touche
+# ses 400 lignes ; il reste importable d'ici, ou vit LA DECISION (quel signal, sur quel univers).
+from scripts.armement_signaux import executer_fold_par_fold, fabrique_du_fold  # noqa: E402
 from scripts.excedents_campagne import (  # noqa: E402
     BASELINES,
     empreinte_donnees,
@@ -60,6 +64,7 @@ from scripts.rapport_campagne import (  # noqa: E402, F401
     _rendre_rapport,
 )
 from tbot.engine.barrieres import Barrieres  # noqa: E402
+from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation import campagne, jackknife, romano_wolf  # noqa: E402
 from tbot.validation.folds import Fold, decouper  # noqa: E402
 from tbot.validation.journal_campagne import JournalSature  # noqa: E402
@@ -85,6 +90,14 @@ Le sous-facturage n'est pas symetrique : une strategie sous barrieres tourne bie
 qu'un buy-and-hold, donc facturer moins abaisse la barre d'autant plus que la strategie trade —
 exactement le cote que la marge existe pour proteger. Et les paires reellement tradees ont un
 spread plus large que la mediane, jamais plus etroit."""
+
+
+FENETRE_RECORD_JOURS = 90
+"""Fenetre de record des signaux d'indice en campagne, en jours : la LONGUEUR DU TRAIN (§4).
+
+Un record se lit sur l'historique dont on dispose au moment de decider, et le fold n'en offre
+pas d'autre : l'indice demarre au premier jour du train. Une fenetre plus longue leverait a la
+premiere decision du test, une plus courte jugerait « record » un plus-bas de quinze jours."""
 
 
 def charger_grille(chemin: Path = GRILLE_GELEE) -> dict:
@@ -220,12 +233,31 @@ def _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages,
     }
 
 
+def _fabrique_par_fold(
+    racine_klines: Path, univers: dict[int, list[str]], variantes: list[campagne.Variante],
+    nom_signal: str | None, strategie_fabrique: Callable[[campagne.Variante], object],
+) -> Callable[[Fold], Callable[[campagne.Variante], object]]:
+    """LA DECISION : quel signal la campagne arme, et sur quelles paires.
+
+    Sans `--signal`, la fabrique donnee en parametre est rendue telle quelle pour chaque fold —
+    le lanceur n'invente aucune strategie, et le defaut `_strategie_absente` leve. Avec un
+    signal, l'indice et les seuils se mesurent sur l'UNIVERS COMMUN du fold, celui-la meme que
+    les baselines : les mesurer sur un autre univers ferait juger la strategie sur un marche
+    que le S5.6 ne neutralise plus.
+    """
+    if nom_signal is None:
+        return lambda _fold: strategie_fabrique
+    horizons = frozenset(v.horizon_ms for v in variantes)
+    return lambda fold: fabrique_du_fold(racine_klines, fold, univers[fold.index], nom_signal,
+                                         FENETRE_RECORD_JOURS, horizons)
+
+
 def lancer(
     racine_klines: Path, racine_bases: Path, registre: Registre, grille: dict,
     strategie_fabrique: Callable[[campagne.Variante], object], folds: list[Fold], sortie: Path,
     debut_ms: int, fin_ms: int, spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3,
     n_tirages: int = N_TIRAGES, graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
-    mesures: list[dict] | None = None,
+    mesures: list[dict] | None = None, nom_signal: str | None = None,
 ) -> int:
     """Les neuf etapes, dans l'ordre impose. Rend le code de sortie.
 
@@ -238,6 +270,8 @@ def lancer(
     Elle est exigee, et non deduite des folds : c'est elle que la garde de frontiere oppose a
     l'ancre consignee au gel, et la deduire des folds rendrait la garde plus lache ou plus
     dure selon la facon dont l'appelant a tape son appel.
+
+    `nom_signal` arme un signal SP4 au train de chaque fold ; sans lui, `strategie_fabrique` sert.
     """
     alpha = _gardes_d_entree(registre, grille, folds, fin_ms)
     hash_donnees, prefixe = empreinte_donnees(racine_klines), grille["hash_gel"][:8]
@@ -252,13 +286,12 @@ def lancer(
     # quatre baselines portent sur les MEMES paires, ou le S5.6 ne neutralise
     # plus rien. `excedents_de_variante` refuse ensuite tout trade hors univers.
     marches = {f.index: univers_commun(racine_klines, f) for f in folds}
-    print(f"[3/9] campagne : {len(variantes)} variante(s) x {len(folds)} fold(s), "
-          f"univers commun de {min(len(m[0]) for m in marches.values())} a "
-          f"{max(len(m[0]) for m in marches.values())} paires")
-    resultats = campagne.executer(racine_klines, folds, variantes, strategie_fabrique,
-                                  bases, k_max,
-                                  univers_par_fold={f.index: marches[f.index][0] for f in folds},
-                                  prefixe_run=prefixe)
+    univers = {index: mesure[0] for index, mesure in marches.items()}
+    print(f"[3/9] campagne : {len(variantes)} variante(s) x {len(folds)} fold(s), univers commun "
+          f"de {min(map(len, univers.values()))} a {max(map(len, univers.values()))} paires")
+    fabrique = _fabrique_par_fold(racine_klines, univers, variantes, nom_signal, strategie_fabrique)
+    resultats = executer_fold_par_fold(racine_klines, folds, variantes, fabrique, bases, univers,
+                                       prefixe, k_max=k_max)
     print("[4/9] quatre baselines et excedents journaliers")
     mesures_par_variante = {
         v.nom: excedents_de_variante(marches, bases, folds, v, resultats[v.nom], graine, prefixe)
@@ -317,6 +350,10 @@ def main(argv: list[str] | None = None) -> int:
     parseur.add_argument("--debut-ms", type=int, required=True)
     parseur.add_argument("--fin-ms", type=int, required=True)
     parseur.add_argument("--k-max", type=int, default=3)
+    # Le choix est CLOS sur `NOMS_SIGNAUX` : un nom libre laisserait la campagne s'armer d'autre
+    # chose que ce que le registre pourra relire. Sans le flag, aucune strategie n'est fabriquee.
+    parseur.add_argument("--signal", choices=NOMS_SIGNAUX, default=None,
+                         help="signal d'entree a armer, mesure au train de chaque fold")
     args = parseur.parse_args(argv)
     try:
         grille = charger_grille(args.grille)
@@ -327,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             folds=decouper(args.debut_ms, args.fin_ms,
                            max(v["horizon_ms"] for v in grille["variantes"])),
             sortie=args.sortie, debut_ms=args.debut_ms, fin_ms=args.fin_ms,
-            k_max=args.k_max,
+            k_max=args.k_max, nom_signal=args.signal,
         )
     except (ValueError, KeyError, FileNotFoundError, JournalSature) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)

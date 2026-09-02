@@ -1,5 +1,5 @@
 import numpy as np
-import pytest  # noqa: F401 — utilise par les taches 4 et 5, ajoutees dans ce meme fichier
+import pytest
 
 from tbot.data.colonnes import PaireColonnes
 from tbot.strategie.signaux import CreuxDeMarche, SommetDeMarche
@@ -63,3 +63,41 @@ def test_decisions_identiques_a_serie_tronquee_et_entiere():
         for cls in (CreuxDeMarche, SommetDeMarche):
             assert cls(entier, 5).tire(_vue_neutre(), ts) == \
                 cls(tronque, 5).tire(_vue_neutre(), ts)
+
+
+def _vue_avec_chute(pct: float, n: int = 60) -> PaireColonnes:
+    """n minutes plates puis une chute de `pct` sur les 30 dernieres (ou moins si n < 30)."""
+    closes = np.full(n, 100.0)
+    m = min(30, n)
+    closes[-m:] = np.linspace(100.0, 100.0 * (1.0 + pct), m)
+    ts = np.arange(n, dtype=np.int64) * MINUTE_MS
+    return PaireColonnes("X/USDT", ts, closes, closes, closes, closes, np.full(n, 10.0))
+
+
+def test_fade_tire_sous_le_seuil_et_pas_au_dessus():
+    from tbot.strategie.signaux import FadeDeSpike
+    signal = FadeDeSpike({"X/USDT": -0.03})
+    assert signal.tire(_vue_avec_chute(-0.05), 60 * MINUTE_MS) is True
+    assert signal.tire(_vue_avec_chute(-0.01), 60 * MINUTE_MS) is False
+
+
+def test_fade_ignore_les_bougies_mortes_dans_son_lookback():
+    from tbot.strategie.signaux import FadeDeSpike
+    vue = _vue_avec_chute(-0.05)
+    vue.volume[-15:] = 0.0        # la moitie de la chute est portee par des mortes
+    # Les 30 derniers closes VIVANTS ne chutent que de ~ -2.4 % : sous -3 % ? Non.
+    signal = FadeDeSpike({"X/USDT": -0.03})
+    assert signal.tire(vue, 60 * MINUTE_MS) is False
+
+
+def test_fade_sans_seuil_pour_la_paire_leve():
+    from tbot.strategie.signaux import FadeDeSpike
+    with pytest.raises(KeyError):
+        FadeDeSpike({}).tire(_vue_avec_chute(-0.05), 60 * MINUTE_MS)
+
+
+def test_fade_avec_moins_de_31_vivantes_leve():
+    from tbot.strategie.signaux import FadeDeSpike
+    vue = _vue_avec_chute(-0.05, n=20)
+    with pytest.raises(ValueError, match="31"):
+        FadeDeSpike({"X/USDT": -0.03}).tire(vue, 20 * MINUTE_MS)

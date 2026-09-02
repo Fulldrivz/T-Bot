@@ -1,0 +1,319 @@
+"""Tests de la passe de mesure : geometrie, agregation, critere gele, bout-en-bout.
+
+Le marche synthetique vient TEL QUEL de `tests/validation/test_campagne.py` : la
+passe partage le moteur de la campagne (S7.1), et une fixture parallele ecrite
+pour l'occasion pourrait etre complaisante la ou la fixture du harnais ne l'est
+pas. Seul le decoupage change — la geometrie de la passe exige 62 jours de train
+la ou `folds_de_test` en offre 600 minutes.
+
+Le fold reel du bout-en-bout a une fenetre de test SANS AUCUNE BOUGIE : le
+marche s'arrete a `train_fin`. Si la passe touchait le test reel, elle leverait
+au chargement. L'etancheite n'est donc pas seulement asserte, elle est
+structurellement invivable a violer sur cette fixture.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+
+from scripts import mesurer_signaux  # noqa: E402
+from scripts.mesurer_signaux import (  # noqa: E402
+    CODE_ABSTENTION,
+    CODE_GAGNANT,
+    CODE_GARDE,
+    SPREAD_BPS_PASSE,
+    agreger,
+    executer_la_passe,
+    gagnant,
+    pseudo_fold,
+)
+from tbot.engine.barrieres import Barrieres  # noqa: E402
+from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
+from tbot.validation.campagne import Variante  # noqa: E402
+from tbot.validation.folds import JOUR_MS, Fold  # noqa: E402
+from tests.validation.test_campagne import preparer_marche  # noqa: E402
+
+HEURE_MS = 3_600_000
+TRAIN_JOURS = 62
+"""Le plus court train que la geometrie gelee accepte : 60 j de seuils, 1 j de
+purge, 1 j de jeu. Il tient le bout-en-bout en quelques secondes la ou les 90 j
+reels demanderaient 29 jours de rejeu par couple."""
+
+VARIANTES = [
+    Variante("passe-1h", HEURE_MS, Barrieres(3.0, 3.0), SPREAD_BPS_PASSE),
+    Variante("passe-4h", 4 * HEURE_MS, Barrieres(8.0, 4.0), SPREAD_BPS_PASSE),
+]
+
+
+def marche_et_fold(tmp_path, paires: int = 3) -> tuple:
+    """Le marche synthetique de `test_campagne`, sur un fold REEL de 62 j de train.
+
+    Le marche s'arrete a `train_fin` : la fenetre de test reelle du fold n'a pas
+    une bougie. Rend (racine des klines, fold reel, paires stockees).
+    """
+    preparer_marche(tmp_path, paires=paires, n_bougies=TRAIN_JOURS * 1440)
+    train_fin = TRAIN_JOURS * JOUR_MS
+    fold = Fold(0, 0, train_fin, train_fin + JOUR_MS, train_fin + 31 * JOUR_MS)
+    return tmp_path / "klines", fold, [f"P{k:02d}/USDT" for k in range(paires)]
+
+
+def test_le_pseudo_fold_vit_entierement_dans_le_train():
+    f = Fold(3, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
+    p = pseudo_fold(f)
+    assert p.index == f.index
+    assert p.train_debut_ms == f.train_debut_ms
+    assert p.train_fin_ms == f.train_debut_ms + 60 * JOUR_MS
+    assert p.test_debut_ms == f.train_debut_ms + 61 * JOUR_MS       # purge d'1 jour
+    assert p.test_fin_ms == f.train_fin_ms
+    assert p.test_fin_ms <= f.train_fin_ms                           # JAMAIS le test reel
+
+
+def test_un_train_trop_court_pour_la_geometrie_leve():
+    f = Fold(0, 0, 45 * JOUR_MS, 46 * JOUR_MS, 76 * JOUR_MS)
+    with pytest.raises(ValueError, match="train"):
+        pseudo_fold(f)
+
+
+def test_l_agregation_pondere_par_le_nombre_de_trades():
+    lignes = agreger({
+        ("s", "v", 0): {"edges": [1.0, 1.0], "pnl_par_jour": {0: 0.02}, "n_trades": 2},
+        ("s", "v", 1): {"edges": [4.0], "pnl_par_jour": {1: 0.04}, "n_trades": 1},
+    })
+    ligne = next(x for x in lignes if x["signal"] == "s" and x["variante"] == "v")
+    assert ligne["edge_net_par_trade"] == pytest.approx(2.0)      # (1+1+4)/3
+    assert ligne["mediane_trades_par_fold"] == pytest.approx(1.5)
+    assert ligne["concentration"] == pytest.approx(0.04 / 0.06)
+
+
+def test_deux_folds_au_meme_numero_de_jour_ne_s_ecrasent_pas():
+    """La concentration porte sur les jours de TOUS les folds, pas sur un dict
+    fusionne : deux folds dont un jour porte la meme cle donneraient sinon une
+    concentration de 1.0 la ou la charge est parfaitement partagee."""
+    lignes = agreger({
+        ("s", "v", 0): {"edges": [1.0], "pnl_par_jour": {7: 0.05}, "n_trades": 1},
+        ("s", "v", 1): {"edges": [1.0], "pnl_par_jour": {7: 0.05}, "n_trades": 1},
+    })
+    assert lignes[0]["concentration"] == pytest.approx(0.5)
+
+
+def test_une_ligne_sans_trade_reste_au_tableau_mais_jamais_au_choix():
+    """« Un fold sans trade est un resultat » : la ligne est CONSIGNEE, avec un
+    edge qui n'existe pas plutot qu'un zero qui se comparerait a la barre."""
+    lignes = agreger({("muet", "v", 0): {"edges": [], "pnl_par_jour": {}, "n_trades": 0}})
+    assert lignes[0]["signal"] == "muet" and lignes[0]["n_trades_total"] == 0
+    assert lignes[0]["edge_net_par_trade"] is None
+    assert lignes[0]["concentration"] == 0.0
+    assert gagnant(lignes) is None
+
+
+def test_le_gagnant_respecte_les_trois_criteres_ou_n_existe_pas():
+    base = {"mediane_trades_par_fold": 40.0, "concentration": 0.10}
+    lignes = [
+        {"signal": "a", "variante": "v1", "edge_net_par_trade": 0.9, **base},
+        {"signal": "b", "variante": "v1", "edge_net_par_trade": 1.5,
+         "mediane_trades_par_fold": 10.0, "concentration": 0.10},   # trop peu de trades
+        {"signal": "c", "variante": "v1", "edge_net_par_trade": 1.2,
+         "mediane_trades_par_fold": 40.0, "concentration": 0.35},   # trop concentre
+    ]
+    g = gagnant(lignes)
+    assert g["signal"] == "a"                    # le seul dont le meilleur couple passe TOUT
+    assert gagnant([{"signal": "a", "variante": "v", "edge_net_par_trade": 0.3, **base}]) is None
+
+
+def test_le_meilleur_couple_d_un_signal_est_celui_qui_le_represente():
+    """Le critere porte sur le SIGNAL par son MEILLEUR couple : un couple faible
+    du meme signal ne le disqualifie pas, et un couple fort d'un signal recale
+    ne le repeche pas."""
+    base = {"mediane_trades_par_fold": 40.0, "concentration": 0.10}
+    lignes = [
+        {"signal": "a", "variante": "faible", "edge_net_par_trade": 0.1, **base},
+        {"signal": "a", "variante": "forte", "edge_net_par_trade": 0.8, **base},
+        {"signal": "b", "variante": "forte", "edge_net_par_trade": 2.0,
+         "mediane_trades_par_fold": 40.0, "concentration": 0.90},
+    ]
+    g = gagnant(lignes)
+    assert (g["signal"], g["variante"]) == ("a", "forte")
+
+
+def test_le_gagnant_est_deterministe_en_cas_d_egalite():
+    """Aucun depart au hasard ni a l'ordre d'insertion : a edge egal, le nom
+    tranche, et deux passes identiques rendent le meme verdict."""
+    base = {"mediane_trades_par_fold": 40.0, "concentration": 0.10, "edge_net_par_trade": 1.0}
+    lignes = [{"signal": "z", "variante": "v", **base}, {"signal": "a", "variante": "v", **base}]
+    assert gagnant(lignes)["signal"] == "a"
+    assert gagnant(list(reversed(lignes)))["signal"] == "a"
+
+
+def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
+    """Mini bout-en-bout : klines synthetiques via la fixture de test_campagne,
+    1 fold, 2 variantes factices, les 4 signaux — le tableau sort, le JSON
+    porte le sha, et AUCUN horodatage consomme n'atteint le test reel."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    sortie = tmp_path / "out"
+    resultat = executer_la_passe(racine, [fold], variantes=VARIANTES, racine_sortie=sortie)
+    assert (sortie / "signaux_candidats.md").exists()
+    assert (sortie / "signaux_candidats.json").exists()
+    # etancheite : le max des ts de sortie de TOUS les ledgers < train_fin du fold reel
+    assert resultat["ts_max_consomme"] < fold.train_fin_ms
+
+    document = json.loads((sortie / "signaux_candidats.json").read_text())
+    assert document["sha_git"] and len(document["sha_git"]) == 40
+    assert document["ts_max_consomme"] == resultat["ts_max_consomme"]
+    assert document["lignes"] == resultat["lignes"]
+    tableau = (sortie / "signaux_candidats.md").read_text()
+    assert document["sha_git"] in tableau
+    assert str(fold.train_fin_ms) in tableau
+
+
+def test_la_passe_rend_toujours_les_quatre_signaux(tmp_path):
+    """Le controle miroir est OBLIGATOIRE : `sommet_de_marche` sort du tableau
+    meme muet, sinon « creux gagne » ne serait plus qu'une affirmation sans son
+    refutateur. Un couple par (signal, variante), jamais moins."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    couples = {(x["signal"], x["variante"]) for x in resultat["lignes"]}
+    assert couples == {(nom, v.nom) for nom in NOMS_SIGNAUX for v in VARIANTES}
+    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    assert all(nom in tableau for nom in NOMS_SIGNAUX)
+
+
+def test_la_passe_ne_lit_jamais_le_test_reel_du_fold(tmp_path):
+    """La geometrie tient meme quand la fenetre de test reelle n'existe PAS.
+
+    Le marche s'arrete a `train_fin` : une passe qui deborderait sur le test
+    reel leverait au chargement du marche. Le succes est la preuve.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    pseudo = pseudo_fold(fold)
+    assert pseudo.test_fin_ms == fold.train_fin_ms
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    assert resultat["ts_max_consomme"] < pseudo.test_fin_ms
+
+
+def test_l_abstention_est_consignee_avec_ses_chiffres(tmp_path):
+    """Un « non » dont on ne peut pas relire de combien il a manque n'est pas
+    une mesure : le tableau nomme le meilleur couple de CHAQUE signal et ses
+    trois chiffres, y compris ceux des signaux muets."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    assert resultat["gagnant"] is None, "la fixture doit produire une abstention"
+    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    assert "ABSTENTION" in tableau
+    for signal in NOMS_SIGNAUX:
+        couple = mesurer_signaux.meilleur_couple(resultat["lignes"], signal)
+        if couple is None:
+            assert f"`{signal}` : muet" in tableau
+        else:
+            assert repr(couple["edge_net_par_trade"]) in tableau
+
+
+def test_un_fold_trop_court_arrete_la_passe_avant_toute_mesure(tmp_path):
+    """Fail-closed : un fold dont le train n'accueille pas la geometrie n'est
+    pas mesure « au mieux », il arrete la passe."""
+    racine, _fold, _paires = marche_et_fold(tmp_path)
+    court = Fold(0, 0, 30 * JOUR_MS, 31 * JOUR_MS, 61 * JOUR_MS)
+    with pytest.raises(ValueError, match="train"):
+        executer_la_passe(racine, [court], VARIANTES, tmp_path / "out")
+
+
+def test_une_passe_rejouee_dans_le_meme_repertoire_de_bases_leve(tmp_path):
+    """Les `run_id` de la passe sont stables : rejouer par-dessus AJOUTERAIT
+    les trades de la seconde passe a ceux de la premiere (le defaut mesure au
+    registre : 68 lignes apres la 1re campagne, 135 apres la 2e), gonflant le
+    `n_trades` dont le critere tire sa mediane. Fail-closed, avant toute mesure.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    with pytest.raises(ValueError, match="ledger"):
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+
+
+def test_deux_folds_au_meme_index_levent(tmp_path):
+    """Le `run_id` ne porte que l'index du fold : deux folds homonymes
+    partageraient leur ledger, et le second relirait les trades du premier."""
+    fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
+    with pytest.raises(ValueError, match="index de fold"):
+        executer_la_passe(tmp_path / "klines", [fold, fold], VARIANTES, tmp_path / "out")
+
+
+def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch):
+    """La garde tombe AVANT l'ecriture : un tableau dont l'etancheite n'est pas
+    prouvee serait relu plus tard comme une mesure valide. Ici un couple sort
+    un trade A la frontiere du train — la borne est stricte."""
+    fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
+    fuite = {(nom, VARIANTES[0].nom, 0): {
+        "edges": [1.0], "pnl_par_jour": {0: 0.01}, "n_trades": 1,
+        "ts_max": fold.train_fin_ms if nom == NOMS_SIGNAUX[0] else None}
+        for nom in NOMS_SIGNAUX}
+    monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
+                        lambda *_a, **_k: fuite)
+    with pytest.raises(ValueError, match="etancheite"):
+        executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out")
+    assert not (tmp_path / "out" / "signaux_candidats.md").exists()
+    assert not (tmp_path / "out" / "signaux_candidats.json").exists()
+
+
+def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
+    """Les quatre sont rendus, toujours : sans `sommet_de_marche`, « creux
+    gagne » perdrait son refutateur et ne serait plus une mesure."""
+    fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
+    partiel = {(NOMS_SIGNAUX[0], VARIANTES[0].nom, 0): {
+        "edges": [1.0], "pnl_par_jour": {0: 0.01}, "n_trades": 1, "ts_max": 1}}
+    monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux", lambda *_a, **_k: partiel)
+    with pytest.raises(ValueError, match="absents"):
+        executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out")
+
+
+def _grille_factice() -> dict:
+    return {"variantes": [
+        {"nom": "1h", "horizon_ms": HEURE_MS, "tp_pct": 3.0, "sl_pct": 3.0},
+        {"nom": "12h", "horizon_ms": 12 * HEURE_MS, "tp_pct": 8.0, "sl_pct": 8.0},
+    ]}
+
+
+def _cli(tmp_path) -> list[str]:
+    return ["--klines", str(tmp_path / "klines"), "--sortie", str(tmp_path / "out"),
+            "--grille", str(tmp_path / "g.json"), "--debut-ms", "0",
+            "--fin-ms", str(400 * JOUR_MS)]
+
+
+def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch):
+    """Les codes de sortie sont le seul canal que lit un appelant automatise :
+    l'abstention (1) doit rester discernable du lancement (0)."""
+    recu: dict = {}
+
+    def fausse_passe(racine_klines, folds, variantes, racine_sortie):
+        recu.update(folds=folds, variantes=variantes, sortie=racine_sortie)
+        return {"lignes": [], "gagnant": recu.get("verdict"), "ts_max_consomme": 0}
+
+    monkeypatch.setattr(mesurer_signaux, "charger_grille", lambda _c: _grille_factice())
+    monkeypatch.setattr(mesurer_signaux, "executer_la_passe", fausse_passe)
+
+    recu["verdict"] = {"signal": "saisonnalite", "variante": "1h"}
+    assert mesurer_signaux.main(_cli(tmp_path)) == CODE_GAGNANT
+    recu["verdict"] = None
+    assert mesurer_signaux.main(_cli(tmp_path)) == CODE_ABSTENTION
+    # Les variantes sont celles de la grille, au cout de la passe (0,27 % l'aller-retour).
+    assert [v.spread_bps for v in recu["variantes"]] == [SPREAD_BPS_PASSE] * 2
+    # Les folds sont decoupes a l'horizon MAXIMAL de la grille : c'est lui qui
+    # dimensionne l'embargo, et le prendre plus court melangerait train et test.
+    assert recu["folds"] == mesurer_signaux.decouper(0, 400 * JOUR_MS, 12 * HEURE_MS)
+
+
+def test_la_cli_rend_deux_quand_une_garde_tombe(tmp_path, monkeypatch):
+    """Une garde n'est pas une abstention : la grille absente, la geometrie
+    impossible ou l'etancheite rompue sortent en 2, jamais en 1."""
+    monkeypatch.setattr(mesurer_signaux, "charger_grille", lambda _c: _grille_factice())
+
+    def passe_qui_garde(*_args, **_kwargs):
+        raise ValueError("etancheite rompue")
+
+    monkeypatch.setattr(mesurer_signaux, "executer_la_passe", passe_qui_garde)
+    assert mesurer_signaux.main(_cli(tmp_path)) == CODE_GARDE
+    # La grille gelee absente est la meme garde, levee plus tot.
+    monkeypatch.undo()
+    assert mesurer_signaux.main(_cli(tmp_path)) == CODE_GARDE

@@ -90,8 +90,21 @@ def folds_de_test(n: int = 2) -> list[Fold]:
     return folds
 
 
-def grille_factice(n: int = 2, sigma: float = 1.375, n_trades: int = 5000) -> dict:
-    """Un document gele complet : variantes, mesures scellees, et les deux empreintes."""
+PROVENANCE = {
+    "paires": ["BTC/USDT"], "jours_reserve": 180,
+    "fenetre_mesure_debut_ms": 0, "fenetre_mesure_fin_ms": 0,
+    "frontiere_reserve_ms": 0, "hash_donnees": "d0", "sha_git": "sha0",
+}
+"""Gel arrete a l'origine : il n'a vu aucune tranche de reserve, quelle que soit
+la fenetre du lanceur. Les tests qui veulent mordre la frontiere la deplacent."""
+
+FIN_MS = 400 * JOUR_MS
+"""Borne declaree de la fenetre du lanceur, au-dela de tous les folds de test."""
+
+
+def grille_factice(n: int = 2, sigma: float = 1.375, n_trades: int = 5000,
+                   provenance: dict | None = None) -> dict:
+    """Un document gele complet : variantes, mesures scellees, provenance, empreintes."""
     variantes = [
         {"nom": f"12h-tp{2 + i}-2c1", "horizon_ms": 12 * 3600_000,
          "tp_pct": 2.0 + i, "sl_pct": 1.0 + i / 2.0}
@@ -100,6 +113,7 @@ def grille_factice(n: int = 2, sigma: float = 1.375, n_trades: int = 5000) -> di
     contenu = {
         "variantes": variantes, "hash_grille": hash_grille(variantes),
         "mesures": [{"nom": v["nom"], "sigma": sigma, "n": n_trades} for v in variantes],
+        "provenance": provenance or PROVENANCE,
     }
     contenu["hash_gel"] = hash_gel(contenu)
     return contenu
@@ -116,11 +130,12 @@ def gel_reel(tmp_path, combien: int = 4) -> Path:
     tableau.write_text("mesure")
     mesures = tmp_path / "mesures.json"
     mesures.write_text(json.dumps({
-        c.nom: {"sigma_pct": 1.375, "n_trades": 5000} for c in grille_a_balayer()
+        "agregats": {c.nom: {"sigma_pct": 1.375, "n_trades": 5000} for c in grille_a_balayer()},
+        "provenance": PROVENANCE,
     }))
     chemin = tmp_path / "grille_gelee.json"
-    geler([c.nom for c in grille_a_balayer()[:combien]],
-          chemin=chemin, tableau=tableau, mesures=mesures)
+    geler([c.nom for c in grille_a_balayer()[:combien]], chemin=chemin, tableau=tableau,
+          mesures=mesures, registre=tmp_path / "registre.jsonl")
     return chemin
 
 
@@ -515,7 +530,7 @@ def test_le_lanceur_enchaine_les_neuf_etapes(tmp_path, capsys):
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, n_tirages=200,
+        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
     )
     texte = capsys.readouterr().out
     assert texte.index("[2/9]") < texte.index("[3/9]") < texte.index("[8/9]")
@@ -554,7 +569,7 @@ def test_la_declaration_precede_reellement_le_run(tmp_path, monkeypatch):
     lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, n_tirages=200,
+        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
     )
     i_run = [e for e, _ in sequence].index("executer")
     i_declaration = next(i for i, (_, m) in enumerate(sequence) if "DECLARATION EX ANTE" in m)
@@ -573,7 +588,7 @@ def test_le_lanceur_imprime_la_conduite_ecrite_sur_zero_sur_n(tmp_path, capsys):
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, n_tirages=200,
+        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
     )
     texte = capsys.readouterr().out
     assert registre.campagnes()[-1]["verdict"] == "0/1"
@@ -593,7 +608,7 @@ def test_le_lanceur_refuse_avant_de_calculer_quoi_que_ce_soit(tmp_path):
         lancer(
             racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
             grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(1),
-            sortie=tmp_path, n_tirages=200,
+            sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
         )
     assert not (tmp_path / "bases").exists()
     assert len(registre.campagnes()) == 1
@@ -625,7 +640,7 @@ def test_le_lanceur_lit_les_mesures_du_document_gele(tmp_path, capsys):
     code = lancer(
         racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
         grille=document, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
-        sortie=tmp_path, n_tirages=200,
+        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
     )
     assert "1.375" in capsys.readouterr().out
     assert registre.campagnes()[-1]["verdict"].startswith("0/4")
@@ -698,7 +713,7 @@ def test_aucun_trade_hors_de_l_univers_des_baselines(tmp_path):
     lancer(
         racine_klines=magasin, racine_bases=tmp_path / "bases", registre=registre,
         grille=grille, strategie_fabrique=StrategieRythmee, folds=[FOLD_TROUE],
-        sortie=tmp_path, n_tirages=200,
+        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
     )
     conn = sqlite3.connect(tmp_path / "bases" / "ledger.sqlite")
     tradees = {r[0] for r in conn.execute("SELECT DISTINCT pair FROM trades")}
@@ -805,3 +820,62 @@ def test_le_spread_facture_est_celui_des_variantes_de_grille():
     grille = grille_factice(2)
     variantes = lancer_campagne.variantes_de_grille(grille)
     assert {v.spread_bps for v in variantes} == {SPREAD_BPS_DEFAUT}
+
+
+def test_le_lanceur_refuse_une_fenetre_qui_mord_la_frontiere_du_gel(tmp_path):
+    """Deux ancres de reserve coexistaient sans se parler.
+
+    `tronquer_hors_reserve` coupe a `dernier_ts_de_la_paire - 180 j`,
+    `folds.decouper` a `--fin-ms - 180 j` : la condition d'incoherence est
+    exactement « une paire cote au-dela de --fin-ms ». Mesure du panel sur les
+    105 paires reelles : a `--fin-ms = max(ts)` aucune paire ne mord la reserve,
+    a `--fin-ms = max(ts) - 30 j` les 105 la mordent, de 30,000 jours.
+    """
+    frontiere = 300 * JOUR_MS
+    grille = grille_factice(1, provenance=PROVENANCE | {"frontiere_reserve_ms": frontiere})
+    # Le gel s'est arrete a 300 j, les folds tiennent pour scelle tout ce qui
+    # suit 400 - 180 = 220 j : 80 jours de reserve deja vus par la grille.
+    with pytest.raises(ValueError, match="mord la frontiere"):
+        lancer_campagne.verifier_la_reserve(grille, fin_ms=FIN_MS)
+    # La meme grille passe des que la fenetre du lanceur est assez large.
+    assert lancer_campagne.verifier_la_reserve(grille, fin_ms=frontiere + 180 * JOUR_MS)
+
+
+def test_une_grille_sans_provenance_ne_peut_pas_etre_verifiee():
+    """Fail-closed : sans frontiere consignee, rien ne dit ce que le gel a vu."""
+    grille = grille_factice(1)
+    del grille["provenance"]
+    with pytest.raises(ValueError, match="provenance"):
+        lancer_campagne.verifier_la_reserve(grille, fin_ms=FIN_MS)
+
+
+def test_la_chaine_geler_puis_lancer_aboutit_sans_ligne_ecrite_a_la_main(tmp_path):
+    """Le chemin LEGITIME de l'operateur : `--geler` puis le lanceur.
+
+    Mesure du panel avant correction, sur cette meme sequence :
+      registre apres --geler : ABSENT
+      lancer_campagne.py -> EXIT=2
+      GARDE : aucune campagne enregistree : rien a verifier
+    """
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    registre_chemin = tmp_path / "registre.jsonl"
+    tableau = tmp_path / "candidate.md"
+    tableau.write_text("mesure")
+    mesures = tmp_path / "mesures.json"
+    mesures.write_text(json.dumps({
+        "agregats": {c.nom: {"sigma_pct": 1.375, "n_trades": 5000} for c in grille_a_balayer()},
+        "provenance": PROVENANCE,
+    }))
+    geler([c.nom for c in grille_a_balayer()[:4]], chemin=tmp_path / "grille_gelee.json",
+          tableau=tableau, mesures=mesures, registre=registre_chemin)
+
+    document = charger_grille(tmp_path / "grille_gelee.json")
+    registre = Registre(registre_chemin)
+    code = lancer(
+        racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+        grille=document, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+    )
+    assert code in (0, 1), "aucune garde ne doit tomber sur le chemin legitime"
+    verdicts = [c["verdict"] for c in registre.campagnes()]
+    assert verdicts[0] == "gel" and len(verdicts) == 2

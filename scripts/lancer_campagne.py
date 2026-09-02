@@ -34,9 +34,6 @@ from scripts.excedents_campagne import (  # noqa: E402
     sha_git_courant,
     univers_commun,
 )
-
-# Re-exportes : le lanceur reste le point d'entree unique du harnais, et un appelant n'a pas a
-# savoir dans lequel de ses deux modules la porte a ete rangee.
 from scripts.porte_campagne import (  # noqa: E402, F401
     EDGE_BORNE_BASSE_PCT,
     EDGE_ECONOMIQUE_PCT,
@@ -44,9 +41,17 @@ from scripts.porte_campagne import (  # noqa: E402, F401
     _portes,
     porte_complete,
 )
+
+# Re-exportes : le lanceur reste le point d'entree unique du harnais, et un appelant n'a pas a
+# savoir dans lequel de ses deux modules la porte a ete rangee.
+from scripts.rapport_campagne import (  # noqa: E402, F401
+    CONDUITE_ECRITE,
+    _rendre_declaration,
+    _rendre_rapport,
+)
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.validation import campagne, jackknife, romano_wolf  # noqa: E402
-from tbot.validation.folds import Fold, decouper  # noqa: E402
+from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
 from tbot.validation.journal_campagne import JournalSature  # noqa: E402
 from tbot.validation.registre import Registre, hash_gel, hash_grille  # noqa: E402
 
@@ -56,6 +61,9 @@ REGISTRE = RACINE / "data" / "registre_campagnes.jsonl"
 KLINES = RACINE / "data" / "klines"
 
 CAMPAGNES_MAX = 3
+RESERVE_JOURS = 180
+"""Tranche scellee du S9, identique au defaut de `folds.decouper` : c'est elle que la garde
+de frontiere oppose a l'ancre consignee au gel."""
 
 
 class _RegistreDeReference:
@@ -134,6 +142,38 @@ def mesures_de_grille(grille: dict) -> list[dict]:
     return [m for m in mesures if m["nom"] in attendus]
 
 
+def verifier_la_reserve(grille: dict, fin_ms: int, reserve_jours: int = RESERVE_JOURS) -> int:
+    """Refuse si la fenetre du lanceur MORD la frontiere de reserve consignee au gel.
+
+    Deux ancres coexistaient sans se parler : `tronquer_hors_reserve` coupe a
+    `dernier_ts_de_la_paire - 180 j`, `folds.decouper` a `--fin-ms - 180 j`. La condition
+    d'incoherence est exactement « une paire cote au-dela de `--fin-ms` » : tout `--fin-ms`
+    inferieur au dernier horodatage d'une paire fait mesurer le gel dans la tranche que les
+    folds tiennent pour scellee — et la garantie que `tronquer_hors_reserve` existe pour
+    porter (« un gel qui a vu la reserve est un mensonge ex-ante qu'aucun verdict ulterieur
+    ne rattrape ») est annulee sans qu'aucune sortie ne le signale.
+
+    La provenance du gel consigne son ancre GLOBALE ; on la compare ici a celle des folds.
+    Le sens du refus est asymetrique et voulu : un gel qui s'arrete AVANT la frontiere des
+    folds est conservateur (il a vu moins que ce qu'il pouvait), l'inverse est le mensonge.
+    """
+    provenance = grille.get("provenance")
+    if not provenance:
+        raise ValueError(
+            "grille gelee sans provenance : impossible de verifier que le gel n'a pas vu la "
+            "reserve du lanceur — relancer la passe de mesure et re-geler")
+    frontiere_gel = int(provenance["frontiere_reserve_ms"])
+    frontiere_folds = fin_ms - reserve_jours * JOUR_MS
+    if frontiere_gel > frontiere_folds:
+        raise ValueError(
+            f"la fenetre du lanceur mord la frontiere consignee au gel : le gel s'est arrete a "
+            f"{frontiere_gel}, les folds tiennent pour scelle tout ce qui suit "
+            f"{frontiere_folds} (--fin-ms {fin_ms} moins {reserve_jours} jours) — soit "
+            f"{(frontiere_gel - frontiere_folds) / JOUR_MS:.3f} jour(s) de reserve deja vus "
+            "par la grille qui doit y etre jugee")
+    return frontiere_folds
+
+
 def verifier_avant_run(registre: Registre, hash_execute: str) -> float:
     """Les deux gardes qui precedent tout calcul : la grille, puis le budget. Rend l'alpha
     disponible. `verifier_grille` leve sur un registre vide : sans declaration prealable, il
@@ -163,17 +203,6 @@ def declaration_ex_ante(variantes: list[dict], alpha: float, edge_economique: fl
              "sous_puissante": emds[v["nom"]] > edge_economique} for v in variantes]
 
 
-def _rendre_declaration(lignes: list[dict], alpha: float) -> str:
-    return "\n".join([
-        f"DECLARATION EX ANTE — alpha = {alpha}, puissance 0.80",
-        "| Variante | sigma | n | edge min. detectable | edge economique | sous-puissante |",
-        "|---|---|---|---|---|---|",
-        *(f"| {d['nom']} | {d['sigma']} | {d['n']} | {d['edge_minimal_detectable']:.6f} "
-          f"| {d['edge_economique']} | {'OUI' if d['sous_puissante'] else 'non'} |"
-          for d in lignes),
-    ])
-
-
 def consigner_verdict(
     registre: Registre, hash_grille: str, alpha: float, retenues: dict[str, bool],
     sha_git: str, hash_donnees: str, sous_puissantes: list[str] | tuple[str, ...] = (),
@@ -195,19 +224,6 @@ def code_de_sortie(retenues: dict[str, bool]) -> int:
     final, et reste un echec pour le script appelant.
     """
     return 0 if any(retenues.values()) else 1
-
-
-CONDUITE_ECRITE = """CONDUITE ECRITE — aucune variante ne passe la porte.
-
-« 0 sur N » est un RESULTAT FINAL, consigne avec son SHA git et son hash de
-grille. Aucune variante supplementaire n'est jamais evaluee sur ces donnees.
-Trois continuations legitimes, et trois seulement :
-  1. plus de donnees, avec la MEME grille ;
-  2. une nouvelle classe d'hypotheses, sur la tranche de reserve scellee ;
-  3. arret sans argent reel — l'issue par defaut.
-Chaque ligne de registre divise le budget alpha par deux, gels compris : la
-continuation 2 exige un re-gel, qui consomme un cran — apres elle il ne
-reste de budget que pour UNE campagne, pas deux."""
 
 
 def _correction_multiplicite(excedents, bloc, alpha, n_tirages, graine):
@@ -253,44 +269,39 @@ def _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages,
     }
 
 
-def _rendre_rapport(etat: dict) -> str:
-    """Le rapport humain. Les valeurs sont ecrites sans arrondi."""
-    lignes = [
-        f"# Campagne {etat['hash_grille']}", "",
-        f"- alpha du registre : {etat['alpha']}", f"- SHA git : {etat['sha_git']}",
-        f"- hash des donnees : {etat['hash_donnees']}", f"- verdict : {etat['verdict']}", "",
-        "## Declaration ex ante", "", _rendre_declaration(etat["declaration"], etat["alpha"]),
-        "", "## Verdict par variante", "",
-        "| Variante | Romano-Wolf | Bonferroni (repli) | jackknife | porte | conditions en "
-        "echec | somme d_t vs BTC (non testee) | retenue |",
-        "|---|---|---|---|---|---|---|---|",
-        *(f"| {nom} | {etat['rw'][nom]} | {etat['bonferroni'][nom]} "
-          f"| {etat['robustesse'].get(nom, 'non evalue')} | {etat['portes'][nom]['passe']} "
-          f"| {', '.join(etat['portes'][nom]['echecs']) or '—'} "
-          f"| {etat['portes'][nom]['seuil_economique_btc']} | {etat['retenues'][nom]} |"
-          for nom in sorted(etat["portes"])),
-    ]
-    if etat["sous_puissantes"]:
-        lignes += ["", "**Sous-puissantes (marquees, jamais retirees)** : "
-                   f"{', '.join(etat['sous_puissantes'])}"]
-    if not any(etat["retenues"].values()):
-        lignes += ["", "## Conduite", "", "```", CONDUITE_ECRITE, "```"]
-    return "\n".join(lignes) + "\n"
+def _gardes_d_entree(registre: Registre, grille: dict, folds: list[Fold], fin_ms: int) -> float:
+    """Tout ce qui doit tomber AVANT qu'un seul chiffre de campagne soit calcule.
+
+    Trois refus, dans cet ordre : un decoupage vide, une grille hors registre ou hors budget,
+    une fenetre qui mord la frontiere de reserve consignee au gel. Rend l'alpha du registre.
+    """
+    if not folds:
+        raise ValueError(
+            "aucun fold : la fenetre declaree ne laisse rien une fois la reserve retiree — "
+            "un decoupage vide n'est pas un resultat, c'est une configuration a corriger")
+    alpha = verifier_avant_run(registre, grille["hash_gel"])
+    verifier_la_reserve(grille, fin_ms)
+    return alpha
 
 
 def lancer(
     racine_klines: Path, racine_bases: Path, registre: Registre, grille: dict,
     strategie_fabrique: Callable[[campagne.Variante], object], folds: list[Fold], sortie: Path,
-    spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3, n_tirages: int = N_TIRAGES,
-    graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
+    fin_ms: int, spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3,
+    n_tirages: int = N_TIRAGES, graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
     mesures: list[dict] | None = None,
 ) -> int:
     """Les neuf etapes, dans l'ordre impose. Rend le code de sortie.
 
     `mesures` est un OVERRIDE DE TEST : en usage reel les sigma et n viennent du document gele,
     sous la garde de `hash_gel`.
+
+    `fin_ms` est la borne DECLAREE de la fenetre, celle dont `decouper` retranche la reserve.
+    Elle est exigee, et non deduite des folds : c'est elle que la garde de frontiere oppose a
+    l'ancre consignee au gel, et la deduire des folds rendrait la garde plus lache ou plus
+    dure selon la facon dont l'appelant a tape son appel.
     """
-    alpha = verifier_avant_run(registre, grille["hash_gel"])
+    alpha = _gardes_d_entree(registre, grille, folds, fin_ms)
     print(f"[1/9] grille {grille['hash_gel']} conforme au registre, alpha = {alpha}")
     scellees = mesures_de_grille(grille) if mesures is None else mesures
     declaration = declaration_ex_ante(scellees, alpha, edge_economique)
@@ -360,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             strategie_fabrique=_strategie_absente,
             folds=decouper(args.debut_ms, args.fin_ms,
                            max(v["horizon_ms"] for v in grille["variantes"])),
-            sortie=args.sortie, k_max=args.k_max,
+            sortie=args.sortie, fin_ms=args.fin_ms, k_max=args.k_max,
         )
     except (ValueError, KeyError, FileNotFoundError, JournalSature) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)

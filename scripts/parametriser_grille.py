@@ -30,34 +30,39 @@ relacher serait le contournement.
 import argparse
 import hashlib
 import json
-import math
-import statistics
 import sys
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Re-exportes : `mesurer_combinaison` et consorts restent lisibles depuis la passe qui les
+# orchestre, et les appelants n'ont pas a savoir dans lequel des deux modules ils vivent.
+from scripts.excedents_campagne import empreinte_donnees, sha_git_courant  # noqa: E402
+from scripts.mesures_grille import (  # noqa: E402, F401
+    ALPHA_MESURE,
+    MINIMUM_TRADES,
+    SORTIE_HORIZON,
+    agreger,
+    bougies_de,
+    mesurer_combinaison,
+    p75_bruit_pct,
+)
 from tbot.core.costs import PLANCHER_COUT_PCT  # noqa: E402
-from tbot.core.types import Candle  # noqa: E402
 from tbot.data.colonnes import PaireColonnes, charger, fenetre  # noqa: E402
-from tbot.engine.barrieres import SORTIE_SL, SORTIE_TP, Barrieres, evaluer  # noqa: E402
-from tbot.validation.campagne import effet_minimal_detectable  # noqa: E402
-from tbot.validation.registre import ALPHA_TOTAL, hash_gel, hash_grille  # noqa: E402
+from tbot.engine.barrieres import Barrieres  # noqa: E402
+from tbot.validation.registre import Registre, hash_gel, hash_grille  # noqa: E402
 
 MS_PAR_JOUR = 86_400_000
 JOURS_RESERVE = 180
 """Tranche scellee en fin de serie de CHAQUE paire, reservee au verdict final."""
+VERDICT_GEL = "gel"
+"""Libelle du verdict porte par la ligne de declaration de gel au registre."""
+
 JOURS_MESURE = 90
 """Fenetre de mesure, immediatement AVANT la reserve, bornee volontairement : 90 jours de
 bougies 1 minute font ~129 600 barres/paire, ~41 M evaluations de barrieres pour 10 paires
 x 32 combinaisons."""
-
-SORTIE_HORIZON = "horizon"
-"""Meme libelle que `campagne._fermer_les_touchees` : ni un TP ni un SL."""
 
 HORIZONS_MS = {"1h": 3600_000, "4h": 4 * 3600_000, "12h": 12 * 3600_000, "3j": 72 * 3600_000}
 ECHELLES_TP_PCT = (2.0, 3.0, 5.0, 8.0)
@@ -65,22 +70,11 @@ ECHELLES_TP_PCT = (2.0, 3.0, 5.0, 8.0)
 RAPPORTS = {"2:1": 2.0, "1:1": 1.0}
 """TP:SL. `sl_pct = tp_pct / rapport`."""
 
-ALPHA_MESURE = ALPHA_TOTAL * 0.5
-"""alpha de la COLONNE INDICATIVE du tableau, PAS celui de la campagne.
-
-Le lanceur lit son alpha DU REGISTRE, et le registre exige une declaration de gel avant
-tout run : la premiere campagne tourne donc a 0,0125, jamais a 0,025. L'effet detectable
-affiche ici est optimiste d'un cran, et le marquage sous-puissante peut BASCULER entre ce
-tableau et le lancement — mesure a sigma = 1,341 et n = 80 : 0,4622 ici contre 0,5007 au
-lanceur, de part et d'autre d'une porte economique a 0,5. Lire cette colonne comme un
-ordre de grandeur, jamais comme le verdict de puissance."""
-MINIMUM_TRADES = 2
-"""Sous deux trades il n'y a pas d'ecart-type : la mesure leve."""
-
 RACINE = Path(__file__).resolve().parent.parent / "data" / "klines"
 TABLEAU = RACINE.parent / "grille_candidate.md"
 GRILLE_GELEE = RACINE.parent / "grille_gelee.json"
 MESURES = RACINE.parent / "grille_mesures.json"
+REGISTRE = RACINE.parent / "registre_campagnes.jsonl"
 """Les agregats EXACTS de la passe, sans arrondi : c'est ce que `--geler` scelle dans le
 document gele, plutot que le tableau arrondi a 4 decimales."""
 
@@ -143,133 +137,6 @@ def fenetre_de_mesure(colonnes: PaireColonnes, jours: int = JOURS_MESURE) -> Pai
     return fenetre(colonnes, dernier - jours * MS_PAR_JOUR, dernier + 1)
 
 
-def bougies_de(colonnes: PaireColonnes) -> list[Candle]:
-    """Materialise la fenetre de mesure : `evaluer` raisonne sur des `Candle`."""
-    return [
-        Candle(open_time_ms=int(t), open=float(o), high=float(h), low=float(b),
-               close=float(c), volume=float(v))
-        for t, o, h, b, c, v in zip(*colonnes.tableaux(), strict=True)
-    ]
-
-
-def _trades(
-    bougies: list[Candle], horizon_ms: int, barrieres: Barrieres
-) -> list[tuple[str, float, float]]:
-    """Trades NON CHEVAUCHANTS : une position a la fois, dans l'ordre du moteur.
-
-    Entree a l'ouverture de la barre i ; barrieres evaluees intrabarre des CETTE barre (le
-    moteur remplit puis evalue au meme pas) ; a defaut, sortie a l'OUVERTURE de la premiere
-    barre a `horizon_ms` ou plus de l'entree. La barre suivante est la prochaine entree
-    eligible, comme une intention emise au pas j se remplit a j+1. Le chevauchement
-    multiplierait `n_trades` par la duree de l'horizon, divisant d'autant l'effet detectable.
-    """
-    sorties: list[tuple[str, float, float]] = []
-    n = len(bougies)
-    i = 0
-    while i < n:
-        entree = bougies[i]
-        entree_px, entree_ts = entree.open, entree.open_time_ms
-        j, ferme = i, None
-        while j < n:
-            bougie = bougies[j]
-            touche = evaluer(barrieres, entree_px, bougie)
-            if touche is not None:
-                ferme = touche
-                break
-            if bougie.open_time_ms - entree_ts >= horizon_ms:
-                ferme = (SORTIE_HORIZON, bougie.open)
-                break
-            j += 1
-        if ferme is None:
-            # La fenetre s'arrete avant l'expiration : cette position n'a pas de
-            # sortie observee. La fermer au dernier close inventerait un trade.
-            break
-        sorties.append((ferme[0], entree_px, ferme[1]))
-        i = j + 1
-    return sorties
-
-
-def p75_bruit_pct(bougies: list[Candle], horizon_ms: int) -> float:
-    """p75 de |rendement| sur l'horizon, en %. C'est l'echelle du bruit que le stop doit
-    franchir pour ne pas etre declenche par le marche lui-meme."""
-    ts = np.fromiter((b.open_time_ms for b in bougies), dtype=np.int64, count=len(bougies))
-    close = np.fromiter((b.close for b in bougies), dtype=np.float64, count=len(bougies))
-    cible = np.searchsorted(ts, ts + horizon_ms, side="left")
-    valides = cible < ts.size
-    if not valides.any():
-        raise ValueError(f"fenetre de {int(ts[-1]) - int(ts[0])} ms plus courte que l'horizon "
-                         f"de {horizon_ms} ms : le bruit n'y est pas mesurable")
-    ecarts = np.abs(close[cible[valides]] / close[valides] - 1.0) * 100.0
-    return float(np.percentile(ecarts, 75))
-
-
-def mesurer_combinaison(
-    bougies: list[Candle], horizon_ms: int, barrieres: Barrieres, cout_pct: float,
-    alpha: float = ALPHA_MESURE,
-) -> dict:
-    """Les grandeurs qui decident d'un point de la grille, sur une paire.
-
-    `stop_sous_le_bruit` est SIGNALE, jamais corrige : sous 2 x p75(|r|) c'est le marche qui
-    declenche le stop, pas la strategie, et l'arbitrage appartient a l'operateur.
-    """
-    sorties = _trades(bougies, horizon_ms, barrieres)
-    n = len(sorties)
-    if n < MINIMUM_TRADES:
-        raise ValueError(f"{n} trade(s) sur {len(bougies)} barres a l'horizon {horizon_ms} ms :"
-                         " une dispersion n'est pas estimable, et une valeur de repli ferait "
-                         "passer une combinaison non mesuree pour une combinaison mesuree")
-    rendements = [(sortie / entree - 1.0) * 100.0 - cout_pct for _, entree, sortie in sorties]
-    sigma = statistics.stdev(rendements)
-    if sigma <= 0.0:
-        raise ValueError(f"dispersion nulle sur {n} trades : aucun effet n'y est detectable")
-    motifs = Counter(raison for raison, _, _ in sorties)
-    p75 = p75_bruit_pct(bougies, horizon_ms)
-    return {
-        "n_trades": n,
-        "part_tp": motifs[SORTIE_TP] / n,
-        "part_sl": motifs[SORTIE_SL] / n,
-        "part_time_stop": motifs[SORTIE_HORIZON] / n,
-        "rendement_moyen_pct": statistics.fmean(rendements),
-        "sigma_pct": sigma,
-        "edge_minimal_detectable": effet_minimal_detectable(sigma, n, alpha),
-        "p75_bruit_pct": p75,
-        "stop_sous_le_bruit": bool(barrieres.sl_pct < 2.0 * p75),
-        "duree_ms": bougies[-1].open_time_ms - bougies[0].open_time_ms,
-    }
-
-
-def agreger(mesures: list[dict], alpha: float = ALPHA_MESURE) -> dict:
-    """Met en commun les mesures par paire d'une meme combinaison.
-
-    Les trades sont MIS EN COMMUN, pas moyennes : l'effet minimal detectable depend du `n`
-    total, et moyenner dix effets par paire annoncerait une campagne dix fois moins sensible.
-    """
-    if not mesures:
-        raise ValueError("aucune mesure a agreger")
-    n = sum(m["n_trades"] for m in mesures)
-    moyenne = sum(m["rendement_moyen_pct"] * m["n_trades"] for m in mesures) / n
-    variance = sum(
-        (m["n_trades"] - 1) * m["sigma_pct"] ** 2
-        + m["n_trades"] * (m["rendement_moyen_pct"] - moyenne) ** 2
-        for m in mesures
-    ) / (n - 1)
-    jours = sum(m["duree_ms"] for m in mesures) / MS_PAR_JOUR
-    sigma = math.sqrt(variance)
-    return {
-        "n_trades": n,
-        "trades_par_30j": n * 30.0 / jours,
-        "part_tp": sum(m["part_tp"] * m["n_trades"] for m in mesures) / n,
-        "part_sl": sum(m["part_sl"] * m["n_trades"] for m in mesures) / n,
-        "part_time_stop": sum(m["part_time_stop"] * m["n_trades"] for m in mesures) / n,
-        "rendement_moyen_pct": moyenne,
-        "sigma_pct": sigma,
-        "edge_minimal_detectable": effet_minimal_detectable(sigma, n, alpha),
-        "p75_bruit_pct": statistics.median(m["p75_bruit_pct"] for m in mesures),
-        "paires_stop_sous_le_bruit": sum(1 for m in mesures if m["stop_sous_le_bruit"]),
-        "paires": len(mesures),
-    }
-
-
 def paires_ordonnees(racine: Path) -> list[str]:
     """Ordre deterministe par sha256 du nom — voir le module pour le pourquoi."""
     noms = sorted(p.stem.replace("_", "/") for p in Path(racine).glob("*.parquet"))
@@ -325,15 +192,19 @@ def rendre_tableau(lignes: list[str], preuves: list[str]) -> str:
 
 
 def mesurer(racine: Path, taille: int) -> tuple[list[str], list[str], dict]:
-    """Balaie la grille. Rend (lignes du tableau, preuves, agregats par nom de variante)."""
+    """Balaie la grille. Rend (lignes du tableau, preuves, agregats, provenance)."""
     combinaisons = grille_a_balayer()
     par_combinaison: dict[str, list[dict]] = {c.nom: [] for c in combinaisons}
-    preuves = []
+    preuves, mesurees, frontieres, debuts, fins = [], [], [], [], []
     for pair in echantillon(racine, taille):
         colonnes = charger(racine, pair)
         dernier_donnees = int(colonnes.open_time_ms[-1])
         bougies = bougies_de(fenetre_de_mesure(tronquer_hors_reserve(colonnes)))
         dernier_mesure = bougies[-1].open_time_ms
+        mesurees.append(pair)
+        frontieres.append(dernier_donnees - JOURS_RESERVE * MS_PAR_JOUR)
+        debuts.append(bougies[0].open_time_ms)
+        fins.append(dernier_mesure)
         preuves.append(f"| {pair} | {dernier_donnees} | {dernier_mesure} | "
                        f"{(dernier_donnees - dernier_mesure) / MS_PAR_JOUR:.4f} |")
         print(f"{pair}: {len(bougies)} bougies mesurees, dernier ts {bougies[-1].open_time_ms} "
@@ -342,18 +213,71 @@ def mesurer(racine: Path, taille: int) -> tuple[list[str], list[str], dict]:
             par_combinaison[combinaison.nom].append(mesurer_combinaison(
                 bougies, combinaison.horizon_ms, combinaison.barrieres, PLANCHER_COUT_PCT))
     agregats = {c.nom: agreger(par_combinaison[c.nom]) for c in combinaisons}
-    return [_ligne(c, agregats[c.nom]) for c in combinaisons], preuves, agregats
+    provenance = {
+        "paires": sorted(mesurees),
+        "jours_reserve": JOURS_RESERVE,
+        "fenetre_mesure_debut_ms": min(debuts),
+        "fenetre_mesure_fin_ms": max(fins),
+        # ANCRE GLOBALE : le maximum des frontieres per-paire, donc le point le plus
+        # tardif qu'une mesure de cette passe ait PU atteindre. `tronquer_hors_reserve`
+        # ancre sur le dernier ts de CHAQUE paire tandis que `folds.decouper` ancre sur
+        # `--fin-ms` : consigner le max rend l'ecart opposable au lancement, au lieu de le
+        # laisser dependre de l'etalement des derniers horodatages.
+        "frontiere_reserve_ms": max(frontieres),
+        "hash_donnees": empreinte_donnees(racine),
+        "sha_git": sha_git_courant(),
+    }
+    return [_ligne(c, agregats[c.nom]) for c in combinaisons], preuves, agregats, provenance
+
+
+def sorties_de(racine: Path) -> tuple[Path, Path, Path]:
+    """(tableau, grille gelee, mesures) a cote du magasin designe par `--racine`.
+
+    `--racine` redirigeait la LECTURE sans rediriger les ecritures : mesurer sur un
+    magasin quelconque ecrasait `data/grille_mesures.json`, et `--geler` scellait ces
+    mesures dans la grille canonique sans laisser trace de leur origine.
+    """
+    base = Path(racine).parent
+    return (base / "grille_candidate.md", base / "grille_gelee.json",
+            base / "grille_mesures.json")
+
+
+def declarer_le_gel(registre: Registre, hash_du_gel: str, provenance: dict) -> float | None:
+    """Ecrit la ligne de gel au registre. Rend l'alpha consomme, ou None si deja declaree.
+
+    Sans elle, `verifier_avant_run` levait « aucune campagne enregistree : rien a
+    verifier » et la chaine documentee — `--geler` puis `lancer_campagne.py` — sortait en
+    code 2 sur son chemin LEGITIME. L'operateur devait fabriquer a la main une ligne du
+    journal append-only qui est precisement l'ancre anti-p-hacking du lot, en choisissant
+    lui-meme un hash dont le champ porte un autre nom (`hash_grille` au registre pour la
+    valeur de `hash_gel`).
+
+    Un cran se paie a la LIGNE : re-geler le MEME document ne doit pas en consommer un
+    second, sans quoi une simple relance de `--geler` retirerait une campagne du budget.
+    """
+    lignes = registre.campagnes()
+    if lignes and lignes[-1]["hash_grille"] == hash_du_gel:
+        return None
+    alpha = registre.alpha_disponible()
+    registre.enregistrer(hash_du_gel, alpha, VERDICT_GEL, provenance["sha_git"],
+                         provenance["hash_donnees"])
+    return alpha
 
 
 def geler(noms: list[str], chemin: Path = GRILLE_GELEE, tableau: Path = TABLEAU,
-          mesures: Path = MESURES) -> dict:
-    """Ecrit la grille gelee, les mesures qu'elle a vues, et l'empreinte des deux.
+          mesures: Path = MESURES, registre: Path = REGISTRE) -> dict:
+    """Ecrit la grille gelee, sa provenance, et DECLARE le gel au registre.
 
     Le budget S7.3 tient 4 a 6 variantes : au-dela, Romano-Wolf mange l'effet cherche.
     Les `sigma` et `n` sceles sont ceux que CETTE passe a mesures — le lanceur les relit
     pour sa declaration ex ante au lieu de les recevoir a la main — et `hash_gel` les
-    couvre : sans quoi ils seraient sa seule entree hors garde anti-retouche, alors qu'ils
-    decident du marquage sous-puissante.
+    couvre, comme il couvre la provenance : sans quoi elles seraient les seules entrees
+    du lanceur hors garde anti-retouche.
+
+    La PROVENANCE dit de quoi la grille a ete tiree : fenetre de mesure, frontiere de
+    reserve (ancre globale), empreinte du magasin, SHA git. La campagne consigne deja son
+    `hash_donnees` a chaque verdict ; sans symetrie, rien n'empechait de mesurer sur un
+    sous-echantillon favorable puis de geler, et aucun verdict ulterieur ne l'aurait revele.
     """
     if not tableau.exists():
         raise FileNotFoundError(f"{tableau} absent : on ne gele pas une grille non mesuree")
@@ -361,17 +285,26 @@ def geler(noms: list[str], chemin: Path = GRILLE_GELEE, tableau: Path = TABLEAU,
         raise FileNotFoundError(f"{mesures} absent : le gel scelle des sigma et n mesures")
     if not 4 <= len(noms) <= 6:
         raise ValueError(f"{len(noms)} variantes : la spec S7.3 en tient 4 a 6")
+    document = json.loads(mesures.read_text())
+    for cle in ("agregats", "provenance"):
+        if cle not in document:
+            raise ValueError(f"{mesures} sans {cle!r} : relancer la passe de mesure — un gel "
+                             "sans provenance ne dit pas de quelles donnees il a ete tire")
+    agregats, provenance = document["agregats"], document["provenance"]
     connues = {c.nom: c for c in grille_a_balayer()}
-    agregats = json.loads(mesures.read_text())
     inconnues = [n for n in noms if n not in connues or n not in agregats]
     if inconnues:
         raise ValueError(f"variantes hors grille balayee ou non mesurees : {', '.join(inconnues)}")
     variantes = [connues[nom].en_variante() for nom in noms]
     contenu = {"variantes": variantes, "hash_grille": hash_grille(variantes),
                "mesures": [{"nom": n, "sigma": agregats[n]["sigma_pct"],
-                            "n": agregats[n]["n_trades"]} for n in noms]}
+                            "n": agregats[n]["n_trades"]} for n in noms],
+               "provenance": provenance}
     contenu["hash_gel"] = hash_gel(contenu)
     chemin.write_text(json.dumps(contenu, sort_keys=True, indent=2) + "\n")
+    alpha = declarer_le_gel(Registre(registre), contenu["hash_gel"], provenance)
+    print(f"Gel declare au registre {registre} : alpha consomme {alpha}" if alpha is not None
+          else f"Gel deja declare au registre {registre} : aucun cran d'alpha consomme")
     return contenu
 
 
@@ -381,15 +314,20 @@ def main(argv: list[str] | None = None) -> int:
     parseur.add_argument("--racine", type=Path, default=RACINE, help="magasin de bougies")
     parseur.add_argument("--geler", nargs="*", metavar="NOM",
                          help="geste de l'operateur : gele 4 a 6 variantes deja mesurees")
+    parseur.add_argument("--registre", type=Path, default=REGISTRE,
+                         help="registre de multiplicite ou la declaration de gel est ecrite")
     args = parseur.parse_args(argv)
+    tableau, gelee, mesures = sorties_de(args.racine)
     if args.geler is not None:
-        contenu = geler(args.geler)
-        print(f"Grille gelee dans {GRILLE_GELEE} — hash de gel {contenu['hash_gel']}")
+        contenu = geler(args.geler, chemin=gelee, tableau=tableau, mesures=mesures,
+                        registre=args.registre)
+        print(f"Grille gelee dans {gelee} — hash de gel {contenu['hash_gel']}")
         return 0
-    lignes, preuves, agregats = mesurer(args.racine, args.paires)
-    TABLEAU.write_text(rendre_tableau(lignes, preuves))
-    MESURES.write_text(json.dumps(agregats, sort_keys=True, indent=2) + "\n")
-    print(f"\n{len(lignes)} combinaisons mesurees -> {TABLEAU} et {MESURES}")
+    lignes, preuves, agregats, provenance = mesurer(args.racine, args.paires)
+    tableau.write_text(rendre_tableau(lignes, preuves))
+    mesures.write_text(json.dumps({"agregats": agregats, "provenance": provenance},
+                                  sort_keys=True, indent=2) + "\n")
+    print(f"\n{len(lignes)} combinaisons mesurees -> {tableau} et {mesures}")
     print("Le gel est un geste humain : relire le tableau, puis --geler.")
     return 0
 

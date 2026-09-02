@@ -16,18 +16,27 @@ import pytest
 from scripts.parametriser_grille import (
     JOURS_RESERVE,
     MS_PAR_JOUR,
+    VERDICT_GEL,
     geler,
     grille_a_balayer,
     mesurer_combinaison,
+    sorties_de,
     tronquer_hors_reserve,
 )
 from tbot.core.types import Candle
 from tbot.data.colonnes import PaireColonnes
 from tbot.engine.barrieres import Barrieres
-from tbot.validation.registre import hash_gel, hash_grille
+from tbot.validation.registre import Registre, hash_gel, hash_grille
 
 PAS_MS = 60_000
 """Bougies 1 minute, comme le magasin."""
+
+PROVENANCE = {
+    "paires": ["BTC/USDT"], "jours_reserve": JOURS_RESERVE,
+    "fenetre_mesure_debut_ms": 0, "fenetre_mesure_fin_ms": 100,
+    "frontiere_reserve_ms": 100, "hash_donnees": "d0", "sha_git": "sha0",
+}
+"""Ce que la passe de mesure consigne : de quelles donnees la grille a ete tiree."""
 
 
 def bougies_synthetiques(
@@ -161,8 +170,11 @@ def passe_mesuree(tmp_path) -> tuple[Path, Path]:
     tableau.write_text("mesure")
     mesures = tmp_path / "mesures.json"
     mesures.write_text(json.dumps({
-        c.nom: {"sigma_pct": 1.375 + i / 100.0, "n_trades": 5000 + i}
-        for i, c in enumerate(grille_a_balayer())
+        "agregats": {
+            c.nom: {"sigma_pct": 1.375 + i / 100.0, "n_trades": 5000 + i}
+            for i, c in enumerate(grille_a_balayer())
+        },
+        "provenance": PROVENANCE,
     }))
     return tableau, mesures
 
@@ -203,8 +215,10 @@ def test_le_gel_ecrit_les_variantes_et_un_hash_stable(tmp_path):
     noms = [c.nom for c in grille_a_balayer()[:5]]
     chemin = tmp_path / "gelee.json"
 
-    contenu = geler(noms, chemin=chemin, tableau=tableau, mesures=mesures)
-    inverse = geler(list(reversed(noms)), chemin=chemin, tableau=tableau, mesures=mesures)
+    contenu = geler(noms, chemin=chemin, tableau=tableau, mesures=mesures,
+                    registre=tmp_path / "registre.jsonl")
+    inverse = geler(list(reversed(noms)), chemin=chemin, tableau=tableau, mesures=mesures,
+                    registre=tmp_path / "registre.jsonl")
 
     assert contenu["hash_grille"] == inverse["hash_grille"]
     assert [v["nom"] for v in contenu["variantes"]] == noms
@@ -216,8 +230,9 @@ def test_le_gel_scelle_les_sigma_et_n_mesures(tmp_path):
     la seule entree qui echapperait a la garde anti-retouche."""
     tableau, mesures = passe_mesuree(tmp_path)
     noms = [c.nom for c in grille_a_balayer()[:4]]
-    contenu = geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures)
-    attendus = json.loads(mesures.read_text())
+    contenu = geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures,
+                    registre=tmp_path / "registre.jsonl")
+    attendus = json.loads(mesures.read_text())["agregats"]
     par_nom = {m["nom"]: m for m in contenu["mesures"]}
     assert sorted(par_nom) == sorted(noms)
     for nom in noms:
@@ -230,7 +245,8 @@ def test_le_hash_de_gel_couvre_les_mesures(tmp_path):
     pas. C'est `hash_gel` qui rend la retouche detectable."""
     tableau, mesures = passe_mesuree(tmp_path)
     noms = [c.nom for c in grille_a_balayer()[:4]]
-    contenu = geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures)
+    contenu = geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures,
+                    registre=tmp_path / "registre.jsonl")
 
     truque = json.loads(json.dumps(contenu))
     truque["mesures"][0]["n"] = 50
@@ -244,4 +260,86 @@ def test_une_variante_hors_grille_balayee_ne_peut_pas_etre_gelee(tmp_path):
     tableau, mesures = passe_mesuree(tmp_path)
     noms = [c.nom for c in grille_a_balayer()[:3]] + ["6h-tp4-2c1"]
     with pytest.raises(ValueError, match="hors grille"):
-        geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures)
+        geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures,
+              registre=tmp_path / "registre.jsonl")
+
+
+# --------------------------------------------------------------------------
+# T8 : la chaine gel -> declaration -> lancement aboutit.
+# --------------------------------------------------------------------------
+
+
+def test_le_gel_ecrit_la_declaration_au_registre(tmp_path):
+    """Sans cette ligne, `verifier_avant_run` levait « aucune campagne enregistree »
+    et la chaine documentee — `--geler` puis `lancer_campagne.py` — sortait en code
+    2 sur son chemin LEGITIME. L'operateur devait fabriquer a la main une ligne du
+    journal append-only qui est precisement l'ancre anti-p-hacking du lot."""
+    tableau, mesures = passe_mesuree(tmp_path)
+    registre = tmp_path / "registre.jsonl"
+    contenu = geler([c.nom for c in grille_a_balayer()[:4]], chemin=tmp_path / "gelee.json",
+                    tableau=tableau, mesures=mesures, registre=registre)
+    lignes = Registre(registre).campagnes()
+    assert len(lignes) == 1
+    assert lignes[0]["hash_grille"] == contenu["hash_gel"]
+    assert lignes[0]["verdict"] == VERDICT_GEL
+    assert lignes[0]["alpha_consomme"] == 0.025
+    assert (lignes[0]["sha_git"], lignes[0]["hash_donnees"]) == (
+        PROVENANCE["sha_git"], PROVENANCE["hash_donnees"])
+
+
+def test_re_geler_le_meme_document_ne_consomme_pas_un_second_cran(tmp_path):
+    """Un cran se paie a la LIGNE. Relancer `--geler` sur le meme document
+    retirerait une campagne du budget pour rien."""
+    tableau, mesures = passe_mesuree(tmp_path)
+    registre = tmp_path / "registre.jsonl"
+    noms = [c.nom for c in grille_a_balayer()[:4]]
+    for _ in range(3):
+        geler(noms, chemin=tmp_path / "gelee.json", tableau=tableau, mesures=mesures,
+              registre=registre)
+    assert len(Registre(registre).campagnes()) == 1
+
+
+def test_le_document_gele_porte_sa_provenance(tmp_path):
+    """La campagne consigne `hash_donnees` a chaque verdict ; sans symetrie, rien
+    n'empechait de mesurer sur un sous-echantillon favorable puis de geler."""
+    tableau, mesures = passe_mesuree(tmp_path)
+    contenu = geler([c.nom for c in grille_a_balayer()[:4]], chemin=tmp_path / "gelee.json",
+                    tableau=tableau, mesures=mesures, registre=tmp_path / "registre.jsonl")
+    assert contenu["provenance"] == PROVENANCE
+    assert set(PROVENANCE) == {
+        "paires", "jours_reserve", "fenetre_mesure_debut_ms", "fenetre_mesure_fin_ms",
+        "frontiere_reserve_ms", "hash_donnees", "sha_git",
+    }
+
+
+def test_la_provenance_est_couverte_par_le_hash_de_gel(tmp_path):
+    """Retoucher la frontiere consignee doit faire diverger l'empreinte : c'est
+    elle que le lanceur oppose a sa propre fenetre."""
+    tableau, mesures = passe_mesuree(tmp_path)
+    contenu = geler([c.nom for c in grille_a_balayer()[:4]], chemin=tmp_path / "gelee.json",
+                    tableau=tableau, mesures=mesures, registre=tmp_path / "registre.jsonl")
+    truque = json.loads(json.dumps(contenu))
+    truque["provenance"]["frontiere_reserve_ms"] = 0
+    assert hash_grille(truque["variantes"]) == contenu["hash_grille"]
+    assert hash_gel(truque) != contenu["hash_gel"]
+
+
+def test_un_gel_sans_provenance_est_refuse(tmp_path):
+    """Fail-closed : un gel sans provenance ne dit pas de quelles donnees il vient."""
+    tableau, _ = passe_mesuree(tmp_path)
+    mesures = tmp_path / "sans_provenance.json"
+    mesures.write_text(json.dumps({
+        "agregats": {c.nom: {"sigma_pct": 1.0, "n_trades": 10} for c in grille_a_balayer()}
+    }))
+    with pytest.raises(ValueError, match="provenance"):
+        geler([c.nom for c in grille_a_balayer()[:4]], chemin=tmp_path / "gelee.json",
+              tableau=tableau, mesures=mesures, registre=tmp_path / "registre.jsonl")
+
+
+def test_racine_route_aussi_les_sorties(tmp_path):
+    """`--racine` redirigeait la LECTURE sans rediriger les ecritures : mesurer sur
+    un magasin quelconque ecrasait les livrables canoniques de `data/`."""
+    tableau, gelee, mesures = sorties_de(tmp_path / "klines")
+    assert tableau.parent == gelee.parent == mesures.parent == tmp_path
+    assert (tableau.name, gelee.name, mesures.name) == (
+        "grille_candidate.md", "grille_gelee.json", "grille_mesures.json")

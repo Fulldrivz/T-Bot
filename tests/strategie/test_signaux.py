@@ -101,3 +101,19 @@ def test_fade_avec_moins_de_31_vivantes_leve():
     vue = _vue_avec_chute(-0.05, n=20)
     with pytest.raises(ValueError, match="31"):
         FadeDeSpike({"X/USDT": -0.03}).tire(vue, 20 * MINUTE_MS)
+
+
+def test_saisonnalite_tire_aux_heures_favorables_seulement():
+    from tbot.strategie.signaux import Saisonnalite
+    signal = Saisonnalite(frozenset({3, 7, 21}))
+    vue = _vue_neutre()
+    ts_h3 = 3 * 3_600_000 + 5 * MINUTE_MS
+    ts_h4 = 4 * 3_600_000 + 5 * MINUTE_MS
+    assert signal.tire(vue, ts_h3) is True
+    assert signal.tire(vue, ts_h4) is False
+
+
+def test_saisonnalite_sans_heure_leve():
+    from tbot.strategie.signaux import Saisonnalite
+    with pytest.raises(ValueError, match="heure"):
+        Saisonnalite(frozenset())

@@ -83,3 +83,26 @@ class FadeDeSpike:
             return False               # fenetre trouee : rien a mesurer, on n'entre pas
         rendement = float(vue.close[-1] / vue.close[-largeur] - 1.0)
         return rendement < seuil
+
+
+HEURE_MS = 3_600_000
+
+
+@dataclass(frozen=True, slots=True)
+class Saisonnalite:
+    """Les seances du trader (« 7h-9h », « 10h30 », « 12h30 ») : la crypto cote
+    24/7 mais a des seances. Entrer seulement aux heures UTC dont le rendement
+    forward net mesure au train est le meilleur (top-3)."""
+
+    heures: frozenset[int]
+    nom: str = "saisonnalite"
+
+    def __post_init__(self) -> None:
+        if not self.heures:
+            raise ValueError("aucune heure favorable : un signal qui ne tire jamais ne mesure rien")
+        hors_cadran = self.heures - set(range(24))
+        if hors_cadran:
+            raise ValueError(f"heure(s) hors cadran : {sorted(hors_cadran)}")
+
+    def tire(self, vue: PaireColonnes, ts_ms: int) -> bool:
+        return int((ts_ms // HEURE_MS) % 24) in self.heures

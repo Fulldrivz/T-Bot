@@ -22,7 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from scripts import armement_signaux, mesurer_signaux  # noqa: E402
+from scripts import armement_signaux, mesurer_signaux, rapport_signaux  # noqa: E402
 from scripts.mesurer_signaux import (  # noqa: E402
     CODE_ABSTENTION,
     CODE_GAGNANT,
@@ -35,7 +35,7 @@ from scripts.mesurer_signaux import (  # noqa: E402
     gagnant,
     pseudo_fold,
 )
-from scripts.rapport_signaux import rendre  # noqa: E402
+from scripts.rapport_signaux import Identite, chemins_de_passe, rendre  # noqa: E402
 from tbot.core.types import Candle  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.engine.barrieres import Barrieres  # noqa: E402
@@ -56,6 +56,22 @@ VARIANTES = [
     Variante("passe-1h", HEURE_MS, Barrieres(3.0, 3.0), SPREAD_BPS_PASSE),
     Variante("passe-4h", 4 * HEURE_MS, Barrieres(8.0, 4.0), SPREAD_BPS_PASSE),
 ]
+
+IDENTITE = Identite(0, 400 * JOUR_MS, "c184ee9ac8ac792e")
+"""La fenetre declaree et le hash de gel de la grille : ce qui NOMME le livrable.
+Le hash est celui de la grille gelee reelle — le nom du fichier doit le porter."""
+
+
+def livrables(sortie: Path, extension: str) -> list[Path]:
+    """Les livrables ecrits sous `sortie`, par ordre de numero de passe."""
+    return sorted(Path(sortie).glob(f"signaux_candidats_*.{extension}"))
+
+
+def livrable(sortie: Path, extension: str) -> Path:
+    """L'unique livrable d'une passe. Leve si la passe en a ecrit zero ou deux."""
+    trouves = livrables(sortie, extension)
+    assert len(trouves) == 1, f"une passe ecrit UN livrable, trouve {[p.name for p in trouves]}"
+    return trouves[0]
 
 
 def marche_et_fold(tmp_path, paires: int = 3) -> tuple:
@@ -202,13 +218,13 @@ def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
     porte le sha, et AUCUN horodatage consomme n'atteint le test reel."""
     racine, fold, _paires = marche_et_fold(tmp_path)
     sortie = tmp_path / "out"
-    resultat = executer_la_passe(racine, [fold], variantes=VARIANTES, racine_sortie=sortie)
-    assert (sortie / "signaux_candidats.md").exists()
-    assert (sortie / "signaux_candidats.json").exists()
+    resultat = executer_la_passe(racine, [fold], VARIANTES, sortie, IDENTITE)
+    assert livrable(sortie, "md").exists()
+    assert livrable(sortie, "json").exists()
     # etancheite : le max des ts de sortie de TOUS les ledgers < train_fin du fold reel
     assert resultat["ts_max_consomme"] < fold.train_fin_ms
 
-    document = json.loads((sortie / "signaux_candidats.json").read_text())
+    document = json.loads(livrable(sortie, "json").read_text())
     assert document["sha_git"] and len(document["sha_git"]) == 40
     assert document["ts_max_consomme"] == resultat["ts_max_consomme"]
     assert document["lignes"] == resultat["lignes"]
@@ -216,7 +232,7 @@ def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
         {"fold": 0, "ts_max": resultat["ts_max_consomme"],
          "train_fin_ms": fold.train_fin_ms,
          "marge_jours": (fold.train_fin_ms - resultat["ts_max_consomme"]) / JOUR_MS}]
-    tableau = (sortie / "signaux_candidats.md").read_text()
+    tableau = livrable(sortie, "md").read_text()
     assert document["sha_git"] in tableau
     assert str(fold.train_fin_ms) in tableau
 
@@ -226,10 +242,10 @@ def test_la_passe_rend_toujours_les_quatre_signaux(tmp_path):
     meme muet, sinon « creux gagne » ne serait plus qu'une affirmation sans son
     refutateur. Un couple par (signal, variante), jamais moins."""
     racine, fold, _paires = marche_et_fold(tmp_path)
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     couples = {(x["signal"], x["variante"]) for x in resultat["lignes"]}
     assert couples == {(nom, v.nom) for nom in NOMS_SIGNAUX for v in VARIANTES}
-    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    tableau = livrable(tmp_path / "out", "md").read_text()
     assert all(nom in tableau for nom in NOMS_SIGNAUX)
 
 
@@ -245,8 +261,8 @@ def test_le_json_porte_la_decomposition_et_elle_redonne_l_agregat(tmp_path):
     qui redonne l'edge agrege compare a la barre.
     """
     racine, fold, paires = marche_et_fold(tmp_path)
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
-    document = json.loads((tmp_path / "out" / "signaux_candidats.json").read_text())
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    document = json.loads(livrable(tmp_path / "out", "json").read_text())
     assert document["lignes"] == resultat["lignes"]
 
     actives = [x for x in document["lignes"] if x["n_trades_total"] > 0]
@@ -273,7 +289,7 @@ def test_la_decomposition_dit_sur_combien_de_paires_repose_un_agregat(tmp_path):
     trades d'une cellule sont-ils etales sur l'univers, ou epingles sur quelques
     paires ? Le compte par paire y repond depuis le seul artefact."""
     racine, fold, paires = marche_et_fold(tmp_path)
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     active = max(resultat["lignes"], key=lambda x: x["n_trades_total"])
     assert active["n_trades_total"] > 0, "la fixture doit produire au moins un trade"
     assert active["trades_par_paire"], "un couple qui trade nomme les paires qu'il a tradees"
@@ -291,7 +307,7 @@ def test_la_passe_ne_lit_jamais_le_test_reel_du_fold(tmp_path):
     racine, fold, _paires = marche_et_fold(tmp_path)
     pseudo = pseudo_fold(fold)
     assert pseudo.test_fin_ms == fold.train_fin_ms
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     assert resultat["ts_max_consomme"] < pseudo.test_fin_ms
 
 
@@ -300,9 +316,9 @@ def test_l_abstention_est_consignee_avec_ses_chiffres(tmp_path):
     une mesure : le tableau nomme le meilleur couple de CHAQUE signal et ses
     trois chiffres, y compris ceux des signaux muets."""
     racine, fold, _paires = marche_et_fold(tmp_path)
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     assert resultat["gagnant"] is None, "la fixture doit produire une abstention"
-    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    tableau = livrable(tmp_path / "out", "md").read_text()
     assert "ABSTENTION" in tableau
     for signal in NOMS_SIGNAUX:
         couple = mesurer_signaux.meilleur_couple(resultat["lignes"], signal)
@@ -324,6 +340,10 @@ compte rendu de la branche l'a dite « recalee uniquement sur la frequence » : 
 manque DEUX barres sur trois, et c'est ce que le verdict doit imprimer."""
 
 
+PROVENANCE = {"debut_ms": 0, "fin_ms": 400 * JOUR_MS, "hash_gel": "c184ee9ac8ac792e",
+              "sha_git": "0" * 40, "arbre_propre": True}
+
+
 def _resultat_nu(lignes: list[dict]) -> dict:
     return {"lignes": lignes, "gagnant": None, "ts_max_consomme": 1,
             "etancheite_par_fold": [{"fold": 0, "ts_max": 1, "train_fin_ms": 2,
@@ -340,7 +360,7 @@ def test_le_verdict_impute_nommement_chaque_barre_manquee_avec_son_ecart():
     l'edge est a 62 % de sa barre.
     """
     texte = rendre(_resultat_nu([CELLULE_REELLE]), mesurer_signaux.GEOMETRIE, CRITERE,
-                   {"creux_de_marche": CELLULE_REELLE}, sha="0" * 40)
+                   {"creux_de_marche": CELLULE_REELLE}, PROVENANCE)
     assert "echoue sur 2 critere(s)" in texte
     assert "edge 0.31103769858419605 < 0.5 : manque 0.18896230141580395 pt" in texte
     assert "mediane 14 < 30 : manque 16 trades" in texte
@@ -356,7 +376,7 @@ def test_le_verdict_impute_aussi_la_concentration_quand_elle_deborde():
     trop_concentre = {**CELLULE_REELLE, "edge_net_par_trade": 0.9,
                       "mediane_trades_par_fold": 40, "concentration": 0.35}
     texte = rendre(_resultat_nu([trop_concentre]), mesurer_signaux.GEOMETRIE, CRITERE,
-                   {"creux_de_marche": trop_concentre}, sha="0" * 40)
+                   {"creux_de_marche": trop_concentre}, PROVENANCE)
     assert "echoue sur 1 critere(s)" in texte
     assert "concentration 0.35 > 0.2 : depasse de " in texte
 
@@ -365,9 +385,9 @@ def test_l_imputation_du_verdict_est_ecrite_par_la_passe_reelle(tmp_path):
     """Bout-en-bout : le .md que la passe ecrit porte l'imputation, pas seulement
     le rendu appele a la main."""
     racine, fold, _paires = marche_et_fold(tmp_path)
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     assert resultat["gagnant"] is None, "la fixture doit produire une abstention"
-    verdict = (tmp_path / "out" / "signaux_candidats.md").read_text().split("## Verdict")[1]
+    verdict = livrable(tmp_path / "out", "md").read_text().split("## Verdict")[1]
     assert "echoue sur" in verdict
     assert "manque" in verdict
 
@@ -378,7 +398,7 @@ def test_un_fold_trop_court_arrete_la_passe_avant_toute_mesure(tmp_path):
     racine, _fold, _paires = marche_et_fold(tmp_path)
     court = Fold(0, 0, 30 * JOUR_MS, 31 * JOUR_MS, 61 * JOUR_MS)
     with pytest.raises(ValueError, match="train"):
-        executer_la_passe(racine, [court], VARIANTES, tmp_path / "out")
+        executer_la_passe(racine, [court], VARIANTES, tmp_path / "out", IDENTITE)
 
 
 def univers_simule(monkeypatch, folds: list[Fold]) -> None:
@@ -401,7 +421,7 @@ def test_deux_folds_glissants_reels_passent_la_garde_et_produisent_le_tableau(tm
     que l'ancienne garde globale rejetait, et non un cas trivialement etanche.
     """
     racine, folds = marche_et_folds_glissants(tmp_path)
-    resultat = executer_la_passe(racine, folds, VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, folds, VARIANTES, tmp_path / "out", IDENTITE)
 
     preuves = {p["fold"]: p for p in resultat["etancheite_par_fold"]}
     assert sorted(preuves) == [f.index for f in folds]
@@ -413,9 +433,9 @@ def test_deux_folds_glissants_reels_passent_la_garde_et_produisent_le_tableau(tm
     assert preuves[1]["ts_max"] >= folds[0].train_fin_ms
 
     assert {x["n_folds"] for x in resultat["lignes"]} == {2}      # l'agregation multi-fold
-    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    tableau = livrable(tmp_path / "out", "md").read_text()
     assert all(str(f.train_fin_ms) in tableau for f in folds)
-    document = json.loads((tmp_path / "out" / "signaux_candidats.json").read_text())
+    document = json.loads(livrable(tmp_path / "out", "json").read_text())
     assert document["etancheite_par_fold"] == resultat["etancheite_par_fold"]
 
 
@@ -435,15 +455,15 @@ def test_un_ts_hors_du_train_de_son_propre_fold_leve_en_nommant_le_fold(tmp_path
 
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
                         lambda *_a, **_k: couples(119 * JOUR_MS))
-    resultat = executer_la_passe(racine_klines=tmp_path / "klines", folds=folds,
-                                 variantes=VARIANTES, racine_sortie=tmp_path / "sain")
+    resultat = executer_la_passe(tmp_path / "klines", folds, VARIANTES,
+                                 tmp_path / "sain", IDENTITE)
     assert resultat["ts_max_consomme"] == 119 * JOUR_MS > folds[0].train_fin_ms
 
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
                         lambda *_a, **_k: couples(120 * JOUR_MS))
     with pytest.raises(ValueError, match="etancheite rompue au fold 1"):
-        executer_la_passe(tmp_path / "klines", folds, VARIANTES, tmp_path / "fuite")
-    assert not (tmp_path / "fuite" / "signaux_candidats.md").exists()
+        executer_la_passe(tmp_path / "klines", folds, VARIANTES, tmp_path / "fuite", IDENTITE)
+    assert livrables(tmp_path / "fuite", "md") == []
 
 
 def test_la_passe_ne_laisse_que_son_tableau_derriere_elle(tmp_path):
@@ -455,11 +475,101 @@ def test_la_passe_ne_laisse_que_son_tableau_derriere_elle(tmp_path):
     determinisme est prouve par sha, re-executer regenere tout a l'identique.
     """
     racine, fold, _paires = marche_et_fold(tmp_path)
-    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     restes = sorted(p.name for p in (tmp_path / "out" / "bases").iterdir())
     assert restes == [], f"la passe a laisse des bases derriere elle : {restes}"
-    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [
-        "bases", "signaux_candidats.json", "signaux_candidats.md"]
+    md, js = chemins_de_passe(tmp_path / "out", IDENTITE, 1)
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == sorted(
+        ["bases", md.name, js.name])
+
+
+def test_le_livrable_porte_sa_fenetre_sa_grille_et_son_code(tmp_path):
+    """L'artefact ne consignait que le SHA du CODE — invariant a la grille, a la
+    fenetre et aux donnees, alors que ce sont elles qui font le tableau.
+
+    Le nom du fichier ET l'en-tete portent maintenant la fenetre declaree et le
+    hash de gel ; le json les porte aussi, avec la proprete de l'arbre de travail
+    a cote du SHA. Sans cela, deux passes sur des grilles differentes rendent des
+    fichiers indiscernables — et `data/` n'est pas versionne.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+
+    chemin = livrable(tmp_path / "out", "md")
+    assert chemin.name == f"signaux_candidats_0-{400 * JOUR_MS}_c184ee9a_p01.md"
+    tableau = chemin.read_text()
+    assert "--debut-ms 0" in tableau and f"--fin-ms {400 * JOUR_MS}" in tableau
+    assert "hash_gel `c184ee9ac8ac792e`" in tableau
+    assert "arbre de travail" in tableau
+
+    document = json.loads(livrable(tmp_path / "out", "json").read_text())
+    assert document["debut_ms"] == 0 and document["fin_ms"] == 400 * JOUR_MS
+    assert document["hash_gel"] == "c184ee9ac8ac792e"
+    assert len(document["sha_git"]) == 40
+    assert document["arbre_propre"] in (True, False)
+
+
+def test_une_seconde_passe_n_ecrase_pas_la_premiere_et_prend_le_numero_suivant(tmp_path):
+    """Le defaut ferme : le tableau s'ecrivait sous un nom FIXE et le run suivant
+    detruisait le precedent sans un mot. C'est le miroir exact de ce que
+    `lancer_campagne._ecrire_le_rapport` avait deja ferme avec son numero.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    premier = livrable(tmp_path / "out", "md")
+    empreinte = premier.read_bytes()
+
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    ecrits = livrables(tmp_path / "out", "md")
+    assert [c.name for c in ecrits] == [
+        f"signaux_candidats_0-{400 * JOUR_MS}_c184ee9a_p{n:02d}.md" for n in (1, 2)]
+    assert premier.read_bytes() == empreinte, "la premiere passe a ete ecrasee"
+    # Le NUMERO n'entre pas dans le contenu : le determinisme du §8 survit au
+    # nom versionne — deux passes identiques rendent deux documents identiques.
+    assert ecrits[1].read_bytes() == empreinte
+
+
+def test_une_autre_grille_ou_une_autre_fenetre_ne_partage_pas_le_nom(tmp_path):
+    """Une grille alternative proprement gelee passait la garde de `charger_grille`
+    et ecrasait le tableau officiel en rendant un fichier indiscernable de lui.
+    Le nom seul les separe desormais."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    autre_grille = Identite(IDENTITE.debut_ms, IDENTITE.fin_ms, "da41ab6d63f14c15")
+    autre_fenetre = Identite(IDENTITE.debut_ms + 1, IDENTITE.fin_ms, IDENTITE.hash_gel)
+    for identite in (IDENTITE, autre_grille, autre_fenetre):
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", identite)
+    assert len({c.name for c in livrables(tmp_path / "out", "md")}) == 3
+
+
+def test_ecrire_refuse_d_ecraser_un_livrable_existant(tmp_path, monkeypatch):
+    """La garde de dernier ressort : meme si le numero etait force sur un fichier
+    deja ecrit, l'ecriture refuse au lieu de detruire le seul exemplaire."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    monkeypatch.setattr(rapport_signaux, "prochain_numero", lambda *_a, **_k: 1)
+    with pytest.raises(ValueError, match="existe deja"):
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+
+
+def test_le_numero_de_passe_saute_les_numeros_deja_pris(tmp_path):
+    """Un seul des deux fichiers suffit a considerer le numero comme pris : un
+    livrable a moitie ecrit ne se complete pas par-dessus."""
+    identite, sortie = IDENTITE, tmp_path / "out"
+    sortie.mkdir()
+    assert rapport_signaux.prochain_numero(sortie, identite) == 1
+    chemins_de_passe(sortie, identite, 1)[0].write_text("le md seul")
+    assert rapport_signaux.prochain_numero(sortie, identite) == 2
+    chemins_de_passe(sortie, identite, 2)[1].write_text("le json seul")
+    assert rapport_signaux.prochain_numero(sortie, identite) == 3
+
+
+def test_une_identite_sans_grille_ou_a_fenetre_inversee_leve():
+    """Donnee absente = lever. Un tableau qui ne nomme pas sa grille ne peut pas
+    etre re-identifie, et une fenetre inversee ne decoupe aucun fold."""
+    with pytest.raises(ValueError, match="hash_gel"):
+        Identite(0, 1, "   ")
+    with pytest.raises(ValueError, match="fenetre inversee"):
+        Identite(10, 10, "c184ee9ac8ac792e")
 
 
 class _BasesArchivees:
@@ -503,12 +613,12 @@ def test_rejouer_est_sain_mais_un_residu_de_couple_est_refuse(tmp_path):
     les memes `run_id` (n_trades gonfle, mediane faussee).
     """
     racine, fold, _paires = marche_et_fold(tmp_path)
-    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
-    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")      # sain, et prouve
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)      # sain, et prouve
     residu = tmp_path / "out" / "bases" / f"fold{fold.index}-{NOMS_SIGNAUX[0]}"
     residu.mkdir(parents=True)
     with pytest.raises(ValueError, match="existe deja"):
-        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
 
 
 def test_deux_folds_au_meme_index_levent(tmp_path):
@@ -516,7 +626,7 @@ def test_deux_folds_au_meme_index_levent(tmp_path):
     partageraient leur ledger, et le second relirait les trades du premier."""
     fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
     with pytest.raises(ValueError, match="index de fold"):
-        executer_la_passe(tmp_path / "klines", [fold, fold], VARIANTES, tmp_path / "out")
+        executer_la_passe(tmp_path / "klines", [fold, fold], VARIANTES, tmp_path / "out", IDENTITE)
 
 
 def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch):
@@ -532,9 +642,9 @@ def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
                         lambda *_a, **_k: fuite)
     with pytest.raises(ValueError, match="etancheite rompue au fold 0"):
-        executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out")
-    assert not (tmp_path / "out" / "signaux_candidats.md").exists()
-    assert not (tmp_path / "out" / "signaux_candidats.json").exists()
+        executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    assert livrables(tmp_path / "out", "md") == []
+    assert livrables(tmp_path / "out", "json") == []
 
 
 def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
@@ -546,7 +656,7 @@ def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
     univers_simule(monkeypatch, [fold])
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux", lambda *_a, **_k: partiel)
     with pytest.raises(ValueError, match="absents"):
-        executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out")
+        executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out", IDENTITE)
 
 
 def test_une_paire_non_mesurable_est_ecartee_du_pseudo_fold_entier(tmp_path):
@@ -559,7 +669,7 @@ def test_une_paire_non_mesurable_est_ecartee_du_pseudo_fold_entier(tmp_path):
     pseudo = pseudo_fold(fold)
     assert "JEUNE/USDT" in paires_du_fold(racine, pseudo), "le pre-filtre ne mordrait pas"
 
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     exclusions = resultat["paires_ecartees_par_fold"]
     assert [x["fold"] for x in exclusions] == [pseudo.index]
     ecartees = exclusions[0]["ecartees"]
@@ -573,9 +683,9 @@ def test_une_paire_non_mesurable_est_ecartee_du_pseudo_fold_entier(tmp_path):
     assert univers[pseudo.index] == attendu       # l'ordre par volume est PRESERVE
     assert set(attendu) == set(paires)            # et rien d'autre n'a ete retire
 
-    tableau = (tmp_path / "out" / "signaux_candidats.md").read_text()
+    tableau = livrable(tmp_path / "out", "md").read_text()
     assert "JEUNE/USDT" in tableau and ecartees[0]["raison"] in tableau
-    document = json.loads((tmp_path / "out" / "signaux_candidats.json").read_text())
+    document = json.loads(livrable(tmp_path / "out", "json").read_text())
     assert document["paires_ecartees_par_fold"] == exclusions
 
 
@@ -583,9 +693,9 @@ def test_aucune_ecartee_se_dit_explicitement(tmp_path):
     """Zero exclusion se lit « aucune » : une absence de ligne ne se distingue
     pas d'une section qu'on aurait oublie d'ecrire."""
     racine, fold, _paires = marche_et_fold(tmp_path)
-    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     assert resultat["paires_ecartees_par_fold"] == [{"fold": 0, "ecartees": []}]
-    assert "- fold 0 : aucune" in (tmp_path / "out" / "signaux_candidats.md").read_text()
+    assert "- fold 0 : aucune" in livrable(tmp_path / "out", "md").read_text()
 
 
 def test_un_univers_entierement_non_mesurable_arrete_la_passe(tmp_path):
@@ -598,8 +708,8 @@ def test_un_univers_entierement_non_mesurable_arrete_la_passe(tmp_path):
     fold = Fold(0, 0, TRAIN_JOURS * JOUR_MS, TRAIN_JOURS * JOUR_MS + JOUR_MS,
                 TRAIN_JOURS * JOUR_MS + 31 * JOUR_MS)
     with pytest.raises(ValueError, match="univers vide au fold 0"):
-        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
-    assert not (tmp_path / "out" / "signaux_candidats.md").exists()
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    assert livrables(tmp_path / "out", "md") == []
 
 
 def test_un_bug_de_seuil_n_est_jamais_converti_en_exclusion(tmp_path, monkeypatch):
@@ -614,12 +724,12 @@ def test_un_bug_de_seuil_n_est_jamais_converti_en_exclusion(tmp_path, monkeypatc
 
     monkeypatch.setattr(armement_signaux, "seuil_spike", seuil_qui_bugue)
     with pytest.raises(ValueError, match="desalignees"):
-        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out")
-    assert not (tmp_path / "out" / "signaux_candidats.md").exists()
+        executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    assert livrables(tmp_path / "out", "md") == []
 
 
 def _grille_factice() -> dict:
-    return {"variantes": [
+    return {"hash_gel": "c184ee9ac8ac792e", "variantes": [
         {"nom": "1h", "horizon_ms": HEURE_MS, "tp_pct": 3.0, "sl_pct": 3.0},
         {"nom": "12h", "horizon_ms": 12 * HEURE_MS, "tp_pct": 8.0, "sl_pct": 8.0},
     ]}
@@ -636,8 +746,8 @@ def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch
     l'abstention (1) doit rester discernable du lancement (0)."""
     recu: dict = {}
 
-    def fausse_passe(racine_klines, folds, variantes, racine_sortie):
-        recu.update(folds=folds, variantes=variantes, sortie=racine_sortie)
+    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite):
+        recu.update(folds=folds, variantes=variantes, sortie=racine_sortie, identite=identite)
         return {"lignes": [], "gagnant": recu.get("verdict"), "ts_max_consomme": 0}
 
     monkeypatch.setattr(mesurer_signaux, "charger_grille", lambda _c: _grille_factice())
@@ -652,6 +762,8 @@ def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch
     # Les folds sont decoupes a l'horizon MAXIMAL de la grille : c'est lui qui
     # dimensionne l'embargo, et le prendre plus court melangerait train et test.
     assert recu["folds"] == mesurer_signaux.decouper(0, 400 * JOUR_MS, 12 * HEURE_MS)
+    # L'identite du livrable vient de la CLI et de la grille, jamais d'un defaut.
+    assert recu["identite"] == Identite(0, 400 * JOUR_MS, "c184ee9ac8ac792e")
 
 
 def test_la_cli_rend_deux_quand_une_garde_tombe(tmp_path, monkeypatch):
@@ -674,7 +786,7 @@ PREAMBULE = (
     f"sys.path.insert(0, {str(RACINE)!r})\n"
     "from scripts import mesurer_signaux\n"
     "from tbot.validation.journal_campagne import JournalSature\n"
-    'GRILLE = {"variantes": ['
+    'GRILLE = {"hash_gel": "c184ee9ac8ac792e", "variantes": ['
     '{"nom": "1h", "horizon_ms": 3600000, "tp_pct": 3.0, "sl_pct": 3.0},'
     '{"nom": "12h", "horizon_ms": 43200000, "tp_pct": 8.0, "sl_pct": 8.0}]}\n'
 )

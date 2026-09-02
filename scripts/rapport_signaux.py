@@ -15,11 +15,72 @@ la campagne 1.
 
 import json
 import sys
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.excedents_campagne import sha_git_courant  # noqa: E402
+from scripts.excedents_campagne import arbre_git_propre, sha_git_courant  # noqa: E402
+
+PASSES_MAX = 99
+"""Deux chiffres au nom de fichier. Au-dela, la passe refuse plutot que de
+reutiliser un numero : deux tableaux homonymes seraient indiscernables."""
+
+
+@dataclass(frozen=True, slots=True)
+class Identite:
+    """De QUOI le tableau parle : la fenetre exacte et la grille qui l'a produit.
+
+    Le livrable s'ecrivait sous un nom FIXE et ne consignait que le SHA du CODE —
+    invariant a la grille, a la fenetre et aux donnees, alors que `--grille`,
+    `--debut-ms` et `--fin-ms` changent entierement le tableau. Une passe sur une
+    grille alternative proprement gelee (hash de gel da41ab6d63f14c15 au lieu de
+    c184ee9ac8ac792e, memes noms de variantes) ecrasait le tableau officiel et
+    rendait un fichier indiscernable de lui. `data/` etant git-ignore, il n'existe
+    aucun second temoin pour trancher lequel des runs a produit le survivant.
+    C'est exactement le defaut que `lancer_campagne._ecrire_le_rapport` avait
+    ferme de son cote en nommant `campagne_{hash_du_gel}_c{numero:02d}.md`.
+    """
+
+    debut_ms: int
+    fin_ms: int
+    hash_gel: str
+
+    def __post_init__(self) -> None:
+        if not self.hash_gel.strip():
+            raise ValueError("hash_gel vide : un tableau qui ne nomme pas sa grille "
+                             "ne peut pas etre re-identifie")
+        if self.fin_ms <= self.debut_ms:
+            raise ValueError(f"fenetre inversee : {self.debut_ms} -> {self.fin_ms}")
+
+    def base_du_nom(self) -> str:
+        """Le nom sans numero ni extension. AUCUN horodatage : deux passes de meme
+        fenetre et de meme grille doivent rendre des fichiers comparables au sha."""
+        return f"signaux_candidats_{self.debut_ms}-{self.fin_ms}_{self.hash_gel[:8]}"
+
+
+def chemins_de_passe(racine_sortie: Path, identite: Identite, numero: int) -> tuple[Path, Path]:
+    """Les deux chemins du livrable pour ce numero de passe. Stables et purs."""
+    racine_sortie = Path(racine_sortie)
+    base = f"{identite.base_du_nom()}_p{numero:02d}"
+    return racine_sortie / f"{base}.md", racine_sortie / f"{base}.json"
+
+
+def prochain_numero(racine_sortie: Path, identite: Identite) -> int:
+    """Le premier numero dont AUCUN des deux fichiers n'existe deja.
+
+    Le numero n'entre pas dans le contenu : deux passes identiques rendent des
+    documents identiques au sha sous des noms differents, et le determinisme du §8
+    reste verifiable.
+    """
+    for numero in range(1, PASSES_MAX + 1):
+        md, js = chemins_de_passe(racine_sortie, identite, numero)
+        if not md.exists() and not js.exists():
+            return numero
+    raise ValueError(
+        f"{PASSES_MAX} passes deja ecrites pour {identite.base_du_nom()} sous "
+        f"{racine_sortie} : la passe refuse de reutiliser un numero, deux tableaux "
+        "homonymes seraient indiscernables")
 
 
 def en_texte(valeur) -> str:
@@ -122,12 +183,37 @@ def _verdict_en_texte(vainqueur: dict | None, representants: dict[str, dict | No
             "Aucune campagne n'est lancee : le cran d'alpha reste au registre."]
 
 
-def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max, sha: str,
-            exclusions: list[dict]) -> list[str]:
-    """En-tete, geometrie, preuve d'etancheite PAR FOLD et paires ecartees."""
+def _provenance_en_texte(provenance: dict) -> list[str]:
+    """Ce qui identifie CE tableau : sa fenetre, sa grille, son code.
+
+    Sans ces lignes, rejouer la passe suppose de deviner ce qu'on lui avait passe,
+    et deux tableaux produits sur des grilles ou des fenetres differentes sont
+    indiscernables. La proprete de l'arbre accompagne le SHA : un SHA imprime
+    depuis un arbre modifie ne decrit pas le code execute.
+    """
+    propre = ("propre" if provenance["arbre_propre"]
+              else "MODIFIE — le SHA ne decrit pas le code execute")
+    return [
+        "## Identite de cette passe — de quoi ce tableau parle", "",
+        f"- fenetre declaree : `--debut-ms {provenance['debut_ms']}` "
+        f"`--fin-ms {provenance['fin_ms']}` (les folds en decoulent par `decouper`)",
+        f"- grille gelee : hash_gel `{provenance['hash_gel']}`",
+        f"- code : SHA git `{provenance['sha_git']}`, arbre de travail {propre}",
+        "",
+        "L'univers de SELECTION de la passe (volume du pseudo-train, jours 30 a 60 du "
+        "train reel) n'est pas celui du DEPLOIEMENT en campagne (volume du train reel, "
+        "jours 60 a 90) : mesurer dans le train impose ce decalage, et utiliser le volume "
+        "des jours 60-90 chevaucherait le jeu. La campagne reste l'arbitre.", "",
+    ]
+
+
+def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
+            provenance: dict, exclusions: list[dict]) -> list[str]:
+    """En-tete, identite, geometrie, preuve d'etancheite PAR FOLD, paires ecartees."""
     seuils, purge = geometrie["seuils_jours"], geometrie["purge_jours"]
     return [
         "# Signaux candidats — la passe qui departage, train-only", "",
+        *_provenance_en_texte(provenance),
         f"Geometrie, gelee avant la mesure : pour chaque fold reel, un pseudo-fold "
         f"entierement dans le train — seuils sur train[0;{seuils} j), purge {purge} j, jeu "
         f"sur train[{seuils + purge} j; fin du train). Univers : `paires_du_fold` du "
@@ -139,7 +225,8 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max, sha: st
         "fold reste dans le train de CE fold, jamais qu'elle reste avant le premier.", "",
         "| Fold reel | ts max consomme (sortie de trade) | train_fin du fold | marge (jours) |",
         "|---|---|---|---|", *_preuves_du_tableau(preuves), "",
-        f"ts max consomme, tous folds confondus : {en_texte(ts_max)} — SHA git : {sha}", "",
+        f"ts max consomme, tous folds confondus : {en_texte(ts_max)} — SHA git : "
+        f"{provenance['sha_git']}", "",
         "## Paires ecartees — seuil non mesurable sur la fenetre de seuils", "",
         "Une paire dont le seuil ne se mesure pas est ECARTEE du pseudo-fold entier, pour "
         "les QUATRE signaux : ils competitionnent sur le meme univers, ou la comparaison "
@@ -153,11 +240,12 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max, sha: st
 
 
 def rendre(resultat: dict, geometrie: dict, critere: dict,
-           representants: dict[str, dict | None], sha: str) -> str:
+           representants: dict[str, dict | None], provenance: dict) -> str:
     """Le document entier, dans le format de `grille_candidate.md`."""
     return "\n".join([
         *_entete(geometrie, critere, resultat["etancheite_par_fold"],
-                 resultat["ts_max_consomme"], sha, resultat["paires_ecartees_par_fold"]),
+                 resultat["ts_max_consomme"], provenance,
+                 resultat["paires_ecartees_par_fold"]),
         "## Tableau brut", "",
         "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
         "| Trades totaux | Folds |", "|---|---|---|---|---|---|---|",
@@ -167,23 +255,35 @@ def rendre(resultat: dict, geometrie: dict, critere: dict,
 
 
 def ecrire(resultat: dict, racine_sortie: Path, geometrie: dict, critere: dict,
-           representants: dict[str, dict | None]) -> None:
+           representants: dict[str, dict | None], identite: Identite) -> tuple[Path, Path]:
     """Le tableau humain et les donnees brutes, memes chiffres, sans arrondi.
 
     Les deux fichiers sont TOUT ce que la passe laisse derriere elle : les bases
     de chaque couple sont supprimees des leurs metriques extraites, et c'est la
     reproductibilite — le determinisme prouve par sha — qui remplace la
     retention du journal contrefactuel (voir le docstring de `mesurer_signaux`).
+
+    Ils portent donc leur IDENTITE (fenetre, grille, code) et un NUMERO DE PASSE :
+    un tableau qui s'ecrase en place efface le seul exemplaire de ce qu'il
+    remplace, et `data/` n'est pas versionne. Rend les deux chemins ecrits.
     """
-    sha = sha_git_courant()
-    racine_sortie = Path(racine_sortie)
-    racine_sortie.mkdir(parents=True, exist_ok=True)
-    (racine_sortie / "signaux_candidats.md").write_text(
-        rendre(resultat, geometrie, critere, representants, sha))
-    (racine_sortie / "signaux_candidats.json").write_text(json.dumps({
-        **resultat, "sha_git": sha, "n_folds": len(resultat["etancheite_par_fold"]),
+    numero = prochain_numero(racine_sortie, identite)
+    chemin_md, chemin_json = chemins_de_passe(racine_sortie, identite, numero)
+    for chemin in (chemin_md, chemin_json):
+        if chemin.exists():
+            raise ValueError(
+                f"{chemin} existe deja : la passe n'ecrase jamais un livrable — "
+                "sans second temoin sous `data/`, git-ignore, rien ne dirait plus "
+                "quelle fenetre ni quelle grille a produit le survivant")
+    provenance = {**asdict(identite), "sha_git": sha_git_courant(),
+                  "arbre_propre": arbre_git_propre()}
+    chemin_md.parent.mkdir(parents=True, exist_ok=True)
+    chemin_md.write_text(rendre(resultat, geometrie, critere, representants, provenance))
+    chemin_json.write_text(json.dumps({
+        **resultat, **provenance, "n_folds": len(resultat["etancheite_par_fold"]),
         "geometrie": geometrie, "critere": critere,
     }, indent=2, sort_keys=True))
+    return chemin_md, chemin_json
 
 
-__all__ = ["ecrire", "en_texte", "rendre"]
+__all__ = ["Identite", "chemins_de_passe", "ecrire", "en_texte", "prochain_numero", "rendre"]

@@ -60,6 +60,21 @@ def sha_git_courant(racine: Path = RACINE_PROJET) -> str:
                           text=True, check=True).stdout.strip()
 
 
+def arbre_git_propre(racine: Path = RACINE_PROJET) -> bool:
+    """`git status --porcelain` vide. Leve si git ne repond pas.
+
+    Le SHA seul ne decrit pas le code EXECUTE : une passe lancee sur un arbre
+    modifie imprime le SHA de son dernier commit et rien ne le dit. Or le §6 fait
+    reposer sur cette empreinte la detection d'un re-gel (« toute retouche des
+    regles apres la premiere execution de la passe est un re-gel de fait, visible
+    au diff git »). Consigner la proprete de l'arbre a cote du SHA est ce qui rend
+    l'empreinte aussi forte que sa formulation.
+    """
+    sortie = subprocess.run(["git", "status", "--porcelain"], cwd=str(racine),
+                            capture_output=True, text=True, check=True).stdout
+    return sortie.strip() == ""
+
+
 def empreinte_donnees(racine_klines: Path = KLINES) -> str:
     """sha256 du magasin : une campagne est rejouable, ou elle n'est pas."""
     chemins = sorted(Path(racine_klines).glob("*.parquet"))

@@ -51,7 +51,7 @@ from scripts.decomposition_signaux import (  # noqa: E402
     par_fold,
 )
 from scripts.lancer_campagne import charger_grille, variantes_de_grille  # noqa: E402
-from scripts.rapport_signaux import ecrire  # noqa: E402
+from scripts.rapport_signaux import Identite, ecrire  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante  # noqa: E402
@@ -286,12 +286,17 @@ def etancheite_par_fold(par_couple: dict[tuple, dict], folds: list[Fold]) -> lis
 
 def executer_la_passe(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante], racine_sortie: Path,
+    identite: Identite,
 ) -> dict:
     """La passe entiere : mesure, agregation, garde d'etancheite, tableau.
 
     La garde tombe AVANT l'ecriture : un tableau dont l'etancheite n'est pas
     prouvee ne doit pas exister sur le disque, ou il serait lu plus tard comme
     une mesure valide. La passe s'interdit elle-meme.
+
+    `identite` — fenetre declaree et hash de gel de la grille — n'est pas
+    optionnelle : c'est elle qui nomme le livrable et qui le rend re-identifiable.
+    Un tableau anonyme ne peut etre ni rejoue ni oppose a un autre.
     """
     folds, variantes = list(folds), list(variantes)
     if not folds:
@@ -316,7 +321,7 @@ def executer_la_passe(
     resultat = {"lignes": lignes, "gagnant": gagnant(lignes), "ts_max_consomme": ts_max,
                 "etancheite_par_fold": preuves, "paires_ecartees_par_fold": exclusions}
     representants = {s: meilleur_couple(lignes, s) for s in sorted({x["signal"] for x in lignes})}
-    ecrire(resultat, racine_sortie, GEOMETRIE, CRITERE, representants)
+    ecrire(resultat, racine_sortie, GEOMETRIE, CRITERE, representants, identite)
     return resultat
 
 
@@ -330,12 +335,14 @@ def main(argv: list[str] | None = None) -> int:
     parseur.add_argument("--fin-ms", type=int, required=True)
     args = parseur.parse_args(argv)
     try:
-        variantes = variantes_de_grille(charger_grille(args.grille), SPREAD_BPS_PASSE)
+        grille = charger_grille(args.grille)
+        variantes = variantes_de_grille(grille, SPREAD_BPS_PASSE)
         # L'horizon MAXIMAL dimensionne l'embargo de `decouper` : un embargo
         # taille sur un horizon plus court laisserait le label de fin de train
         # chevaucher le debut du test des folds reels.
         folds = decouper(args.debut_ms, args.fin_ms, max(v.horizon_ms for v in variantes))
-        resultat = executer_la_passe(args.klines, folds, variantes, args.sortie)
+        identite = Identite(args.debut_ms, args.fin_ms, grille["hash_gel"])
+        resultat = executer_la_passe(args.klines, folds, variantes, args.sortie, identite)
     except (ValueError, KeyError, FileNotFoundError) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)
         return CODE_GARDE

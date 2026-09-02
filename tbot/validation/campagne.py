@@ -85,15 +85,24 @@ class StrategiePortefeuille(Protocol):
     def decider(self, vue: PaireColonnes) -> Intent | None: ...
 
 
-def run_id_de(fold_index: int, variante: Variante) -> str:
-    """UN run par (fold, variante). La paire n'entre pas dans l'identite."""
-    return f"fold{fold_index}|{variante.nom}"
+def run_id_de(fold_index: int, variante: Variante, prefixe: str = "") -> str:
+    """UN run par (fold, variante). La paire n'entre pas dans l'identite.
+
+    `prefixe` porte la CAMPAGNE — le hash de gel court, que le pilote passe. Sans lui, deux
+    campagnes successives dans le meme repertoire de bases partagent leurs run_id : la
+    seconde relit les trades de la premiere sous le meme identifiant (mesure : 68 lignes
+    apres la campagne 1, 135 apres la 2e, sous `fold0|12h-tp2-2c1`), ce qui gonfle le
+    `n_trades` qui dimensionne la baseline « a nombre d'operations egal » et rabat les
+    sorties hors fenetre sur le premier ou le dernier jour.
+    """
+    return f"{prefixe}|fold{fold_index}|{variante.nom}" if prefixe else \
+        f"fold{fold_index}|{variante.nom}"
 
 
 def _executer_un_fold(
     marche: MarcheAligne, ordre: list[str], fold: Fold, variante: Variante,
     strategie: StrategiePortefeuille, racine_bases: Path, k_max: int,
-    plafond_journal_octets: int,
+    plafond_journal_octets: int, prefixe_run: str = "",
 ) -> ResultatFold:
     """Rejoue un couple (fold, variante) et rend son verdict.
 
@@ -101,7 +110,7 @@ def _executer_un_fold(
     `paires_du_fold` le rend. Il traverse l'orchestrateur intact jusqu'a
     l'etape de decision : c'est lui qui decide quelles paires sont servies
     quand `k_max` borne la capacite."""
-    run_id = run_id_de(fold.index, variante)
+    run_id = run_id_de(fold.index, variante, prefixe_run)
     chemin_journal = racine_bases / "journal.sqlite"
     ctx = {
         "marche": marche, "variante": variante, "k_max": k_max, "strategie": strategie,
@@ -146,7 +155,7 @@ def executer(
     racine_klines: Path, folds: Iterable[Fold], variantes: Iterable[Variante],
     strategie_fabrique: Callable[[Variante], StrategiePortefeuille], racine_bases: Path,
     k_max: int = 3, plafond_journal_octets: int = PLAFOND_JOURNAL_OCTETS_DEFAUT,
-    univers_par_fold: dict[int, list[str]] | None = None,
+    univers_par_fold: dict[int, list[str]] | None = None, prefixe_run: str = "",
 ) -> dict[str, dict[int, ResultatFold]]:
     """Rejoue toutes les variantes sur tous les folds, au niveau portefeuille.
 
@@ -161,7 +170,10 @@ def executer(
     que le pilote sert le MEME univers a la strategie et aux baselines. Le
     laisser a None fait recalculer `paires_du_fold`, ce qui convient a un usage
     isole mais laisserait les deux cotes de la barre diverger dans le harnais —
-    mesure : 13 trades sur une paire que le benchmark avait ecartee."""
+    mesure : 13 trades sur une paire que le benchmark avait ecartee.
+
+    `prefixe_run` entre dans l'identite de chaque run : c'est ce qui cloisonne deux
+    campagnes qui partagent un repertoire de bases."""
     racine_klines, racine_bases = Path(racine_klines), Path(racine_bases)
     variantes = list(variantes)
     if k_max <= 0:
@@ -185,6 +197,6 @@ def executer(
         for variante in variantes:
             resultats[variante.nom][fold.index] = _executer_un_fold(
                 marche, paires, fold, variante, strategie_fabrique(variante), racine_bases,
-                k_max, plafond_journal_octets,
+                k_max, plafond_journal_octets, prefixe_run,
             )
     return resultats

@@ -26,6 +26,7 @@ from scripts.lancer_campagne import (
     CONDUITE_ECRITE,
     EDGE_BORNE_BASSE_PCT,
     SPREAD_BPS_DEFAUT,
+    bases_de_la_campagne,
     charger_grille,
     code_de_sortie,
     consigner_verdict,
@@ -715,7 +716,9 @@ def test_aucun_trade_hors_de_l_univers_des_baselines(tmp_path):
         grille=grille, strategie_fabrique=StrategieRythmee, folds=[FOLD_TROUE],
         sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
     )
-    conn = sqlite3.connect(tmp_path / "bases" / "ledger.sqlite")
+    bases = bases_de_la_campagne(tmp_path / "bases", grille["hash_gel"],
+                                 empreinte_donnees(magasin))
+    conn = sqlite3.connect(bases / "ledger.sqlite")
     tradees = {r[0] for r in conn.execute("SELECT DISTINCT pair FROM trades")}
     conn.close()
     assert tradees and "BBB/USDT" not in tradees, f"paires tradees : {sorted(tradees)}"
@@ -879,3 +882,77 @@ def test_la_chaine_geler_puis_lancer_aboutit_sans_ligne_ecrite_a_la_main(tmp_pat
     assert code in (0, 1), "aucune garde ne doit tomber sur le chemin legitime"
     verdicts = [c["verdict"] for c in registre.campagnes()]
     assert verdicts[0] == "gel" and len(verdicts) == 2
+
+
+# --------------------------------------------------------------------------
+# T9 : l'identite du run porte la campagne.
+# --------------------------------------------------------------------------
+
+
+def _lignes_par_run(racine_bases: Path) -> dict[str, int]:
+    """Nombre de trades par (repertoire de bases, run_id), toutes bases confondues."""
+    compte: dict[str, int] = {}
+    for chemin in sorted(Path(racine_bases).rglob("ledger.sqlite")):
+        conn = sqlite3.connect(chemin)
+        for run, n in conn.execute("SELECT run_id, COUNT(*) FROM trades GROUP BY run_id"):
+            compte[f"{chemin.parent.name}/{run}"] = n
+        conn.close()
+    return compte
+
+
+def test_deux_campagnes_dans_la_meme_racine_ont_des_ledgers_disjoints(tmp_path):
+    """Continuation 1 du S9 : « plus de donnees, avec la MEME grille ».
+
+    Mesure du panel avant correction, meme scenario : la campagne 1 laisse 68
+    lignes sous `fold0|12h-tp2-2c1` ; la campagne 2, folds decales, ecrit sous
+    le MEME run_id et le porte a 135. `courbe_strategie` relit alors les trades
+    de la campagne precedente — or c'est `n_trades` qui dimensionne
+    `long_aleatoire` « a nombre d'operations egal », et les sorties hors fenetre
+    sont rabattues sur le premier ou le dernier jour par le clamp.
+    """
+    magasin = tmp_path / "klines"
+    store = KlineStore(magasin)
+    store.ecrire("BTC/USDT", bougies_journalieres(220, 1))
+    for k in range(3):
+        store.ecrire(f"P{k:02d}/USDT", bougies_journalieres(220, k + 2))
+    grille = grille_factice(1)
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_gel"], 0.025, "gel", "sha", "d")
+    bases = tmp_path / "bases"
+
+    def campagne_sur(folds, sortie):
+        lancer(racine_klines=magasin, racine_bases=bases, registre=registre, grille=grille,
+               strategie_fabrique=StrategieRythmee, folds=folds, sortie=sortie,
+               fin_ms=FIN_MS, n_tirages=200)
+
+    campagne_sur(folds_de_test(1), tmp_path / "out1")
+    apres_1 = _lignes_par_run(bases)
+    assert len(apres_1) == 1 and next(iter(apres_1.values())) > 0
+
+    # Plus de donnees, MEME grille : les folds glissent, le magasin change.
+    store.ecrire("BTC/USDT", bougies_journalieres(320, 1))
+    for k in range(3):
+        store.ecrire(f"P{k:02d}/USDT", bougies_journalieres(320, k + 2))
+    decale = [Fold(0, 100 * JOUR_MS, 230 * JOUR_MS, 232 * JOUR_MS, 292 * JOUR_MS)]
+    campagne_sur(decale, tmp_path / "out2")
+    apres_2 = _lignes_par_run(bases)
+
+    assert len(apres_2) == 2, f"les deux campagnes partagent un ledger : {sorted(apres_2)}"
+    for cle, n in apres_1.items():
+        assert apres_2[cle] == n, f"{cle} : {n} lignes, puis {apres_2[cle]} — compte altere"
+
+
+def test_le_run_id_porte_le_hash_de_gel_court():
+    """Sans prefixe, deux campagnes de grilles differentes se confondent des que
+    leurs folds et leurs noms de variante coincident."""
+    v = campagne_mod.Variante("12h_2:1", 12 * 3600_000, BARRIERES, 5.0)
+    assert campagne_mod.run_id_de(0, v, "abcd1234").startswith("abcd1234|")
+    assert campagne_mod.run_id_de(0, v, "abcd1234") != campagne_mod.run_id_de(0, v, "ffff0000")
+
+
+def test_les_bases_portent_la_grille_ET_les_donnees(tmp_path):
+    """Une meme grille rejouee sur plus de donnees est une AUTRE campagne."""
+    a = bases_de_la_campagne(tmp_path, "0123456789abcdef", "fedcba9876543210")
+    b = bases_de_la_campagne(tmp_path, "0123456789abcdef", "0000000000000000")
+    assert a.name == "01234567-fedcba98"
+    assert a != b and a.parent == b.parent == tmp_path

@@ -34,6 +34,18 @@ from scripts.excedents_campagne import (  # noqa: E402
     sha_git_courant,
     univers_commun,
 )
+
+# Re-exportes : le lanceur reste le point d'entree unique du harnais, et un appelant n'a pas a
+# savoir dans lequel de ses deux modules la porte a ete rangee.
+from scripts.gardes_campagne import (  # noqa: E402, F401
+    ALPHA_PLANCHER,
+    CAMPAGNES_MAX,
+    RESERVE_JOURS,
+    _gardes_d_entree,
+    bases_de_la_campagne,
+    verifier_avant_run,
+    verifier_la_reserve,
+)
 from scripts.porte_campagne import (  # noqa: E402, F401
     EDGE_BORNE_BASSE_PCT,
     EDGE_ECONOMIQUE_PCT,
@@ -41,9 +53,6 @@ from scripts.porte_campagne import (  # noqa: E402, F401
     _portes,
     porte_complete,
 )
-
-# Re-exportes : le lanceur reste le point d'entree unique du harnais, et un appelant n'a pas a
-# savoir dans lequel de ses deux modules la porte a ete rangee.
 from scripts.rapport_campagne import (  # noqa: E402, F401
     CONDUITE_ECRITE,
     _rendre_declaration,
@@ -51,7 +60,7 @@ from scripts.rapport_campagne import (  # noqa: E402, F401
 )
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.validation import campagne, jackknife, romano_wolf  # noqa: E402
-from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
+from tbot.validation.folds import Fold, decouper  # noqa: E402
 from tbot.validation.journal_campagne import JournalSature  # noqa: E402
 from tbot.validation.registre import Registre, hash_gel, hash_grille  # noqa: E402
 
@@ -59,30 +68,6 @@ RACINE = Path(__file__).resolve().parent.parent
 GRILLE_GELEE = RACINE / "data" / "grille_gelee.json"
 REGISTRE = RACINE / "data" / "registre_campagnes.jsonl"
 KLINES = RACINE / "data" / "klines"
-
-CAMPAGNES_MAX = 3
-RESERVE_JOURS = 180
-"""Tranche scellee du S9, identique au defaut de `folds.decouper` : c'est elle que la garde
-de frontiere oppose a l'ancre consignee au gel."""
-
-
-class _RegistreDeReference:
-    """Registre fictif de N lignes, sans fichier : il INTERROGE `Registre.alpha_disponible`
-    au lieu d'en recopier la formule, pour que le plancher suive toute revision du budget de
-    `registre.py` au lieu de diverger le jour ou l'une des deux copies bouge."""
-
-    def __init__(self, lignes: int) -> None:
-        self._lignes = [None] * lignes
-
-    def campagnes(self) -> list:
-        return self._lignes
-
-
-ALPHA_PLANCHER = Registre.alpha_disponible(_RegistreDeReference(CAMPAGNES_MAX))
-"""Budget restant a la CAMPAGNES_MAX-ieme campagne, LU du registre. Un cran se paie a la LIGNE,
-gels compris : apres la declaration de gel et CAMPAGNES_MAX - 1 verdicts il reste exactement
-cette valeur, et en dessous la suivante serait une variante de plus, pas une campagne.
-Corollaire : une continuation qui RE-GELE consomme un cran, il n'en reste alors que deux."""
 
 SPREAD_BPS_DEFAUT = 7.0
 """Spread facture par la campagne, en bps. Avec FEE_BPS_DEFAUT = 10, l'aller-retour vaut
@@ -140,52 +125,6 @@ def mesures_de_grille(grille: dict) -> list[dict]:
     if manquantes:
         raise ValueError(f"mesures manquantes pour {sorted(manquantes)}")
     return [m for m in mesures if m["nom"] in attendus]
-
-
-def verifier_la_reserve(grille: dict, fin_ms: int, reserve_jours: int = RESERVE_JOURS) -> int:
-    """Refuse si la fenetre du lanceur MORD la frontiere de reserve consignee au gel.
-
-    Deux ancres coexistaient sans se parler : `tronquer_hors_reserve` coupe a
-    `dernier_ts_de_la_paire - 180 j`, `folds.decouper` a `--fin-ms - 180 j`. La condition
-    d'incoherence est exactement « une paire cote au-dela de `--fin-ms` » : tout `--fin-ms`
-    inferieur au dernier horodatage d'une paire fait mesurer le gel dans la tranche que les
-    folds tiennent pour scellee — et la garantie que `tronquer_hors_reserve` existe pour
-    porter (« un gel qui a vu la reserve est un mensonge ex-ante qu'aucun verdict ulterieur
-    ne rattrape ») est annulee sans qu'aucune sortie ne le signale.
-
-    La provenance du gel consigne son ancre GLOBALE ; on la compare ici a celle des folds.
-    Le sens du refus est asymetrique et voulu : un gel qui s'arrete AVANT la frontiere des
-    folds est conservateur (il a vu moins que ce qu'il pouvait), l'inverse est le mensonge.
-    """
-    provenance = grille.get("provenance")
-    if not provenance:
-        raise ValueError(
-            "grille gelee sans provenance : impossible de verifier que le gel n'a pas vu la "
-            "reserve du lanceur — relancer la passe de mesure et re-geler")
-    frontiere_gel = int(provenance["frontiere_reserve_ms"])
-    frontiere_folds = fin_ms - reserve_jours * JOUR_MS
-    if frontiere_gel > frontiere_folds:
-        raise ValueError(
-            f"la fenetre du lanceur mord la frontiere consignee au gel : le gel s'est arrete a "
-            f"{frontiere_gel}, les folds tiennent pour scelle tout ce qui suit "
-            f"{frontiere_folds} (--fin-ms {fin_ms} moins {reserve_jours} jours) — soit "
-            f"{(frontiere_gel - frontiere_folds) / JOUR_MS:.3f} jour(s) de reserve deja vus "
-            "par la grille qui doit y etre jugee")
-    return frontiere_folds
-
-
-def verifier_avant_run(registre: Registre, hash_execute: str) -> float:
-    """Les deux gardes qui precedent tout calcul : la grille, puis le budget. Rend l'alpha
-    disponible. `verifier_grille` leve sur un registre vide : sans declaration prealable, il
-    n'existe rien contre quoi verifier la grille."""
-    registre.verifier_grille(hash_execute)
-    alpha = registre.alpha_disponible()
-    if alpha < ALPHA_PLANCHER:
-        raise ValueError(f"budget de multiplicite epuise : alpha disponible {alpha} < "
-                         f"{ALPHA_PLANCHER} apres {len(registre.campagnes())} lignes de registre "
-                         f"— chaque ligne (gel compris) divise le budget par deux, et "
-                         f"{CAMPAGNES_MAX} verdicts au plus tiennent au-dessus du plancher")
-    return alpha
 
 
 def declaration_ex_ante(variantes: list[dict], alpha: float, edge_economique: float) -> list[dict]:
@@ -269,21 +208,6 @@ def _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages,
     }
 
 
-def _gardes_d_entree(registre: Registre, grille: dict, folds: list[Fold], fin_ms: int) -> float:
-    """Tout ce qui doit tomber AVANT qu'un seul chiffre de campagne soit calcule.
-
-    Trois refus, dans cet ordre : un decoupage vide, une grille hors registre ou hors budget,
-    une fenetre qui mord la frontiere de reserve consignee au gel. Rend l'alpha du registre.
-    """
-    if not folds:
-        raise ValueError(
-            "aucun fold : la fenetre declaree ne laisse rien une fois la reserve retiree — "
-            "un decoupage vide n'est pas un resultat, c'est une configuration a corriger")
-    alpha = verifier_avant_run(registre, grille["hash_gel"])
-    verifier_la_reserve(grille, fin_ms)
-    return alpha
-
-
 def lancer(
     racine_klines: Path, racine_bases: Path, registre: Registre, grille: dict,
     strategie_fabrique: Callable[[campagne.Variante], object], folds: list[Fold], sortie: Path,
@@ -302,7 +226,10 @@ def lancer(
     dure selon la facon dont l'appelant a tape son appel.
     """
     alpha = _gardes_d_entree(registre, grille, folds, fin_ms)
-    print(f"[1/9] grille {grille['hash_gel']} conforme au registre, alpha = {alpha}")
+    hash_donnees, prefixe = empreinte_donnees(racine_klines), grille["hash_gel"][:8]
+    bases = bases_de_la_campagne(racine_bases, grille["hash_gel"], hash_donnees)
+    print(f"[1/9] grille {grille['hash_gel']} conforme au registre, alpha = {alpha} — "
+          f"bases de la campagne : {bases}")
     scellees = mesures_de_grille(grille) if mesures is None else mesures
     declaration = declaration_ex_ante(scellees, alpha, edge_economique)
     print("[2/9] " + _rendre_declaration(declaration, alpha))
@@ -315,28 +242,35 @@ def lancer(
           f"univers commun de {min(len(m[0]) for m in marches.values())} a "
           f"{max(len(m[0]) for m in marches.values())} paires")
     resultats = campagne.executer(racine_klines, folds, variantes, strategie_fabrique,
-                                  racine_bases, k_max,
-                                  univers_par_fold={f.index: marches[f.index][0] for f in folds})
+                                  bases, k_max,
+                                  univers_par_fold={f.index: marches[f.index][0] for f in folds},
+                                  prefixe_run=prefixe)
     print("[4/9] quatre baselines et excedents journaliers")
-    excedents, rendements, edges = {}, {}, {}
-    for variante in variantes:
-        (excedents[variante.nom], rendements[variante.nom],
-         edges[variante.nom]) = excedents_de_variante(
-            marches, racine_bases, folds, variante, resultats[variante.nom], graine
-        )
+    mesures_par_variante = {
+        v.nom: excedents_de_variante(marches, bases, folds, v, resultats[v.nom], graine, prefixe)
+        for v in variantes
+    }
+    excedents = {nom: m[0] for nom, m in mesures_par_variante.items()}
+    rendements = {nom: m[1] for nom, m in mesures_par_variante.items()}
+    edges = {nom: m[2] for nom, m in mesures_par_variante.items()}
     bloc = max(longueur_bloc_jours(v.horizon_ms) for v in variantes)
     print(f"[5/9] Romano-Wolf a alpha = {alpha}, blocs mobiles de {bloc} jour(s)")
     etat = _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages, graine)
     etat |= {"hash_grille": grille["hash_gel"], "alpha": alpha,
-             "sha_git": sha_git_courant(), "hash_donnees": empreinte_donnees(racine_klines)}
+             "sha_git": sha_git_courant(), "hash_donnees": hash_donnees}
     etat["verdict"] = consigner_verdict(
         registre, grille["hash_gel"], alpha, etat["retenues"], etat["sha_git"],
         etat["hash_donnees"], etat["sous_puissantes"],
     )
     print(f"[8/9] verdict consigne : {etat['verdict']}")
+    return _ecrire_le_rapport(etat, Path(sortie), grille["hash_gel"])
+
+
+def _ecrire_le_rapport(etat: dict, sortie: Path, hash_du_gel: str) -> int:
+    """Etape 9 : la conduite ecrite, le rapport humain, et le code de sortie."""
     if not any(etat["retenues"].values()):
         print(CONDUITE_ECRITE)
-    chemin = Path(sortie) / f"campagne_{grille['hash_gel']}.md"
+    chemin = sortie / f"campagne_{hash_du_gel}.md"
     chemin.parent.mkdir(parents=True, exist_ok=True)
     chemin.write_text(_rendre_rapport(etat))
     code = code_de_sortie(etat["retenues"])

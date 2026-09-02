@@ -243,7 +243,8 @@ def excedents_du_fold(
     return {c.nom: baselines.excedent(courbe, c) for c in quatre}
 
 
-def excedents_de_variante(marches, racine_bases, folds, variante, resultats, graine):
+def excedents_de_variante(marches, racine_bases, folds, variante, resultats, graine,
+                          prefixe_run=""):
     """Excedents journaliers, rendement S6.3, et edges par trade, sur tous les folds.
 
     Le rendement rendu est celui sur NOTIONNEL deploye, moyenne des folds :
@@ -259,7 +260,8 @@ def excedents_de_variante(marches, racine_bases, folds, variante, resultats, gra
     for fold in folds:
         univers, prix, minutes = marches[fold.index]
         rejeu = courbe_strategie(
-            Path(racine_bases) / "ledger.sqlite", campagne.run_id_de(fold.index, variante), fold
+            Path(racine_bases) / "ledger.sqlite",
+            campagne.run_id_de(fold.index, variante, prefixe_run), fold
         )
         hors_univers = sorted(rejeu.paires - set(univers))
         if hors_univers:

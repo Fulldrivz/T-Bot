@@ -17,6 +17,7 @@ import pytest
 from scripts import lancer_campagne
 from scripts.excedents_campagne import (
     excedents_de_variante,
+    excedents_du_fold,
     series_journalieres,
     univers_commun,
 )
@@ -46,6 +47,7 @@ from tbot.data.klines import KlineStore
 from tbot.engine.barrieres import Barrieres
 from tbot.engine.replay import Intent
 from tbot.validation import campagne as campagne_mod
+from tbot.validation.baselines import Courbe
 from tbot.validation.bootstrap import PuissanceInsuffisante
 from tbot.validation.folds import JOUR_MS, Fold
 from tbot.validation.registre import Registre, hash_gel, hash_grille
@@ -956,3 +958,64 @@ def test_les_bases_portent_la_grille_ET_les_donnees(tmp_path):
     b = bases_de_la_campagne(tmp_path, "0123456789abcdef", "0000000000000000")
     assert a.name == "01234567-fedcba98"
     assert a != b and a.parent == b.parent == tmp_path
+
+
+# --------------------------------------------------------------------------
+# T10 : un fold sans trade est un resultat, pas un crash.
+# --------------------------------------------------------------------------
+
+
+class StrategieJamais:
+    """Ne trade jamais. Condition de marche ordinaire : filtre selectif, ou
+    horizon long sature par k_max."""
+
+    def __init__(self, variante) -> None:
+        self.variante = variante
+
+    def reset(self) -> None:
+        return None
+
+    def decider(self, vue) -> None:
+        return None
+
+
+def test_une_variante_sans_trade_ne_detruit_pas_la_campagne(tmp_path, capsys):
+    """Mesure du panel avant correction, meme scenario (strategie qui ne trade
+    jamais, 4 paires, 2 folds, 2 variantes) :
+        EXCEPTION ValueError: '12h-tp2-2c1' n'a ouvert aucun trade au fold 0
+        registre : 1 ligne (la declaration de gel) — aucun verdict consigne
+        rapports ecrits : AUCUN
+    L'exception tombait a l'etape 4/9, APRES l'integralite du calcul de campagne,
+    et emportait les autres folds ET les autres variantes.
+    """
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    grille = grille_factice(2)
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_gel"], 0.025, "gel", "sha0", "d0")
+    code = lancer(
+        racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+        grille=grille, strategie_fabrique=StrategieJamais, folds=folds_de_test(2),
+        sortie=tmp_path, fin_ms=FIN_MS, n_tirages=200,
+    )
+    assert code == 1
+    assert [c["verdict"] for c in registre.campagnes()] == ["gel", "0/2"]
+    assert (tmp_path / f"campagne_{grille['hash_gel']}.md").exists()
+    assert "n'a ouvert aucun trade" in capsys.readouterr().out
+
+
+def test_zero_operation_se_compare_a_zero_operation(tmp_path):
+    """La baseline aleatoire se compare A NOMBRE D'OPERATIONS EGAL : zero
+    operation rend exactement le cash — rendement nul, aucun cout. Ce n'est pas
+    un repli, c'est la baseline que la regle de comparaison designe."""
+    racine = preparer_marche(tmp_path, paires=2, n_jours=220)
+    fold = folds_de_test(1)[0]
+    _, prix, minutes = univers_commun(racine, fold)
+    variante = campagne_mod.Variante("v", 12 * 3600_000, BARRIERES, 7.0)
+    plate = campagne_mod.Variante("v", 12 * 3600_000, BARRIERES, 7.0)
+    courbe = Courbe("strategie", dict.fromkeys(sorted(prix["BTC/USDT"]), 1.0))
+    sans = excedents_du_fold(courbe, prix, minutes, fold, variante, 0, graine=0)
+    assert set(sans) == set(BASELINES)
+    assert all(d == 0.0 for d in sans["long_aleatoire"].values())
+    assert sans["long_aleatoire"] == sans["cash"]
+    avec = excedents_du_fold(courbe, prix, minutes, fold, plate, 5, graine=0)
+    assert any(d != 0.0 for d in avec["long_aleatoire"].values())

@@ -222,25 +222,49 @@ def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> Rejeu:
 def excedents_du_fold(
     courbe, prix: dict, minutes: dict, fold: Fold, variante, n_trades: int, graine: int
 ) -> dict[str, dict[int, float]]:
-    """Les quatre baselines du fold, et l'excedent journalier contre chacune."""
+    """Les quatre baselines du fold, et l'excedent journalier contre chacune.
+
+    UN FOLD SANS TRADE EST UN RESULTAT. Une variante inactive sur un fold est une
+    condition de marche parfaitement ordinaire — filtre selectif, horizon long sature
+    par k_max — et non une anomalie. Lever emportait les autres folds ET les autres
+    variantes a l'etape 4, apres l'integralite du calcul de campagne : aucun rapport,
+    aucune ligne de registre, donc AUCUN cran d'alpha consomme. L'operateur pouvait
+    alors relacher sa strategie jusqu'a ce qu'elle trade partout, gratuitement — une
+    pression de selection exercee entierement hors du budget de multiplicite, et
+    orientee vers les strategies qui tradent le plus.
+    """
     if PAIRE_BTC not in prix:
         raise KeyError(
             f"{PAIRE_BTC} absente du fold {fold.index} : le seuil economique et la "
             "quatrieme baseline sont l'ancre obligatoire de la spec S7.3"
         )
-    if n_trades <= 0:
-        raise ValueError(
-            f"{variante.nom!r} n'a ouvert aucun trade au fold {fold.index} : la baseline "
-            "aleatoire se compare a nombre d'operations egal, et zero n'en est pas un"
-        )
-    quatre = [
+    return {c.nom: baselines.excedent(courbe, c) for c in [
         baselines.cash(fold),
         baselines.buy_and_hold(prix, fold, FEE_BPS_DEFAUT, variante.spread_bps),
         baselines.buy_and_hold_btc(prix[PAIRE_BTC], fold, FEE_BPS_DEFAUT, variante.spread_bps),
-        baselines.long_aleatoire(minutes, fold, variante.barrieres, variante.horizon_ms,
-                                 n_trades, FEE_BPS_DEFAUT, variante.spread_bps, graine),
-    ]
-    return {c.nom: baselines.excedent(courbe, c) for c in quatre}
+        _singe_du_fold(minutes, fold, variante, n_trades, graine),
+    ]}
+
+
+def _singe_du_fold(minutes: dict, fold: Fold, variante, n_trades: int, graine: int):
+    """La baseline aleatoire du fold — ou le cash quand la strategie n'a rien fait.
+
+    `long_aleatoire` se compare A NOMBRE D'OPERATIONS EGAL : son `n_trades` vient de la
+    strategie du MEME fold. Zero operation d'un cote se compare donc a zero operation de
+    l'autre, et zero operation rend exactement le cash — rendement nul, aucun cout, par
+    construction. Ce n'est pas un repli : c'est la baseline que la regle de comparaison
+    designe. Tirer un nombre de trades arbitraire, ou retomber sur un autre benchmark,
+    ferait juger une strategie inactive contre une activite qu'elle n'a pas eue.
+
+    La courbe garde le NOM `long_aleatoire` : la porte exige les quatre lignes en
+    conjonction et une baseline manquante l'affaiblirait en silence.
+    """
+    if n_trades > 0:
+        return baselines.long_aleatoire(minutes, fold, variante.barrieres, variante.horizon_ms,
+                                        n_trades, FEE_BPS_DEFAUT, variante.spread_bps, graine)
+    print(f"      fold {fold.index} : {variante.nom!r} n'a ouvert aucun trade — la baseline "
+          "aleatoire vaut le cash (0 operation contre 0 operation)")
+    return baselines.Courbe("long_aleatoire", baselines.cash(fold).equity_par_jour)
 
 
 def excedents_de_variante(marches, racine_bases, folds, variante, resultats, graine,

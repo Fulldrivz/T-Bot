@@ -2,7 +2,7 @@ import numpy as np
 
 from tbot.data.colonnes import PaireColonnes
 from tbot.engine.barrieres import Barrieres
-from tbot.strategie.gabarit import StrategieSignal
+from tbot.strategie.gabarit import LOOKBACK_MAX_MINUTES, StrategieSignal
 from tbot.validation.campagne import Variante
 
 MINUTE_MS = 60_000
@@ -54,3 +54,41 @@ def test_reset_ne_change_rien_le_gabarit_est_sans_etat():
     strategie.reset()
     apres = strategie.decider(_vue())
     assert (avant.pair, avant.barrieres, avant.raison) == (apres.pair, apres.barrieres, apres.raison)  # noqa: E501 — test du brief, verbatim
+
+
+class _SignalCurieux:
+    """Un cinquieme signal de paire qui voudrait lire TOUTE la vue."""
+
+    nom = "curieux"
+
+    def tire(self, vue, ts_ms):
+        self.barres_vues = len(vue)
+        self.dernier_ts_de_la_vue = int(vue.open_time_ms[-1])
+        return False
+
+
+def test_le_gabarit_borne_le_lookback_servi_au_signal():
+    """§3 : le lookback des signaux de paire est borne a 10 080 barres — sept
+    jours. Le nombre n'existait ni en constante, ni en garde, ni en test : le
+    contrat tenait de fait (FadeDeSpike lit 31 barres) mais rien n'empechait un
+    cinquieme signal de lire tout le train du fold. La garde est structurelle :
+    le gabarit ne PEUT pas servir davantage."""
+    assert LOOKBACK_MAX_MINUTES == 10_080
+    signal = _SignalCurieux()
+    StrategieSignal(signal, _variante()).decider(_vue(n=LOOKBACK_MAX_MINUTES + 5_000))
+    assert signal.barres_vues == LOOKBACK_MAX_MINUTES
+
+
+def test_borner_le_lookback_ne_deplace_pas_l_instant_de_decision():
+    """La derniere barre est la meme des deux cotes : la garde change ce que le
+    signal peut REGARDER, jamais QUAND il decide."""
+    signal, n = _SignalCurieux(), LOOKBACK_MAX_MINUTES + 5_000
+    StrategieSignal(signal, _variante()).decider(_vue(n=n))
+    assert signal.dernier_ts_de_la_vue == (n - 1) * MINUTE_MS
+
+
+def test_une_vue_plus_courte_que_le_plafond_est_servie_telle_quelle():
+    """Borner ne complete jamais : une serie plus courte passe intacte."""
+    signal = _SignalCurieux()
+    StrategieSignal(signal, _variante()).decider(_vue(n=40))
+    assert signal.barres_vues == 40

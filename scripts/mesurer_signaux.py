@@ -256,12 +256,14 @@ def _mesurer_les_signaux(
                     "precedente sous les memes run_id (n_trades gonfle, mediane faussee)")
             fabrique = fabrique_du_fold(racine_klines, pseudo, univers, nom,
                                         FENETRE_RECORD_PASSE_JOURS, horizons)
-            campagne.executer(racine_klines, [pseudo], variantes, fabrique, bases,
-                              k_max=K_MAX_PASSE,
-                              univers_par_fold={pseudo.index: univers}, prefixe_run=prefixe)
+            # Le retour du moteur n'est PAS jete : il est croise avec la lecture
+            # du ledger, couple par couple, dans `mesurer_couple`.
+            resultats = campagne.executer(
+                racine_klines, [pseudo], variantes, fabrique, bases, k_max=K_MAX_PASSE,
+                univers_par_fold={pseudo.index: univers}, prefixe_run=prefixe)
             for variante in variantes:
                 par_couple[(nom, variante.nom, pseudo.index)] = mesurer_couple(
-                    bases, prefixe, pseudo, variante)
+                    bases, prefixe, pseudo, variante, resultats[variante.nom][pseudo.index])
             shutil.rmtree(bases)      # tout est extrait : le journal a fini son office
     return par_couple
 

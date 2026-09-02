@@ -89,11 +89,21 @@ def en_texte(valeur) -> str:
     return "—" if valeur is None else repr(valeur)
 
 
+def _folds_avec_trade(ligne: dict) -> int:
+    """Les folds ou le couple a REELLEMENT trade, lus de sa decomposition.
+
+    La colonne annoncait `n_folds` — le nombre de folds MESURES, 15 sur toutes les
+    lignes — et se lisait, a cote de l'edge, comme une largeur d'evidence. La
+    seule cellule positive de la passe reelle est muette sur 7 folds sur 15.
+    """
+    return sum(1 for f in ligne["par_fold"] if f["n_trades"] > 0)
+
+
 def _lignes_du_tableau(lignes: list[dict]) -> list[str]:
     return [
         f"| `{x['signal']}` | `{x['variante']}` | {en_texte(x['edge_net_par_trade'])} "
         f"| {en_texte(x['mediane_trades_par_fold'])} | {en_texte(x['concentration'])} "
-        f"| {x['n_trades_total']} | {x['n_folds']} |"
+        f"| {x['n_trades_total']} | {_folds_avec_trade(x)} / {x['n_folds']} |"
         for x in lignes
     ]
 
@@ -249,7 +259,7 @@ def rendre(resultat: dict, geometrie: dict, critere: dict,
                  resultat["paires_ecartees_par_fold"]),
         "## Tableau brut", "",
         "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
-        "| Trades totaux | Folds |", "|---|---|---|---|---|---|---|",
+        "| Trades totaux | Folds avec trade / mesures |", "|---|---|---|---|---|---|---|",
         *_lignes_du_tableau(resultat["lignes"]), "", "## Verdict", "",
         *_verdict_en_texte(resultat["gagnant"], representants, critere), "",
     ])

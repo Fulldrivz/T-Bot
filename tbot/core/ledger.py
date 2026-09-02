@@ -255,6 +255,18 @@ class Ledger:
         self.conn.close()
 
     def raw_rows(self) -> list[dict]:
+        """Toutes les lignes du run, TRIEES par `decision_id`.
+
+        L'ORDER BY n'est pas decoratif. `courbe_strategie` empile ses edges dans
+        cet ordre, donc c'est l'ordre de SOMMATION en virgule flottante du chiffre
+        que le tableau des signaux publie a 17 chiffres significatifs et qui sert
+        d'ancre d'audit. Sans lui, l'ordre venait du plan de requete : le
+        planificateur satisfaisait le WHERE par `idx_run_decision` et rendait deja
+        les lignes triees par `decision_id` — le tri explicite conserve donc
+        exactement le meme resultat — mais un ANALYZE, une autre version de sqlite
+        ou un index supplementaire l'auraient change, et avec lui les derniers bits
+        de l'ancre. Determinisme de principe, et non plus seulement de fait.
+        """
         return [dict(r) for r in self.conn.execute(
-            "SELECT * FROM trades WHERE run_id=?", (self.run_id,)
+            "SELECT * FROM trades WHERE run_id=? ORDER BY decision_id", (self.run_id,)
         )]

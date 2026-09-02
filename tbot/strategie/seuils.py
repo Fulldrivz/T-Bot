@@ -10,6 +10,23 @@ import numpy as np
 
 from tbot.data.colonnes import PaireColonnes
 
+
+class SeuilNonMesurable(ValueError):
+    """La fenetre est trop pauvre pour que le seuil s'y mesure — pas un bug.
+
+    C'est la SEULE cause qui vaut exclusion d'une paire de l'univers d'un fold
+    (mesure reelle : `BERA/USDT`, 722 rendements 30 min pour 1000 exiges). Le
+    lecteur la reconnaissait jusqu'ici par correspondance de TEXTE sur le message
+    leve — un couplage entre deux fichiers qu'une reformulation aurait casse en
+    silence. Un type le dit sans ambiguite ; toute autre `ValueError` — colonnes
+    desalignees, fenetre inversee — reste un bug et remonte, car un bug relu
+    « paire ecartee » disparaitrait dans une note de bas de tableau.
+
+    Sous-classe de `ValueError` : les gardes existantes qui l'attrapent par ce
+    type continuent de le faire, et le code de sortie 2 ne change pas.
+    """
+
+
 FENETRE_SPIKE_MINUTES = 30
 HEURE_MS = 3_600_000
 MINUTE_MS = 60_000
@@ -50,7 +67,7 @@ def seuil_spike(
     vivant = colonnes.volume[masque] > 0.0
     r30 = _rendements_30_vivants(closes, vivant)
     if len(r30) < minimum_obs:
-        raise ValueError(
+        raise SeuilNonMesurable(
             f"{len(r30)} rendement(s) 30 min vivant(s) pour {colonnes.pair!r} : "
             f"il en faut au moins {minimum_obs} pour un percentile honnete"
         )

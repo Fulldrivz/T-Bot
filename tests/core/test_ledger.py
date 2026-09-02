@@ -212,3 +212,16 @@ def test_la_fermeture_ne_perd_aucune_ecriture_deja_faite(tmp_path):
     relu = make_ledger(tmp_path)
     assert relu.raw_rows() == attendu
     relu.close()
+
+
+def test_les_lignes_brutes_sortent_TRIEES_par_decision_id(tmp_path):
+    """L'ordre de `raw_rows` est l'ordre de SOMMATION des edges en virgule
+    flottante, donc celui du chiffre publie a 17 chiffres significatifs. Il
+    venait du plan de requete : l'index `(run_id, decision_id)` le rendait deja
+    trie, mais un ANALYZE ou un index de plus l'auraient change. Determinisme de
+    principe, et non plus seulement de fait."""
+    led = make_ledger(tmp_path)
+    for decision in ("z-3", "a-1", "m-2"):
+        led.record_entry(decision, "BTC/USDT", 1.0, 100.0, 0.0, 1_000)
+    assert [r["decision_id"] for r in led.raw_rows()] == ["a-1", "m-2", "z-3"]
+    led.close()

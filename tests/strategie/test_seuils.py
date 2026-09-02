@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from tbot.data.colonnes import PaireColonnes
-from tbot.strategie.seuils import heures_favorables, seuil_spike
+from tbot.strategie.seuils import SeuilNonMesurable, heures_favorables, seuil_spike
 
 MINUTE_MS = 60_000
 HEURE_MS = 3_600_000
@@ -56,3 +56,30 @@ def test_une_heure_sous_echantillonnee_leve():
     p = _minutes(np.full(3 * 60, 100.0))      # 3 heures de donnees : 21 heures vides
     with pytest.raises(ValueError, match="heure"):
         heures_favorables({"T/USDT": p}, 0, 3 * 60 * MINUTE_MS, horizon_ms=HEURE_MS)
+
+
+def test_un_seuil_non_mesurable_leve_un_TYPE_dedie_et_non_un_texte():
+    """L'exclusion d'une paire se reconnaissait par correspondance de TEXTE sur le
+    message (« il en faut au moins »), copie litterale d'un fichier a l'autre :
+    une reformulation du message aurait casse le couplage en silence, et le
+    lecteur aurait relu une non-mesurabilite comme un bug — ou l'inverse.
+
+    Le type reste une `ValueError` : les gardes qui l'attrapent par ce type
+    continuent de le faire, et le code de sortie 2 ne change pas.
+    """
+    court = _minutes(100.0 + np.arange(200, dtype=np.float64))
+    with pytest.raises(SeuilNonMesurable) as leve:
+        seuil_spike(court, 0, 200 * MINUTE_MS)
+    assert issubclass(SeuilNonMesurable, ValueError)
+    assert "1000" in str(leve.value)
+
+
+def test_un_desalignement_de_colonnes_n_est_PAS_un_seuil_non_mesurable():
+    """La frontiere que le type existe pour tenir : un bug ne devient jamais une
+    exclusion. `PaireColonnes` refuse des colonnes de tailles differentes, et
+    cette `ValueError`-la n'est pas une `SeuilNonMesurable`."""
+    with pytest.raises(ValueError) as leve:
+        PaireColonnes("T/USDT", np.zeros(5), np.zeros(5), np.zeros(5),
+                      np.zeros(5), np.zeros(5), np.zeros(7))
+    assert "desalignees" in str(leve.value)
+    assert not isinstance(leve.value, SeuilNonMesurable)

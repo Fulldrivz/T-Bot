@@ -37,13 +37,16 @@ from scripts.mesurer_signaux import (  # noqa: E402
     pseudo_fold,
 )
 from scripts.rapport_signaux import Identite, chemins_de_passe, rendre  # noqa: E402
+from tbot.core.costs import FEE_BPS_DEFAUT  # noqa: E402
+from tbot.core.ledger import Ledger  # noqa: E402
 from tbot.core.types import Candle  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
-from tbot.validation.campagne import Variante  # noqa: E402
+from tbot.validation.campagne import CAPITAL_BASE, Variante, run_id_de  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
+from tbot.validation.verdict import ResultatFold, rendement_sur_notionnel  # noqa: E402
 from tests.validation.test_campagne import bougies_de_marche, preparer_marche  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent.parent
@@ -610,6 +613,50 @@ def test_une_identite_sans_grille_ou_a_fenetre_inversee_leve():
         Identite(10, 10, "c184ee9ac8ac792e")
 
 
+def test_un_cablage_casse_entre_moteur_et_ledger_leve_au_lieu_de_se_lire_muet(tmp_path):
+    """Le retour de `campagne.executer` etait jete : la passe re-derivait tout du
+    ledger via un `run_id` reconstruit independamment, sans aucun croisement.
+
+    Mode d'echec silencieux : un `run_id` divergent rendait 0 ligne,
+    `courbe_strategie` ne levait pas, l'edge valait None et le rapport ecrivait
+    « muet — aucun trade ». Un cablage casse se lisait comme une mesure.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    univers, _ = mesurer_signaux._univers_par_fold(racine, [fold])
+    bases = tmp_path / "bases" / "sonde"
+    pseudo = pseudo_fold(fold)
+    horizons = frozenset(v.horizon_ms for v in VARIANTES)
+    fabrique = armement_signaux.fabrique_du_fold(
+        racine, pseudo, univers[pseudo.index], "fade_de_spike",
+        mesurer_signaux.FENETRE_RECORD_PASSE_JOURS, horizons)
+    resultats = mesurer_signaux.campagne.executer(
+        racine, [pseudo], VARIANTES, fabrique, bases, k_max=mesurer_signaux.K_MAX_PASSE,
+        univers_par_fold={pseudo.index: univers[pseudo.index]}, prefixe_run="sonde-")
+    variante = VARIANTES[0]
+    moteur = resultats[variante.nom][pseudo.index]
+    assert moteur.rendement != 0.0, "sans trade, le croisement porterait sur du vide"
+
+    # Le prefixe DIVERGE : exactement la panne de cablage que rien ne disait.
+    with pytest.raises(ValueError, match="croisement rompu"):
+        mesurer_signaux.mesurer_couple(bases, "prefixe-faux", pseudo, variante, moteur)
+    # Le bon prefixe, lui, croise et rend la mesure.
+    mesure = mesurer_signaux.mesurer_couple(bases, "sonde-", pseudo, variante, moteur)
+    assert mesure["n_trades"] > 0
+
+
+def test_la_colonne_folds_compte_les_folds_QUI_ONT_TRADE(tmp_path):
+    """La colonne annoncait `n_folds` — les folds MESURES, 15 sur toutes les
+    lignes — et se lisait a cote de l'edge comme une largeur d'evidence, alors
+    que la seule cellule positive de la passe reelle est muette sur 7 folds."""
+    racine, folds = marche_et_folds_glissants(tmp_path)
+    resultat = executer_la_passe(racine, folds, VARIANTES, tmp_path / "out", IDENTITE)
+    tableau = livrable(tmp_path / "out", "md").read_text()
+    assert "| Folds avec trade / mesures |" in tableau
+    for ligne in resultat["lignes"]:
+        avec_trade = sum(1 for f in ligne["par_fold"] if f["n_trades"] > 0)
+        assert f"| {ligne['n_trades_total']} | {avec_trade} / {ligne['n_folds']} |" in tableau
+
+
 def _connexion_fermee(conn) -> bool:
     """Vrai si la connexion refuse toute requete parce qu'elle est close."""
     try:
@@ -687,6 +734,20 @@ class _BasesArchivees:
         shutil.rmtree(chemin)
 
 
+def _resultat_du_moteur(bases: Path, run_id: str) -> ResultatFold:
+    """Le `ResultatFold` que le moteur a rendu, reconstruit des bases conservees.
+
+    Reconstruction INDEPENDANTE, par les memes formules que `_executer_un_fold` :
+    les bases archivees sont celles-la memes que le moteur a ecrites."""
+    ledger = Ledger(bases / "ledger.sqlite", run_id, CAPITAL_BASE, FEE_BPS_DEFAUT)
+    try:
+        return ResultatFold(
+            rendement=(ledger.cash() - CAPITAL_BASE) / CAPITAL_BASE,
+            rendement_sur_notionnel=rendement_sur_notionnel(ledger))
+    finally:
+        ledger.close()
+
+
 def test_les_metriques_extraites_valent_celles_des_bases_conservees(tmp_path, monkeypatch):
     """La suppression ne change RIEN a ce qui est mesure : l'extraction precede,
     et relire les bases conservees rend le meme dictionnaire, `ts_max` compris."""
@@ -700,9 +761,11 @@ def test_les_metriques_extraites_valent_celles_des_bases_conservees(tmp_path, mo
     assert any(m["n_trades"] > 0 for m in par_couple.values()), "l'egalite porterait sur du vide"
     for nom in NOMS_SIGNAUX:
         conservees = tmp_path / "archive" / f"fold{pseudo.index}-{nom}"
+        prefixe = mesurer_signaux.PREFIXE_PASSE + nom
         for variante in VARIANTES:
+            moteur = _resultat_du_moteur(conservees, run_id_de(pseudo.index, variante, prefixe))
             relu = mesurer_signaux.mesurer_couple(
-                conservees, mesurer_signaux.PREFIXE_PASSE + nom, pseudo, variante)
+                conservees, prefixe, pseudo, variante, moteur)
             assert relu == par_couple[(nom, variante.nom, pseudo.index)]
 
 

@@ -119,6 +119,20 @@ def fenetre(paire_colonnes: PaireColonnes, debut_ms: int, fin_ms: int) -> PaireC
     return _tranche(paire_colonnes, debut, fin)
 
 
+def dernieres(colonnes: "PaireColonnes", n: int) -> "PaireColonnes":
+    """Les `n` DERNIERES bougies, en vues numpy — aucune recopie.
+
+    Sert a BORNER le passe qu'une strategie peut lire. Rendue telle quelle si la
+    serie est deja plus courte : borner ne complete jamais.
+    """
+    if n <= 0:
+        raise ValueError(f"n doit etre strictement positif, recu {n}")
+    taille = len(colonnes)
+    if taille <= n:
+        return colonnes
+    return _tranche(colonnes, taille - n, taille)
+
+
 def _borner(tableau: np.ndarray, debut: int, fin: int) -> np.ndarray:
     """Tranche numpy en LECTURE SEULE : une vue, jamais une recopie.
 

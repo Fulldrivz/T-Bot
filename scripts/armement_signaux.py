@@ -22,7 +22,11 @@ from tbot.data.colonnes import (  # noqa: E402
 )
 from tbot.strategie.gabarit import StrategieSignal  # noqa: E402
 from tbot.strategie.indice import construire_indice  # noqa: E402
-from tbot.strategie.seuils import heures_favorables, seuil_spike  # noqa: E402
+from tbot.strategie.seuils import (  # noqa: E402
+    SeuilNonMesurable,
+    heures_favorables,
+    seuil_spike,
+)
 from tbot.strategie.signaux import (  # noqa: E402
     NOMS_SIGNAUX,
     CreuxDeMarche,
@@ -44,10 +48,11 @@ FabriqueDeVariante = Callable[[Variante], StrategiePortefeuille]
 
 SIGNAUX_D_INDICE = {"creux_de_marche": CreuxDeMarche, "sommet_de_marche": SommetDeMarche}
 
-MOTIF_NON_MESURABLE = "il en faut au moins"
-"""La signature d'un seuil NON MESURABLE, telle que `seuils.py` la leve. Elle seule vaut
-exclusion : tout autre `ValueError` — colonnes desalignees, fenetre inversee — est un bug,
-et un bug relu « paire ecartee » disparaitrait dans une note de bas de tableau."""
+"""Un seuil non mesurable se reconnait desormais a son TYPE — `SeuilNonMesurable` — et
+non plus a une correspondance de texte sur le message leve, qu'une reformulation de
+`seuils.py` aurait cassee en silence. Elle seule vaut exclusion : tout autre `ValueError`
+— colonnes desalignees, fenetre inversee — est un bug, et un bug relu « paire ecartee »
+disparaitrait dans une note de bas de tableau."""
 
 
 def univers_mesurable(
@@ -72,9 +77,8 @@ def univers_mesurable(
                            pseudo.train_debut_ms, pseudo.train_fin_ms)
         try:
             seuil_spike(colonnes, pseudo.train_debut_ms, pseudo.train_fin_ms)
-        except ValueError as motif:
-            if MOTIF_NON_MESURABLE not in str(motif):
-                raise            # un bug reste un bug : il ne devient pas une exclusion
+        except SeuilNonMesurable as motif:
+            # Un bug reste un bug : toute autre ValueError n'est pas rattrapee ici.
             ecartees.append({"paire": pair, "raison": str(motif)})
             continue
         retenues.append(pair)

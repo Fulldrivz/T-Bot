@@ -25,6 +25,14 @@ from tbot.core.ledger import Ledger  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante, run_id_de  # noqa: E402
 from tbot.validation.folds import Fold  # noqa: E402
+from tbot.validation.verdict import ResultatFold  # noqa: E402
+
+TOLERANCE_CROISEMENT = 1e-9
+"""Ecart tolere entre le rendement rendu par le MOTEUR et celui relu du LEDGER.
+
+Les deux somment exactement les memes trades dans des ordres differents —
+`Ledger.cash()` ligne a ligne, la courbe jour par jour — donc seuls les derniers
+bits peuvent differer. C'est la meme tolerance que celle de la reconciliation."""
 
 
 def trades_par_paire(lignes: list[dict]) -> dict[str, int]:
@@ -63,7 +71,34 @@ def par_fold(couples: list[tuple[int, dict]]) -> list[dict]:
             for index, m in sorted(couples, key=lambda x: x[0])]
 
 
-def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Variante) -> dict:
+def _croiser(mesure: dict, moteur: ResultatFold, run_id: str) -> None:
+    """Le chiffre du MOTEUR contre celui du LEDGER. Divergence => on s'arrete.
+
+    Le retour de `campagne.executer` etait jete : la passe re-derivait tout du
+    ledger seul, via un `run_id` reconstruit INDEPENDAMMENT. Aucun croisement, et
+    le mode d'echec etait silencieux — un `run_id` ou un prefixe divergents
+    rendaient 0 ligne, `courbe_strategie` ne levait pas (elle ne leve que sur un
+    trade sans sortie), l'edge valait `None`, et le rapport ecrivait « muet —
+    aucun trade ». Un cablage casse se lisait comme une mesure. Le depot valorise
+    partout le chemin independant : `Ledger.cash()` existe explicitement pour
+    cela, et le legacy est condamne pour ses quatre sommes de PnL divergentes.
+    Ici les deux chemins existaient et un seul etait lu.
+    """
+    if mesure["n_trades"] == 0 and moteur.rendement != 0.0:
+        raise ValueError(
+            f"croisement rompu sur {run_id!r} : le moteur rend un rendement de "
+            f"{moteur.rendement} et le ledger relu ne porte AUCUN trade — un cablage "
+            "casse se lirait comme un signal muet")
+    ecart = abs(moteur.rendement - mesure["rendement"])
+    if ecart > TOLERANCE_CROISEMENT:
+        raise ValueError(
+            f"croisement rompu sur {run_id!r} : rendement {moteur.rendement} rendu par le "
+            f"moteur contre {mesure['rendement']} relu du ledger, ecart {ecart} — deux "
+            "chiffres divergents sur le meme ledger, c'est le defaut du legacy")
+
+
+def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Variante,
+                   moteur: ResultatFold) -> dict:
     """Ce qu'un couple (signal, variante, fold) a produit, lu du LEDGER seul.
 
     Aucun PnL n'est recalcule ici : `courbe_strategie` est la meme lecture que celle
@@ -75,6 +110,10 @@ def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Var
     combien de paires et de journees de marche reposent reellement les trades
     comptes. Elles viennent de ce que la lecture avait deja en main — le ledger
     porte la paire de chaque ligne, `courbe_strategie` range ses edges au jour.
+
+    `moteur` est le `ResultatFold` que `campagne.executer` vient de rendre pour ce
+    couple : il est CROISE avec la lecture du ledger avant tout retour. Voir
+    `_croiser` pour le mode d'echec que ce croisement ferme.
     """
     chemin_ledger = Path(racine_bases) / "ledger.sqlite"
     run_id = run_id_de(pseudo.index, variante, prefixe)
@@ -90,14 +129,17 @@ def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Var
     for jour in sorted(equity):
         pnl_par_jour[jour] = equity[jour] - precedent
         precedent = equity[jour]
-    return {
+    mesure = {
         "edges": [e for jour in sorted(rejeu.edges_par_jour) for e in rejeu.edges_par_jour[jour]],
         "pnl_par_jour": pnl_par_jour,
         "n_trades": rejeu.n_trades,
+        "rendement": precedent - 1.0,     # equity finale du fold, en multiple du capital
         "ts_max": max((int(ligne["exit_ts_ms"]) for ligne in lignes), default=None),
         "trades_par_paire": trades_par_paire(lignes),
         "jours_avec_trade": sum(1 for jour in rejeu.edges_par_jour if rejeu.edges_par_jour[jour]),
     }
+    _croiser(mesure, moteur, run_id)
+    return mesure
 
 
 __all__ = ["cumul_par_paire", "mesurer_couple", "par_fold", "trades_par_paire"]

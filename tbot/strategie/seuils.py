@@ -91,7 +91,18 @@ def heures_favorables(
     par_paire: dict[str, PaireColonnes], debut_ms: int, fin_ms: int, horizon_ms: int,
     k: int = 3, cout_pct: float = 0.27, minimum_obs_par_heure: int = 100,
 ) -> frozenset[int]:
-    """Les k heures UTC au meilleur rendement forward NET a l'horizon donne."""
+    """Les k heures UTC au meilleur rendement forward NET a l'horizon donne.
+
+    RULING SP4, reserve t.1-2 — SI CE SIGNAL ARME UNE CAMPAGNE : exclure d'abord les
+    observations dont le delai reel depasse horizon + 5 min. `_rendements_par_heure`
+    place la sortie par `np.searchsorted(ts, ts + horizon_ms)` sur des horodatages
+    DEJA filtres vivants : une cible tombant dans un trou de cotation ressort a la
+    bougie vivante suivante, si loin soit-elle, et le rendement compte alors pour
+    l'horizon annonce sans l'avoir tenu. Le durcissement n'est pas applique ici — la
+    passe de departage n'a designe aucun signal — mais il est OBLIGATOIRE avant tout
+    armement de campagne sur la saisonnalite. Ce ruling ne vit nulle part ailleurs
+    dans le depot : un repertoire de travail nettoye l'effacerait sans trace.
+    """
     if not par_paire:
         raise ValueError("aucune paire : des heures favorables ne se mesurent pas dans le vide")
     cumul: dict[int, list[float]] = {h: [] for h in range(24)}

@@ -110,6 +110,15 @@ def fabrique_du_fold(
     saisonnalite mesure ses heures par horizon, et doit le faire avant de
     lacher le marche. Un horizon jamais annonce leve a l'appel, plutot que de
     servir les heures d'un autre.
+
+    RULING SP4 — SI `fade_de_spike` ARME UNE CAMPAGNE : le pre-filtre de
+    mesurabilite (`univers_mesurable`) doit s'appliquer AU CHEMIN DE CAMPAGNE
+    d'abord. Il n'est appele aujourd'hui que par la passe de departage ;
+    `lancer_campagne._fabrique_par_fold` appelle cette fabrique sans filtre, et une
+    paire dont le seuil n'est pas mesurable y ferait lever `seuil_spike` en pleine
+    campagne au lieu d'etre ecartee et disclosee. Ce ruling ne vit nulle part
+    ailleurs dans le depot : un repertoire de travail nettoye l'effacerait sans
+    trace, et la campagne consomme un cran d'alpha irreversible.
     """
     if nom_signal not in NOMS_SIGNAUX:
         raise ValueError(f"signal inconnu : {nom_signal!r} (attendus : {NOMS_SIGNAUX})")

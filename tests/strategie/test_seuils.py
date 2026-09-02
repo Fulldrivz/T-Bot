@@ -83,3 +83,19 @@ def test_un_desalignement_de_colonnes_n_est_PAS_un_seuil_non_mesurable():
                       np.zeros(5), np.zeros(5), np.zeros(7))
     assert "desalignees" in str(leve.value)
     assert not isinstance(leve.value, SeuilNonMesurable)
+
+
+def test_le_ruling_conditionnel_de_la_saisonnalite_survit_dans_le_code():
+    """Le ruling « si saisonnalite arme une campagne, exclure d'abord les
+    observations dont le delai reel depasse horizon + 5 min » ne vivait qu'a UN
+    endroit du disque : un journal de travail sous un repertoire git-ignore. Un
+    clone, un nettoyage ou une nouvelle session l'effacaient sans trace — alors
+    qu'il est la precondition d'un tir qui consomme un cran d'alpha irreversible.
+
+    Ce test n'est pas une formalite : c'est ce qui fait qu'une reecriture de la
+    docstring doit RE-DECIDER le ruling au lieu de le perdre par inadvertance.
+    """
+    doc = heures_favorables.__doc__
+    assert "RULING SP4" in doc
+    assert "horizon + 5 min" in doc
+    assert "OBLIGATOIRE avant tout" in doc

@@ -280,3 +280,16 @@ def test_le_flag_signal_est_clos_sur_les_noms_connus(tmp_path, monkeypatch):
     assert recu["strategie_fabrique"] is lancer_campagne._strategie_absente
     with pytest.raises(SystemExit):
         lancer_campagne.main([*commun, "--signal", "martingale"])
+
+
+def test_le_ruling_conditionnel_de_fade_de_spike_survit_dans_le_code():
+    """Le ruling « si fade_de_spike arme une campagne, le pre-filtre de
+    mesurabilite doit s'appliquer au chemin de campagne d'abord » ne vivait qu'a
+    UN endroit du disque, sous un repertoire git-ignore. `univers_mesurable` n'est
+    appele que par la passe de departage, et `_fabrique_par_fold` appelle
+    `fabrique_du_fold` sans filtre : rien dans le code ne disait qu'il devrait en
+    porter un si fade etait arme."""
+    doc = fabrique_du_fold.__doc__
+    assert "RULING SP4" in doc
+    assert "univers_mesurable" in doc
+    assert "CHEMIN DE CAMPAGNE" in doc

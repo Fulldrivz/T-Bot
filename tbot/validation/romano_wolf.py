@@ -16,7 +16,7 @@ variantes a la fois.
 
 import numpy as np
 
-from tbot.validation.bootstrap import TAILLE_LOT
+from tbot.validation.bootstrap import TAILLE_LOT, longueur_bloc_adaptee
 
 
 def _matrice(d_par_variante: dict[str, dict[int, float]]) -> tuple[list[str], np.ndarray]:
@@ -73,6 +73,13 @@ def romano_wolf(
     """Quelles variantes battent le benchmark, FWER controle a alpha."""
     noms, donnees = _matrice(d_par_variante)
     observees = donnees.mean(axis=1)
+    # UNE seule longueur pour le tirage JOINT : les variantes partagent les memes jours,
+    # et c'est ce partage que Romano-Wolf absorbe sans l'estimer. Adapter par variante
+    # ferait tirer des blocs differents pour chacune, donc detruirait le partage. La
+    # longueur retenue est la plus exigeante que la dependance mesuree justifie.
+    longueur_bloc = max(
+        longueur_bloc_adaptee(d_par_variante[nom], longueur_bloc) for nom in noms
+    )
     centrees = _stats_bootstrap(donnees, n_tirages, graine, longueur_bloc)
 
     retenues = {nom: False for nom in noms}

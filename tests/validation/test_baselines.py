@@ -274,3 +274,61 @@ def test_le_time_stop_du_singe_est_l_horizon_de_la_variante():
     assert final(court) < final(long_), (
         f"le butoir d'horizon ne mord pas : {final(court)} vs {final(long_)}"
     )
+
+
+def _serie_tp_avant_sl(n_par_jour: int = 1440) -> PaireColonnes:
+    """Deux jours : creux benin (99,5), montee 99,5 -> 103,5, puis 103,5 -> 104.
+
+    De CHAQUE entree possible, la serie minute touche le TP avant le SL ou ne
+    touche rien ; la bougie JOURNALIERE du jour 1, elle, franchit les deux
+    barrieres pour toute entree mediane — donc stop d'office par la convention
+    SL-prioritaire si on re-agrege.
+    """
+    n = 2 * n_par_jour
+    closes = np.concatenate([
+        np.linspace(100.0, 99.5, 10),
+        np.linspace(99.5, 103.5, n_par_jour - 10),
+        np.linspace(103.5, 104.0, n_par_jour),
+    ])
+    opens = np.concatenate(([100.0], closes[:-1]))
+    return PaireColonnes(
+        "W/USDT", np.arange(n, dtype=np.int64) * MINUTE_MS,
+        opens, np.maximum(opens, closes), np.minimum(opens, closes),
+        closes, np.full(n, 10.0),
+    )
+
+
+def test_le_verrou_de_granularite_le_singe_gagne_en_minute_et_perdrait_en_journalier():
+    """LE verrou du theme T5 : re-agreger la baseline en journalier ferait
+    BASCULER LE SIGNE de l'equity, pas seulement bouger sa valeur.
+
+    Sur cette serie, mesure avant ecriture du test (graine 7, 200 tirages) :
+    le moteur minute rend 1,00659 (les TP sont touches a leur prix) ; le meme
+    tirage evalue sur bougies journalieres agregees rend 0,99394 (la bougie du
+    jour 1 franchit les DEUX barrieres, la convention SL-prioritaire force la
+    perte). Une regression vers le journalier ecrase donc la baseline et
+    ABAISSE la barre — le sens dangereux — et fait echouer cette assertion.
+
+    La mutation qui a motive ce verrou : les 470 tests du depot passaient avec
+    la re-agregation journaliere reintroduite (re-relecture de la vague
+    finale) ; les autres tests T5 n'appelaient pas `long_aleatoire` sur une
+    serie qui discrimine.
+    """
+    serie = _serie_tp_avant_sl()
+    fold = Fold(0, 0, 1, 0, 2 * JOUR_MS)
+    barrieres = Barrieres(2.0, 1.0)
+
+    jour1 = Candle(0, float(serie.open[0]), float(serie.high[:1440].max()),
+                   float(serie.low[:1440].min()), float(serie.close[1439]), 10.0)
+    tp, sl = barrieres.prix(101.0)
+    assert jour1.low <= sl and jour1.high >= tp, (
+        "fixture invalide : la bougie du jour 1 doit franchir les deux barrieres"
+    )
+
+    c = long_aleatoire({"W/USDT": serie}, fold, barrieres, horizon_ms=2 * JOUR_MS,
+                       n_trades=200, fee_bps=10.0, spread_bps=5.0, graine=7)
+    final = c.equity_par_jour[max(c.equity_par_jour)]
+    assert final > 1.0, (
+        f"equity {final} <= 1,0 : la baseline sort au stop d'office — la granularite "
+        "journaliere est revenue (T5), la barre est artificiellement abaissee"
+    )

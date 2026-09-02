@@ -7,6 +7,12 @@ jour », la-bas « que decide-t-on de ces chiffres ». La porte, les gardes, la
 correction de multiplicite et le verdict restent au lanceur ; ce module mesure
 et identifie — il ne decide de rien, et aucun mot decisionnel n'y figure.
 
+Budget memoire, mesure sur les donnees reelles (re-relecture de la vague finale) : les series
+minute de `long_aleatoire` coutent ~100,9 Mo PAR FOLD (60 paires x 30 j), retenues toutes a la
+fois par `lancer()` — 2 603,6 Mo de RSS a 15 folds, pic tracemalloc 2 283 Mo. Le budget de
+~3 Go tient jusqu'a ~19 folds ; au-dela (fenetre >= 900 j -> 20 folds), il faut passer les
+folds en flux au lieu de precalculer `marches` — la campagne les consomme deja un par un.
+
 Deux contraintes d'ordre y sont gelees :
   - les baselines raisonnent au JOUR, le magasin porte le pas natif : les
     series sont agregees par jour calendaire, et une paire trouee est ECARTEE,

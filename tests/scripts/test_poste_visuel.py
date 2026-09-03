@@ -1,0 +1,195 @@
+"""Tests du Poste visuel : rejeu-garde, assemblage des donnees, garde de reserve.
+
+Le marche synthetique vient TEL QUEL de `tests/validation/test_campagne.py`, comme
+celui de la passe : le poste partage le moteur (S7.1), et une fixture parallele
+ecrite pour l'occasion pourrait etre complaisante la ou celle du harnais ne l'est
+pas. La grille factice est fabriquee par les fonctions de GEL reelles
+(`hash_grille`, `hash_gel`) et relue par `charger_grille` en tmp_path : le poste
+n'accepte qu'un document dont les deux empreintes se recalculent, la vraie grille
+gelee n'est jamais touchee.
+
+Une PAIRE SENTINELLE, tres posterieure au fold, porte le dernier horodatage global
+du magasin. C'est elle qui place la frontiere de reserve au-dela de la fenetre de
+jeu — exactement la geometrie reelle, ou les folds vivent 180 jours avant le
+dernier prix connu. Sans elle, le magasin synthetique serait entierement dans sa
+propre reserve et la garde refuserait tout.
+"""
+
+import json
+import sqlite3
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+
+from scripts.lancer_campagne import charger_grille  # noqa: E402
+from scripts.mesurer_signaux import pseudo_fold  # noqa: E402
+from scripts.poste_visuel import (  # noqa: E402
+    LOOKBACK_AFFICHAGE_MINUTES,
+    RESERVE_JOURS,
+    frontiere_reserve,
+    rejouer_et_garder,
+)
+from tbot.core.types import Candle  # noqa: E402
+from tbot.data.klines import KlineStore  # noqa: E402
+from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold  # noqa: E402
+from tbot.validation.registre import hash_gel, hash_grille  # noqa: E402
+from tests.validation.test_campagne import bougies_de_marche, preparer_marche  # noqa: E402
+
+HEURE_MS = 3_600_000
+TRAIN_JOURS = 62
+"""Le plus court train que la geometrie gelee accepte : 60 j de seuils, 1 j de
+purge, 1 j de jeu. Meme choix que les tests de la passe, pour la meme raison."""
+
+SIGNAL = "fade_de_spike"
+NOM_VARIANTE = "1h-tp3-1c1"
+SENTINELLE_JOURS = 250
+"""Recul de la paire sentinelle. 250 > 62 (fin du jeu) + 180 (reserve) : la
+fenetre de jeu du pseudo-fold vit entierement avant la frontiere."""
+
+
+def grille_factice(tmp_path: Path) -> dict:
+    """Une grille gelee JOUABLE, scellee par les fonctions de gel REELLES.
+
+    Ecrite en tmp_path puis relue par `charger_grille` : les deux empreintes sont
+    donc reellement verifiees, et `data/grille_gelee.json` n'est jamais approche.
+    """
+    variantes = [{"nom": NOM_VARIANTE, "horizon_ms": HEURE_MS, "tp_pct": 3.0, "sl_pct": 3.0}]
+    contenu = {
+        "variantes": variantes,
+        "mesures": [{"nom": NOM_VARIANTE, "sigma": 1.0, "n": 1000}],
+        "hash_grille": hash_grille(variantes),
+    }
+    contenu["hash_gel"] = hash_gel(contenu)
+    chemin = tmp_path / "grille_factice.json"
+    chemin.write_text(json.dumps(contenu, indent=2, sort_keys=True))
+    return charger_grille(chemin)
+
+
+def sentinelle(racine: Path, jours: int, minutes: int = 10) -> int:
+    """Une paire posterieure au fold, qui porte le dernier horodatage GLOBAL.
+
+    Elle ne cote pas une seule minute du train : `paires_du_fold` l'ecarte, donc
+    elle n'entre dans aucun univers. Rend son dernier horodatage.
+    """
+    debut = jours * JOUR_MS
+    KlineStore(Path(racine)).ecrire("ZZSENTINELLE/USDT", [
+        Candle(debut + b.open_time_ms, b.open, b.high, b.low, b.close, b.volume)
+        for b in bougies_de_marche(minutes, graine=99)])
+    return debut + (minutes - 1) * INTERVALLE_MS
+
+
+def magasin(base: Path, paires: int = 3) -> tuple[Path, Fold]:
+    """Le marche de `test_campagne` sur un fold reel de 62 j de train, et sa
+    sentinelle. Le marche s'arrete a `train_fin` : la fenetre de test REELLE du
+    fold n'a pas une bougie, donc toucher le test reel leverait au chargement."""
+    preparer_marche(base, paires=paires, n_bougies=TRAIN_JOURS * 1440)
+    sentinelle(base / "klines", SENTINELLE_JOURS)
+    train_fin = TRAIN_JOURS * JOUR_MS
+    return base / "klines", Fold(0, 0, train_fin, train_fin + JOUR_MS, train_fin + 31 * JOUR_MS)
+
+
+@pytest.fixture(scope="module")
+def rejeu(tmp_path_factory):
+    """UN rejeu-garde, partage : le moteur rejoue un jour de marche sur 3 paires,
+    et tous les tests de lecture portent sur SES bases, gardees comme en reel."""
+    base = tmp_path_factory.mktemp("poste")
+    racine, fold = magasin(base)
+    grille = grille_factice(base)
+    visuel = base / "v"
+    donnees = rejouer_et_garder(racine, fold, SIGNAL, NOM_VARIANTE, grille, visuel)
+    return SimpleNamespace(racine=racine, fold=fold, grille=grille, visuel=visuel,
+                           donnees=donnees, pseudo=pseudo_fold(fold),
+                           bases=visuel / f"fold{fold.index}-{SIGNAL}-{NOM_VARIANTE}")
+
+
+def trades_du_ledger(bases: Path) -> list[dict]:
+    """Les lignes du ledger GARDE, lues en sqlite direct — chemin independant de
+    celui du poste, comme le depot l'exige partout ou deux lectures se croisent."""
+    conn = sqlite3.connect(Path(bases) / "ledger.sqlite")
+    conn.row_factory = sqlite3.Row
+    lignes = [dict(r) for r in conn.execute("SELECT * FROM trades ORDER BY decision_id")]
+    conn.close()
+    return lignes
+
+
+def test_le_rejeu_garde_le_ledger_et_rend_les_trades(rejeu):
+    d = rejeu.donnees
+    assert (rejeu.bases / "ledger.sqlite").exists()          # GARDE, pas ephemere
+    n_trades_ledger = len(trades_du_ledger(rejeu.bases))
+    n_trades_rendus = sum(len(p["trades"]) for p in d["par_paire"].values())
+    assert n_trades_rendus == n_trades_ledger and n_trades_ledger > 0
+    assert d["agregats"]["n_trades"] == n_trades_ledger
+
+
+def test_chaque_trade_rendu_vient_du_ledger_champ_a_champ(rejeu):
+    """Aucun champ recalcule : le trade rendu EST la ligne sqlite."""
+    lignes = {(t["pair"], t["entry_ts_ms"]): t for t in trades_du_ledger(rejeu.bases)}
+    rendus = [t for p in rejeu.donnees["par_paire"].values() for t in p["trades"]]
+    assert len(rendus) == len(lignes)
+    for rendu in rendus:
+        ligne = lignes[(rendu["pair"], rendu["entry_ts_ms"])]
+        for champ in ("pair", "qty", "entry_px", "notional", "entry_ts_ms",
+                      "exit_px", "exit_ts_ms", "exit_reason", "pnl"):
+            assert rendu[champ] == ligne[champ], champ
+        assert set(rendu) == {"pair", "qty", "entry_px", "notional", "entry_ts_ms",
+                              "exit_px", "exit_ts_ms", "exit_reason", "pnl"}
+
+
+def test_un_repertoire_existant_est_refuse(tmp_path, rejeu):
+    """Meme doctrine que la passe : un residu ferait relire les trades d'un rejeu
+    precedent sous les memes run_id. Le refus NOMME le repertoire a supprimer."""
+    visuel = tmp_path / "v"
+    bases = visuel / f"fold{rejeu.fold.index}-{SIGNAL}-{NOM_VARIANTE}"
+    bases.mkdir(parents=True)
+    with pytest.raises(ValueError) as leve:
+        rejouer_et_garder(rejeu.racine, rejeu.fold, SIGNAL, NOM_VARIANTE,
+                          rejeu.grille, visuel)
+    assert str(bases) in str(leve.value)
+
+
+def test_les_bougies_rendues_s_arretent_a_la_fenetre_de_jeu(rejeu):
+    """La reserve ne s'affiche jamais, et le contexte affiche est BORNE : rien
+    au-dela de la fin du jeu, rien avant le lookback declare."""
+    pseudo = rejeu.pseudo
+    plancher = pseudo.test_debut_ms - LOOKBACK_AFFICHAGE_MINUTES * 60_000
+    assert rejeu.donnees["par_paire"], "aucune paire tradee : le test porterait sur du vide"
+    for paire in rejeu.donnees["par_paire"].values():
+        temps = [c["time"] * 1000 for c in paire["candles"]]
+        assert temps, "une paire tradee sans bougie n'est pas affichable"
+        assert max(temps) < pseudo.test_fin_ms
+        assert min(temps) >= plancher
+
+
+def test_la_frontiere_de_reserve_refuse_au_dela(tmp_path):
+    """`frontiere_reserve` = dernier horodatage GLOBAL - 180 j, et toute fenetre
+    de jeu qui la mord leve. La geometrie pseudo-fold la respecte deja ; la garde
+    est la ceinture, et un humain qui regarde la reserve la contamine."""
+    racine = tmp_path / "klines"
+    preparer_marche(tmp_path, paires=1, n_bougies=10)
+    dernier = sentinelle(racine, jours=5, minutes=7)
+    assert frontiere_reserve(racine) == dernier - RESERVE_JOURS * JOUR_MS
+    # Un fold dont la fenetre de jeu tombe apres la frontiere : le magasin entier
+    # vit dans sa propre reserve, donc rien n'y est affichable.
+    train_fin = TRAIN_JOURS * JOUR_MS
+    fold = Fold(0, 0, train_fin, train_fin + JOUR_MS, train_fin + 31 * JOUR_MS)
+    with pytest.raises(ValueError, match="reserve"):
+        rejouer_et_garder(racine, fold, SIGNAL, NOM_VARIANTE,
+                          grille_factice(tmp_path), tmp_path / "v")
+
+
+def test_un_signal_ou_une_variante_inconnus_sont_refuses(tmp_path):
+    """Interface CLOSE des deux cotes : `NOMS_SIGNAUX` pour le signal, la grille
+    gelee pour la variante. Un nom inconnu leve AVANT tout calcul."""
+    grille = grille_factice(tmp_path)
+    train_fin = TRAIN_JOURS * JOUR_MS
+    fold = Fold(0, 0, train_fin, train_fin + JOUR_MS, train_fin + 31 * JOUR_MS)
+    with pytest.raises(ValueError, match="signal"):
+        rejouer_et_garder(tmp_path / "klines", fold, "signal_invente", NOM_VARIANTE,
+                          grille, tmp_path / "v")
+    with pytest.raises(ValueError, match="variante"):
+        rejouer_et_garder(tmp_path / "klines", fold, SIGNAL, "12h-tp8-1c1",
+                          grille, tmp_path / "v")

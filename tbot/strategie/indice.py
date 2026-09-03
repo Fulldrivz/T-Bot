@@ -22,10 +22,17 @@ from tbot.data.colonnes import MarcheAligne
 from tbot.validation.folds import JOUR_MS
 
 
-def _closes_journaliers(
+def closes_journaliers(
     marche: MarcheAligne, pair: str, debut_ms: int, fin_ms: int
 ) -> dict[int, float]:
-    """Le dernier close VIVANT de chaque jour (S6.2 : volume 0 = pas de cote)."""
+    """Le dernier close VIVANT de chaque jour (S6.2 : volume 0 = pas de cote).
+
+    PUBLIQUE parce qu'elle a un SECOND consommateur : `strategie.classement`
+    mesure ses rendements glissants sur les memes closes journaliers que
+    l'indice. Le calcul vit a UN endroit — deux copies deriveraient, et deux
+    definitions de « le close du jour » feraient de l'indice et du classement
+    deux lectures du meme marche qui ne se recoupent plus.
+    """
     n = len(marche.horodatages())
     vue = marche.vue_a(pair, n - 1)
     dans_fenetre = (vue.open_time_ms >= debut_ms) & (vue.open_time_ms < fin_ms)
@@ -36,6 +43,11 @@ def _closes_journaliers(
     for t, c in zip(ts.tolist(), closes.tolist(), strict=True):
         par_jour[(int(t) - debut_ms) // JOUR_MS] = float(c)   # le dernier ecrase : close du soir
     return par_jour
+
+
+_closes_journaliers = closes_journaliers
+"""Alias prive conserve : le nom d'origine reste lisible dans les relectures
+et les journaux de SP3 a SP6, qui le citent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +133,7 @@ def construire_indice(
         raise ValueError(
             f"fenetre de {n_jours} jour(s) : un indice journalier exige au moins 2 jours"
         )
-    par_paire = {p: _closes_journaliers(marche, p, debut_ms, fin_ms) for p in paires}
+    par_paire = {p: closes_journaliers(marche, p, debut_ms, fin_ms) for p in paires}
     valeurs = [1.0]
     derniers = {p: cj.get(0) for p, cj in par_paire.items()}
     for jour in range(1, n_jours):

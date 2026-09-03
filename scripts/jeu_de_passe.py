@@ -9,20 +9,29 @@ est un resultat plutot qu'un reglage, et il doit se relire sans traverser la
 machinerie qui le consomme.
 """
 
-SIGNAUX_PASSE = ("creux_de_marche", "creux_40", "creux_20", "creux_partiel",
-                 "profondeur", "sommet_de_marche")
-"""LE JEU de la passe n°2, declare AVANT la mesure (spec SP6 §2).
+SIGNAUX_PASSE = ("faible_5", "faible_10", "faible_20",
+                 "fort_5", "fort_10", "fort_20")
+"""LE JEU de la passe n°3, declare AVANT la mesure (spec SP7 §2).
 
-Ce n'est pas `NOMS_SIGNAUX`, qui dit ce qui est ARMABLE : `fade_de_spike` et
-`saisonnalite` restent armables par `--signal` mais sortent du JEU — juges a la
-passe n°1, ils perdent partout, et les re-mesurer regonflerait le biais de
-selection sans apporter d'hypothese nouvelle. Les six retenus sont tous de niveau
-indice : c'est la famille contrarienne, elargie.
+Ce n'est pas `NOMS_SIGNAUX`, qui dit ce qui est ARMABLE : les huit noms des passes
+n°1 et n°2 restent armables par `--signal` mais sortent du JEU. Deux passes ont
+epuise la famille du TIMING contrarien d'indice — sa frontiere frequence-edge est
+monotone et passe sous le coin du critere — et les re-mesurer regonflerait le biais
+de selection sans apporter d'hypothese nouvelle. Les six retenus sont tous de la
+famille de la SELECTION : classer chaque jour les paires entre elles, acheter les
+elues. Un classement existe CHAQUE JOUR : la frequence est gratuite, et toute la
+mesure se concentre sur l'edge — c'est exactement la frontiere mesuree qui est
+attaquee.
 
-`sommet_de_marche` y est TOUJOURS. C'est le controle miroir : s'il gagne, la
-famille est morte et la mesure l'aura dit. Un jeu sans lui ferait de « creux
-gagne » une affirmation sans refutateur, et la garde d'exhaustivite de la passe
-le verifie a chaque execution.
+Le jeu dans le code est celui de la passe COURANTE ; chaque passe est figee par le
+SHA imprime dans son artefact, et les artefacts anterieurs sont versionnes et
+conserves. Relire la passe n°2 se fait par son livrable, pas par ce tuple.
+
+Les TROIS MIROIRS `fort_L` y sont TOUJOURS, un par fenetre. Ce sont les controles :
+s'ils gagnent, le momentum transversal regne et la mesure l'aura dit. Un jeu sans
+eux ferait de « faible gagne » une affirmation sans refutateur, et la garde
+d'exhaustivite de la passe le verifie a chaque execution — comme
+`sommet_de_marche` a la passe n°2.
 """
 
 PREAMBULE_SELECTION = (

@@ -15,10 +15,13 @@ sur LES 5 VARIANTES de la grille gelee entiere.
 
 Le journal contrefactuel n'est PAS retenu par la passe, et c'est un choix, pas un
 oubli. Il est retenu pour les CAMPAGNES : 48 couples, regime sature, et c'est le
-verdict qui engage de l'argent. La passe n°2, elle, compte 450 couples (6 signaux
-x 5 variantes x 15 folds) et tourne au regime SELECTIF — un signal muet n'ouvre
-rien, `k_max` ne sature jamais, et chacune des 60 paires ecrit sa ligne de rejet
-a chaque barre : 2,5 M lignes par
+verdict qui engage de l'argent. La passe n°3 compte 450 couples (6 signaux x 5
+variantes x 15 folds) et tourne, elle, au regime SATURE — a la difference des
+passes n°1 et n°2, dont les signaux d'indice ne tiraient que les jours de record :
+un signal TRANSVERSAL elit ses B paires CHAQUE JOUR, donc `k_max` se remplit et
+les paires non elues ecrivent leur ligne de rejet a chaque barre. Le majorant
+structurel ne bouge pas — chacune des 60 paires une ligne par barre — mais il est
+desormais APPROCHE au lieu d'etre lointain : 2,5 M lignes par
 couple au maximum structurel, 359 o la ligne, 11,46 Go par fold, ~172 Go projetes
 pour 15 folds contre 50 Go de disque et un plafond de 10 Go par journal (mesure de
 la tache 9 : mort en `JournalSature` au 19e couple du fold 0).
@@ -73,13 +76,20 @@ PURGE_JOURS = 1
 FENETRE_RECORD_PASSE_JOURS = 60
 SPREAD_BPS_PASSE = 7.0        # 2 x 10 bps de frais + 7 bps de spread = 0,27 % (S1.3)
 K_MAX_PASSE = 3
-"""Positions simultanees TOUTES PAIRES, le regime sous lequel les quatre signaux sont
+"""Positions simultanees TOUTES PAIRES, le regime sous lequel les signaux du jeu sont
 compares. Il valait deja 3 — le defaut de `campagne.executer` — mais la passe ne le
 NOMMAIT pas, alors que `lancer_campagne` expose `--k-max` : rien ne liait le regime de
 capacite de la comparaison a celui sous lequel le gagnant serait arme. Or il decide qui
 est trade : les paires sont servies dans l'ordre de volume et la capacite s'epuise au
 3e creneau, donc un `--k-max` different au lancement invaliderait la selection. Passe
-explicitement au moteur et consigne au tableau."""
+explicitement au moteur et consigne au tableau.
+
+A la passe n°3 il porte un SECOND role, et c'est le meme nombre a dessein : il est
+le B des signaux transversaux, le nombre de paires elues chaque jour (spec SP7 §2).
+On elit autant qu'on peut tenir — un B superieur a `k_max` ferait tirer des paires
+que le portefeuille refuserait, un B inferieur laisserait des creneaux vides. Les
+deux valeurs viennent donc de CETTE constante, transmise a `fabrique_du_fold` comme
+au moteur ; les separer ferait mesurer une selection que la capacite dement."""
 EDGE_MINIMAL_PCT = 0.5
 TRADES_MINIMUM_MEDIAN = 30
 CONCENTRATION_MAX = 0.20

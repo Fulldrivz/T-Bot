@@ -230,31 +230,34 @@ def test_le_B_de_la_selection_est_la_capacite_du_portefeuille_transmise():
     assert "k_max" in inspect.signature(lancer_campagne._fabrique_par_fold).parameters
 
 
-def test_le_jeu_de_la_passe_2_est_gele_avec_son_controle():
-    """Le jeu declare ex ante (§2), et le controle miroir dedans.
+def test_le_jeu_de_la_passe_3_est_gele_avec_ses_trois_miroirs():
+    """Le jeu declare ex ante (§2 de SP7), et ses trois controles dedans.
 
-    Retirer `sommet_de_marche` du tuple ne casserait RIEN d'observable — la passe
+    Retirer `fort_10` du tuple ne casserait RIEN d'observable — la passe
     tournerait, plus vite meme, et rendrait un tableau d'apparence normale — mais
-    « creux gagne » n'aurait plus de refutateur : c'est exactement la mutation que
-    ce test existe pour mordre. Ajouter un signal au jeu gonfle le biais de
-    selection sans hypothese nouvelle, et le compte imprime au livrable suivrait
-    sans que personne l'ait decide.
+    « faible_10 gagne » n'aurait plus de refutateur A SA PROPRE FENETRE : c'est
+    exactement la mutation que ce test existe pour mordre, et c'est celle que la
+    passe n°2 mordait deja sur `sommet_de_marche`. Ajouter un signal au jeu gonfle
+    le biais de selection sans hypothese nouvelle, et le compte imprime au livrable
+    suivrait sans que personne l'ait decide.
     """
     assert jeu_de_passe.SIGNAUX_PASSE == (
-        "creux_de_marche", "creux_40", "creux_20", "creux_partiel",
-        "profondeur", "sommet_de_marche")
-    assert "sommet_de_marche" in jeu_de_passe.SIGNAUX_PASSE
+        "faible_5", "faible_10", "faible_20", "fort_5", "fort_10", "fort_20")
+    for fenetre in (5, 10, 20):
+        assert f"fort_{fenetre}" in jeu_de_passe.SIGNAUX_PASSE, "un miroir manque au jeu"
     assert mesurer_signaux.SIGNAUX_PASSE is jeu_de_passe.SIGNAUX_PASSE
+    assert set(jeu_de_passe.SIGNAUX_PASSE) == set(armement_signaux.PARAMETRES_TRANSVERSAUX)
 
 
 def test_le_jeu_de_la_passe_est_un_sous_ensemble_STRICT_des_noms_armables():
     """Un signal du jeu doit etre armable, sinon la passe meurt au premier fold ;
-    et le jeu doit etre STRICTEMENT plus petit — `fade_de_spike` et
-    `saisonnalite` restent armables par `--signal` mais ont ete juges a la passe
-    n°1, et les re-mesurer regonflerait le biais sans hypothese nouvelle."""
+    et le jeu doit etre STRICTEMENT plus petit — les huit noms des passes n°1 et
+    n°2 restent armables par `--signal` mais ont deja ete juges, et les re-mesurer
+    regonflerait le biais sans hypothese nouvelle."""
     assert set(jeu_de_passe.SIGNAUX_PASSE) < set(NOMS_SIGNAUX)
     assert set(NOMS_SIGNAUX) - set(jeu_de_passe.SIGNAUX_PASSE) == {
-        "fade_de_spike", "saisonnalite", *armement_signaux.PARAMETRES_TRANSVERSAUX}
+        "creux_de_marche", "sommet_de_marche", "fade_de_spike", "saisonnalite",
+        "creux_40", "creux_20", "creux_partiel", "profondeur"}
 
 
 def test_le_compte_de_cellules_du_preambule_suit_le_jeu_et_la_grille():

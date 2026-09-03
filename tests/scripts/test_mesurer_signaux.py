@@ -55,16 +55,29 @@ TRAIN_JOURS = 66
 """60 j de seuils, 1 j de purge, 5 j de jeu — le plus court train qui fasse TIRER
 le jeu declare, et non le plus court que la geometrie accepte (62 j).
 
-Le jeu de la passe n°2 est ENTIEREMENT de niveau indice, et un signal d'indice ne
-tire que les jours ou l'indice fait son record ou franchit son percentile. Sur un
-jeu d'UN jour, la fixture ne produisait aucun trade : mesure a 62 j, les six
-signaux tirent 0 barre ; a 66 j, cinq d'entre eux tirent (24 a 96 barres). La
-passe n°1 masquait le probleme — `saisonnalite` tirait 3 h par jour et remplissait
-le ledger a elle seule, or elle est justement sortie du jeu. Un bout-en-bout sans
-un seul trade n'aurait verifie que la plomberie.
+Herite de la passe n°2, dont le jeu etait ENTIEREMENT de niveau indice : un signal
+d'indice ne tire que les jours ou l'indice fait son record ou franchit son
+percentile, et sur un jeu d'UN jour la fixture ne produisait aucun trade. La
+valeur reste juste pour la passe n°3 : la plus longue fenetre transversale vaut
+20 jours, et le classement doit exister des le premier jour du jeu (jour 61).
 
-`sommet_de_marche` reste muet sur cette fixture, et c'est fidele : le controle
-miroir sort au tableau meme muet, et les tests d'abstention l'exercent."""
+`PAIRES_DE_LA_PASSE` dit, elle, pourquoi l'univers de la fixture a change."""
+
+PAIRES_DE_LA_PASSE = 6
+"""L'univers synthetique de la passe n°3 — SIX paires la ou la passe n°2 en
+mesurait trois.
+
+Ce n'est pas un confort : `ClassementTransversal.est_parmi` LEVE quand l'effectif
+classe descend sous `2 x B`, et B vaut `K_MAX_PASSE` = 3. A trois paires, un
+podium de 3 sur 3 designerait l'univers entier — ce n'est plus une selection, et
+la passe mourait a sa premiere decision (« effectif 3 au jour 60 : il en faut 6 »).
+Six est le PLUS PETIT univers qui rende le classement lisible sous B = 3.
+
+Les rendements DIVERGENT deja d'une paire a l'autre : `bougies_de_marche` tire une
+graine differente par paire (`graine=k+1`), donc six marches aleatoires
+independants. Un marche plat, ou toutes les paires bougeraient ensemble, ne
+classerait que par egalites et les six signaux ne se distingueraient plus — la
+fixture n'a pas eu besoin d'etre retouchee sur ce point."""
 
 VARIANTES = [
     Variante("passe-1h", HEURE_MS, Barrieres(3.0, 3.0), SPREAD_BPS_PASSE),
@@ -88,7 +101,7 @@ def livrable(sortie: Path, extension: str) -> Path:
     return trouves[0]
 
 
-def marche_et_fold(tmp_path, paires: int = 3) -> tuple:
+def marche_et_fold(tmp_path, paires: int = PAIRES_DE_LA_PASSE) -> tuple:
     """Le marche synthetique de `test_campagne`, sur un fold REEL de 66 j de train.
 
     Le marche s'arrete a `train_fin` : la fenetre de test reelle du fold n'a pas
@@ -100,7 +113,7 @@ def marche_et_fold(tmp_path, paires: int = 3) -> tuple:
     return tmp_path / "klines", fold, [f"P{k:02d}/USDT" for k in range(paires)]
 
 
-def marche_et_folds_glissants(tmp_path, paires: int = 3) -> tuple:
+def marche_et_folds_glissants(tmp_path, paires: int = PAIRES_DE_LA_PASSE) -> tuple:
     """DEUX folds reels produits par `decouper` lui-meme, trains chevauchants.
 
     Calendrier comprime — train 66 j (le minimum qui fasse tirer le jeu), test 1 j,
@@ -228,8 +241,8 @@ def test_le_gagnant_est_deterministe_en_cas_d_egalite():
 
 def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
     """Mini bout-en-bout : klines synthetiques via la fixture de test_campagne,
-    1 fold, 2 variantes factices, les 4 signaux — le tableau sort, le JSON
-    porte le sha, et AUCUN horodatage consomme n'atteint le test reel."""
+    1 fold, 2 variantes factices, les six signaux du jeu — le tableau sort, le
+    JSON porte le sha, et AUCUN horodatage consomme n'atteint le test reel."""
     racine, fold, _paires = marche_et_fold(tmp_path)
     sortie = tmp_path / "out"
     resultat = executer_la_passe(racine, [fold], VARIANTES, sortie, IDENTITE)
@@ -252,8 +265,8 @@ def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
 
 
 def test_la_passe_rend_toujours_tous_les_signaux_du_jeu(tmp_path):
-    """Le controle miroir est OBLIGATOIRE : `sommet_de_marche` sort du tableau
-    meme muet, sinon « creux gagne » ne serait plus qu'une affirmation sans son
+    """Les controles miroirs sont OBLIGATOIRES : chaque `fort_L` sort du tableau
+    meme muet, sinon « faible_L gagne » ne serait plus qu'une affirmation sans son
     refutateur. Un couple par (signal, variante), jamais moins."""
     racine, fold, _paires = marche_et_fold(tmp_path)
     resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
@@ -261,6 +274,31 @@ def test_la_passe_rend_toujours_tous_les_signaux_du_jeu(tmp_path):
     assert couples == {(nom, v.nom) for nom in SIGNAUX_PASSE for v in VARIANTES}
     tableau = livrable(tmp_path / "out", "md").read_text()
     assert all(nom in tableau for nom in SIGNAUX_PASSE)
+
+
+def test_les_six_signaux_transversaux_TIRENT_REELLEMENT_sur_la_fixture(tmp_path):
+    """La fixture doit faire TIRER le jeu, pas seulement le traverser.
+
+    Un bout-en-bout sans un seul trade ne verifierait que la plomberie — c'est le
+    defaut que la passe n°2 avait corrige en allongeant le train a 66 jours. Pour
+    des signaux RELATIFS le risque change de nature : ce n'est plus la duree qui
+    manque, c'est la DISPERSION. Sur un marche ou toutes les paires bougeraient
+    ensemble, les six rangs ne se departageraient que par egalites, l'ordre de
+    l'univers deciderait tout, et les six signaux rendraient le meme tableau.
+
+    `bougies_de_marche` tire une graine par paire : six marches aleatoires
+    independants, donc des rendements glissants qui divergent. Ce test est la
+    mesure de cette hypothese, et non son affirmation.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    trades = {nom: sum(x["n_trades_total"] for x in resultat["lignes"] if x["signal"] == nom)
+              for nom in SIGNAUX_PASSE}
+    muets = sorted(nom for nom, n in trades.items() if n == 0)
+    assert not muets, f"fixture trop plate : {muets} n'ouvrent rien ({trades})"
+    # Et les six ne rendent pas TOUS le meme compte : sans dispersion, un
+    # classement par egalites ferait de `faible_5` et `fort_5` des jumeaux.
+    assert len(set(trades.values())) > 1, f"les six comptes sont identiques : {trades}"
 
 
 def test_le_json_porte_la_decomposition_et_elle_redonne_l_agregat(tmp_path):
@@ -539,20 +577,31 @@ def test_le_B_des_signaux_transversaux_EST_le_k_max_de_la_passe(tmp_path, monkey
     de la passe changerait — la selection porterait alors sur un nombre de paires
     que le moteur ne peut pas detenir, ou l'inverse.
     """
-    recu: dict = {}
+    assert mesurer_signaux.K_MAX_PASSE == 3 == mesurer_signaux.GEOMETRIE["k_max"]
+    recu: dict = {"bornes": [], "k_max": []}
     vraie_fabrique = mesurer_signaux.fabrique_du_fold
+    vrai_executer = mesurer_signaux.campagne.executer
 
-    def espion(*args, **kwargs):
-        recu.setdefault("bornes", []).append(args[6] if len(args) > 6
-                                             else kwargs["bornes_selection"])
+    def espion_fabrique(*args, **kwargs):
+        recu["bornes"].append(args[6] if len(args) > 6 else kwargs["bornes_selection"])
         return vraie_fabrique(*args, **kwargs)
 
-    monkeypatch.setattr(mesurer_signaux, "fabrique_du_fold", espion)
+    def espion_moteur(*args, **kwargs):
+        recu["k_max"].append(kwargs.get("k_max"))
+        return vrai_executer(*args, **kwargs)
+
+    # La constante est DEPLACEE, pas seulement lue : un `3` litteral au point
+    # d'appel se confondrait avec elle tant qu'elle vaut 3, et la mutation
+    # passerait sous un test qui comparerait les deux. 2 et non 4 : l'univers de
+    # la fixture compte 6 paires, et `est_parmi` exige un effectif >= 2 x B.
+    monkeypatch.setattr(mesurer_signaux, "K_MAX_PASSE", 2)
+    monkeypatch.setattr(mesurer_signaux, "fabrique_du_fold", espion_fabrique)
+    monkeypatch.setattr(mesurer_signaux.campagne, "executer", espion_moteur)
     racine, fold, _paires = marche_et_fold(tmp_path)
     executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
 
-    assert recu["bornes"] == [mesurer_signaux.K_MAX_PASSE] * len(SIGNAUX_PASSE)
-    assert set(recu["bornes"]) == {3} == {mesurer_signaux.GEOMETRIE["k_max"]}
+    assert recu["bornes"] == [2] * len(SIGNAUX_PASSE)
+    assert recu["k_max"] == [2] * len(SIGNAUX_PASSE)
 
 
 def test_le_tableau_annonce_la_fenetre_de_record_que_la_campagne_armera(tmp_path):
@@ -853,8 +902,8 @@ def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch
 
 
 def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
-    """Les quatre sont rendus, toujours : sans `sommet_de_marche`, « creux
-    gagne » perdrait son refutateur et ne serait plus une mesure."""
+    """Les six sont rendus, toujours : sans `fort_10`, « faible_10 gagne »
+    perdrait son refutateur et ne serait plus une mesure."""
     fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
     partiel = {(SIGNAUX_PASSE[0], VARIANTES[0].nom, 0): mesure(
         [1.0], {0: 0.01}, 1, {"P00/USDT": 1}, 1, ts_max=1)}
@@ -866,8 +915,9 @@ def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
 
 def test_une_paire_non_mesurable_est_ecartee_du_pseudo_fold_entier(tmp_path):
     """Une paire trop jeune pour la fenetre de seuils ne tue plus la passe : elle
-    est ECARTEE des quatre signaux — le meme univers pour tous, ou la comparaison
-    ment — et l'exclusion est DISCLOSEE, chiffree, dans le .md comme dans le .json.
+    est ECARTEE des six signaux — le meme univers pour tous, ou la comparaison
+    ment (et pour un signal TRANSVERSAL, l'univers EST la grandeur mesuree) — et
+    l'exclusion est DISCLOSEE, chiffree, dans le .md comme dans le .json.
     """
     racine, fold, paires = marche_et_fold(tmp_path)
     ajouter_paire(racine, "JEUNE/USDT", 59 * JOUR_MS, minutes=900, graine=99)
@@ -881,7 +931,7 @@ def test_une_paire_non_mesurable_est_ecartee_du_pseudo_fold_entier(tmp_path):
     assert [x["paire"] for x in ecartees] == ["JEUNE/USDT"]
     assert "870" in ecartees[0]["raison"] and "1000" in ecartees[0]["raison"]
 
-    # Les 4 signaux ont bien tourne, sur l'univers REDUIT et sur lui seul.
+    # Les six signaux ont bien tourne, sur l'univers REDUIT et sur lui seul.
     assert {x["signal"] for x in resultat["lignes"]} == set(SIGNAUX_PASSE)
     univers, _ = mesurer_signaux._univers_par_fold(racine, [fold])
     attendu = [p for p in paires_du_fold(racine, pseudo) if p != "JEUNE/USDT"]
@@ -1049,22 +1099,28 @@ def test_une_panne_du_moteur_sort_en_trois_jamais_en_abstention(tmp_path):
     assert code != CODE_ABSTENTION
 
 
-def test_le_jeu_de_la_passe_2_est_declare_ex_ante_et_porte_son_controle():
-    """Six signaux, TOUS de niveau indice, et le controle miroir parmi eux.
+SIGNAUX_DEJA_JUGES = ("creux_de_marche", "sommet_de_marche", "fade_de_spike",
+                      "saisonnalite", "creux_40", "creux_20", "creux_partiel", "profondeur")
+"""Les huit noms des passes n°1 et n°2 : armables par `--signal`, hors du JEU n°3."""
 
-    `fade_de_spike` et `saisonnalite` ont ete juges a la passe n°1 et perdent
-    partout : les re-mesurer regonflerait le biais de selection sans hypothese
-    nouvelle. Ils restent ARMABLES par `--signal` — ils sont dans `NOMS_SIGNAUX`
-    — mais sortent du JEU de la passe n°2. C'est la declaration du §2, faite
-    avant la mesure.
+
+def test_le_jeu_de_la_passe_3_est_declare_ex_ante_et_porte_ses_miroirs():
+    """Six signaux, TOUS de la famille transversale, et un controle par fenetre.
+
+    Les huit noms deja juges perdent partout : deux passes ont epuise la famille
+    du timing contrarien d'indice, et les re-mesurer regonflerait le biais de
+    selection sans hypothese nouvelle. Ils restent ARMABLES par `--signal` — ils
+    sont dans `NOMS_SIGNAUX` — mais sortent du JEU de la passe n°3. C'est la
+    declaration du §2 de SP7, faite avant la mesure.
     """
     from tbot.strategie.signaux import NOMS_SIGNAUX
-    assert SIGNAUX_PASSE == ("creux_de_marche", "creux_40", "creux_20",
-                             "creux_partiel", "profondeur", "sommet_de_marche")
-    assert "sommet_de_marche" in SIGNAUX_PASSE, "le controle miroir n'est pas optionnel"
+    assert SIGNAUX_PASSE == ("faible_5", "faible_10", "faible_20",
+                             "fort_5", "fort_10", "fort_20")
+    for fenetre in (5, 10, 20):
+        assert f"fort_{fenetre}" in SIGNAUX_PASSE, "le controle miroir n'est pas optionnel"
     assert set(SIGNAUX_PASSE) <= set(NOMS_SIGNAUX), "un signal du jeu doit etre armable"
-    assert {"fade_de_spike", "saisonnalite"}.isdisjoint(SIGNAUX_PASSE)
-    assert {"fade_de_spike", "saisonnalite"} <= set(NOMS_SIGNAUX)
+    assert set(SIGNAUX_DEJA_JUGES).isdisjoint(SIGNAUX_PASSE)
+    assert set(SIGNAUX_DEJA_JUGES) <= set(NOMS_SIGNAUX)
 
 
 def test_la_passe_rend_EXACTEMENT_le_jeu_declare_ni_plus_ni_moins(tmp_path):
@@ -1075,8 +1131,8 @@ def test_la_passe_rend_EXACTEMENT_le_jeu_declare_ni_plus_ni_moins(tmp_path):
     resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     assert {x["signal"] for x in resultat["lignes"]} == set(SIGNAUX_PASSE)
     tableau = livrable(tmp_path / "out", "md").read_text()
-    for hors_jeu in ("fade_de_spike", "saisonnalite"):
-        assert hors_jeu not in tableau, f"{hors_jeu} a ete juge a la passe n°1"
+    for hors_jeu in SIGNAUX_DEJA_JUGES:
+        assert hors_jeu not in tableau, f"{hors_jeu} a deja ete juge a une passe precedente"
 
 
 def test_le_preambule_de_biais_de_selection_est_imprime_avec_son_compte(tmp_path):

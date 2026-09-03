@@ -7,9 +7,10 @@ reconstitue, c'est l'univers top-60 par volume, recompose a chaque fold. Cet
 indice-la se calcule ici, de nos propres bougies.
 
 Garantie d'acces (meme grade que `vue_a`, precedent BoundedView) : `valeur_a`,
-`record_bas_a` et `record_haut_a` ne lisent que les jours STRICTEMENT clos avant
-`ts_ms`. L'acces accidentel au futur est impossible ; le contournement delibere
-(lire `.valeurs` directement) reste un mensonge au harnais, pas un accident — et
+`record_bas_a`, `record_haut_a`, `proximite_du_bas_a` et `drawdown_a` ne lisent
+que les jours STRICTEMENT clos avant `ts_ms`. L'acces accidentel au futur est
+impossible ; le contournement delibere (lire `.valeurs` directement) reste un
+mensonge au harnais, pas un accident — et
 le test « decisions identiques a serie tronquee et entiere » le verrouille.
 """
 
@@ -72,6 +73,34 @@ class IndiceDeMarche:
     def record_haut_a(self, ts_ms: int, fenetre_jours: int) -> bool:
         f = self._fenetre(ts_ms, fenetre_jours)
         return bool(f[-1] >= f.max())
+
+    def proximite_du_bas_a(self, ts_ms: int, fenetre_jours: int) -> float:
+        """De COMBIEN l'indice cloture au-dessus de son plus-bas de la fenetre :
+        `valeur / min(fenetre) - 1`, en fraction.
+
+        C'est la version CONTINUE de `record_bas_a`, qui n'en dit que le cas
+        limite : 0.0 exactement au record de bas, 0.03 trois pour cent plus
+        haut. Elle existe pour que le declencheur du creux puisse etre un
+        percentile du train plutot que l'egalite stricte au minimum — plus de
+        jours declencheurs, sans diluer la regle.
+
+        Jamais negatif : la valeur du jour est DANS sa propre fenetre, donc le
+        minimum lui est inferieur ou egal. Meme grade d'acces que les records —
+        `_fenetre` ne rend que les jours clos avant `ts_ms`, et le bornage vit a
+        CET endroit seul.
+        """
+        f = self._fenetre(ts_ms, fenetre_jours)
+        return float(f[-1] / f.min() - 1.0)
+
+    def drawdown_a(self, ts_ms: int, fenetre_jours: int) -> float:
+        """La baisse depuis le plus-haut de la fenetre : `1 - valeur / max(fenetre)`.
+
+        Le miroir de `proximite_du_bas_a`, et la version continue de
+        `record_haut_a` : 0.0 exactement au record de haut, 0.20 vingt pour cent
+        sous lui. Jamais negatif, pour la meme raison, et borne par la meme porte.
+        """
+        f = self._fenetre(ts_ms, fenetre_jours)
+        return float(1.0 - f[-1] / f.max())
 
 
 def construire_indice(

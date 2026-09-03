@@ -1,14 +1,16 @@
 """Les seuils des signaux : des percentiles mesures sur le train du fold.
 
 Aucun seuil n'est un nombre choisi. Le percentile est la seule liberte, il est
-fixe par la spec (p01 pour le spike, top-3 pour les heures), et il se recalcule
-a CHAQUE fold sur son train — le geste de l'univers reconstruit. Une fenetre
-trop pauvre pour etre mesuree LEVE : un seuil par defaut serait un mensonge.
+fixe par la spec (p01 pour le spike, top-3 pour les heures, p10 pour la
+proximite du bas et p75 pour la profondeur), et il se recalcule a CHAQUE fold
+sur son train — le geste de l'univers reconstruit. Une fenetre trop pauvre pour
+etre mesuree LEVE : un seuil par defaut serait un mensonge.
 """
 
 import numpy as np
 
 from tbot.data.colonnes import PaireColonnes
+from tbot.strategie.indice import IndiceDeMarche
 
 
 class SeuilNonMesurable(ValueError):
@@ -118,3 +120,81 @@ def heures_favorables(
         )
     moyennes = {h: sum(obs) / len(obs) for h, obs in cumul.items()}
     return frozenset(sorted(moyennes, key=moyennes.get, reverse=True)[:k])
+
+
+FENETRE_REFERENCE_JOURS = 60
+"""La fenetre de reference de la famille contrarienne d'indice, en jours.
+
+C'est celle du `creux_de_marche` de la passe n°1 — celle que la campagne
+armerait, et contre laquelle tout elargissement se mesure. Le seuil et le signal
+partagent le MEME estimateur (precedent `seuil_spike`/`FadeDeSpike`) : mesurer la
+distribution sur une fenetre et comparer le runtime a une autre ferait du seuil
+le percentile d'une grandeur DIFFERENTE de celle qu'il juge.
+"""
+
+
+def _observations_d_indice(
+    indice: IndiceDeMarche, debut_ms: int, fin_ms: int, accesseur, minimum_jours: int,
+) -> np.ndarray:
+    """La distribution journaliere d'un accesseur d'indice sur [debut_ms ; fin_ms).
+
+    Un jour compte SI ET SEULEMENT SI sa fenetre de reference est pleine : les
+    premiers jours de la fenetre de mesure n'ont pas 60 jours derriere eux, et
+    les mesurer sur une fenetre tronquee melangerait deux grandeurs dans un
+    seul percentile. Ils sont donc ecartes du comptage, pas comble.
+
+    D'ou le prix a payer, qui n'est pas negociable : une fenetre de mesure de
+    D jours ne rend que `D - 60 + 1` observations. Sous `minimum_jours`, la
+    fonction LEVE — un seuil par defaut serait un mensonge, et un `np.percentile`
+    sur un tableau vide rendrait un `nan` qui ne compare jamais vrai, rendant le
+    signal silencieusement muet.
+    """
+    if fin_ms <= debut_ms:
+        raise ValueError(f"fenetre de mesure vide : debut_ms={debut_ms} >= fin_ms={fin_ms}")
+    observations = []
+    for ts in indice.jours_fin_ms.tolist():
+        if not debut_ms <= ts < fin_ms:
+            continue
+        if indice.jours_clos_avant(int(ts)) < FENETRE_REFERENCE_JOURS:
+            continue                # fenetre de reference incomplete : pas une observation
+        observations.append(accesseur(int(ts), FENETRE_REFERENCE_JOURS))
+    if len(observations) < minimum_jours:
+        raise SeuilNonMesurable(
+            f"{len(observations)} jour(s) mesurable(s) entre {debut_ms} et {fin_ms} : "
+            f"il en faut au moins {minimum_jours} pour un percentile honnete, et la "
+            f"fenetre de reference de {FENETRE_REFERENCE_JOURS} j mange autant de jours "
+            "au debut de la fenetre de mesure"
+        )
+    return np.asarray(observations, dtype=np.float64)
+
+
+def seuil_proximite(
+    indice: IndiceDeMarche, debut_ms: int, fin_ms: int,
+    percentile: float = 10.0, minimum_jours: int = 30,
+) -> float:
+    """p10 de `valeur/min_60j - 1` sur les jours clos du train (S6, §2).
+
+    Le declencheur de `creux_partiel` : l'indice cloture a moins de x % au-dessus
+    de son plus-bas de 60 jours, ou x est ce percentile — le dixieme des jours
+    du train les plus proches de leur plus-bas. p10 et non un nombre choisi : le
+    seuil se recalcule a CHAQUE fold sur SON train, comme tous les autres.
+    """
+    observations = _observations_d_indice(
+        indice, debut_ms, fin_ms, indice.proximite_du_bas_a, minimum_jours)
+    return float(np.percentile(observations, percentile))
+
+
+def seuil_profondeur(
+    indice: IndiceDeMarche, debut_ms: int, fin_ms: int,
+    percentile: float = 75.0, minimum_jours: int = 30,
+) -> float:
+    """p75 de `1 - valeur/max_60j` sur les jours clos du train (S6, §2).
+
+    Le declencheur de `profondeur` : le drawdown depuis le plus-haut de 60 jours
+    depasse y, ou y est ce percentile — le quart des jours du train les plus en
+    solde. Le miroir de `seuil_proximite`, et le meme geste : mesure sur le train
+    du fold, jamais un nombre pose a la main.
+    """
+    observations = _observations_d_indice(
+        indice, debut_ms, fin_ms, indice.drawdown_a, minimum_jours)
+    return float(np.percentile(observations, percentile))

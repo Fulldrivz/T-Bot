@@ -2,7 +2,16 @@ import numpy as np
 import pytest
 
 from tbot.data.colonnes import PaireColonnes
-from tbot.strategie.seuils import SeuilNonMesurable, heures_favorables, seuil_spike
+from tbot.strategie.indice import IndiceDeMarche
+from tbot.strategie.seuils import (
+    FENETRE_REFERENCE_JOURS,
+    SeuilNonMesurable,
+    heures_favorables,
+    seuil_profondeur,
+    seuil_proximite,
+    seuil_spike,
+)
+from tbot.validation.folds import JOUR_MS
 
 MINUTE_MS = 60_000
 HEURE_MS = 3_600_000
@@ -99,3 +108,92 @@ def test_le_ruling_conditionnel_de_la_saisonnalite_survit_dans_le_code():
     assert "RULING SP4" in doc
     assert "horizon + 5 min" in doc
     assert "OBLIGATOIRE avant tout" in doc
+
+
+def _indice_de(n_jours: int) -> IndiceDeMarche:
+    """Un indice journalier synthetique, non monotone et sans tirage : deux
+    cycles lents plus une pente, de quoi que min et max de chaque fenetre de
+    60 j tombent a des jours differents."""
+    jours = np.arange(n_jours, dtype=np.float64)
+    valeurs = (1.0 + 0.10 * np.sin(jours / 9.0) + 0.05 * np.cos(jours / 23.0)
+               - 0.0008 * jours)
+    jours_fin = (np.arange(n_jours, dtype=np.int64) + 1) * JOUR_MS
+    return IndiceDeMarche(0, jours_fin, valeurs)
+
+
+def _observations_attendues(indice: IndiceDeMarche, fin_ms: int) -> tuple[list, list]:
+    """Les memes observations, recalculees a la main sur `indice.valeurs` : un
+    jour clos avant `fin_ms` est une observation SI ET SEULEMENT SI les 60 jours
+    de la fenetre de reference sont clos avec lui."""
+    v = indice.valeurs
+    proximites, drawdowns = [], []
+    for n in range(FENETRE_REFERENCE_JOURS, len(v) + 1):
+        if n * JOUR_MS >= fin_ms:
+            break
+        fenetre = v[n - FENETRE_REFERENCE_JOURS:n]
+        proximites.append(fenetre[-1] / fenetre.min() - 1.0)
+        drawdowns.append(1.0 - fenetre[-1] / fenetre.max())
+    return proximites, drawdowns
+
+
+def test_les_seuils_d_indice_sont_les_percentiles_exacts():
+    """p10 des proximites au plus-bas de 60 j, p75 des drawdowns depuis le
+    plus-haut de 60 j — mesures sur les jours CLOS de [debut_ms ; fin_ms), la
+    fenetre de reference de la famille contrarienne."""
+    indice = _indice_de(100)
+    fin = 100 * JOUR_MS
+    proximites, drawdowns = _observations_attendues(indice, fin)
+    assert len(proximites) == 40, "la fixture doit porter 40 observations, pas moins"
+    assert seuil_proximite(indice, 0, fin) == pytest.approx(
+        float(np.percentile(proximites, 10.0)))
+    assert seuil_profondeur(indice, 0, fin) == pytest.approx(
+        float(np.percentile(drawdowns, 75.0)))
+    # Le percentile n'est pas un extremum : il tombe DANS la distribution.
+    assert min(proximites) <= seuil_proximite(indice, 0, fin) <= max(proximites)
+    assert min(drawdowns) <= seuil_profondeur(indice, 0, fin) <= max(drawdowns)
+
+
+def test_le_percentile_demande_est_bien_celui_qui_est_rendu():
+    """p10 et p75 sont des DEFAUTS, pas des constantes cachees : demander un
+    autre percentile doit deplacer le seuil, sinon l'argument serait decoratif."""
+    indice = _indice_de(100)
+    proximites, drawdowns = _observations_attendues(indice, 100 * JOUR_MS)
+    assert seuil_proximite(indice, 0, 100 * JOUR_MS, percentile=50.0) == pytest.approx(
+        float(np.percentile(proximites, 50.0)))
+    assert seuil_profondeur(indice, 0, 100 * JOUR_MS, percentile=25.0) == pytest.approx(
+        float(np.percentile(drawdowns, 25.0)))
+    assert seuil_proximite(indice, 0, 100 * JOUR_MS, percentile=50.0) \
+        != seuil_proximite(indice, 0, 100 * JOUR_MS)
+
+
+def test_les_seuils_d_indice_ne_lisent_que_les_jours_clos_de_leur_fenetre():
+    """La fenetre de mesure est bornee des DEUX cotes : les jours du jeu qui
+    suivent `fin_ms` ne doivent pas entrer dans la distribution du train, sinon
+    le seuil serait ajuste sur les donnees qu'il servira a juger."""
+    court = _indice_de(95)
+    long = _indice_de(200)
+    assert seuil_proximite(court, 0, 95 * JOUR_MS) == seuil_proximite(long, 0, 95 * JOUR_MS)
+    assert seuil_profondeur(court, 0, 95 * JOUR_MS) == seuil_profondeur(long, 0, 95 * JOUR_MS)
+
+
+def test_moins_de_30_jours_mesurables_leve():
+    """La fenetre de reference (60 j) mange le debut de la fenetre de mesure :
+    un train de 85 jours n'offre que 25 observations. Un seuil par defaut serait
+    un mensonge — et le type dit que la fenetre est pauvre, pas que le code est
+    casse."""
+    indice = _indice_de(85)
+    for seuil in (seuil_proximite, seuil_profondeur):
+        with pytest.raises(SeuilNonMesurable) as leve:
+            seuil(indice, 0, 85 * JOUR_MS)
+        assert "25" in str(leve.value) and "30" in str(leve.value)
+    assert seuil_proximite(indice, 0, 85 * JOUR_MS, minimum_jours=25) == pytest.approx(
+        float(np.percentile(_observations_attendues(indice, 85 * JOUR_MS)[0], 10.0)))
+
+
+def test_un_train_plus_court_que_la_fenetre_de_reference_leve_sans_percentile_vide():
+    """Zero observation : le calcul ne doit pas atteindre `np.percentile`, qui
+    rendrait un `nan` sur un tableau vide — un seuil `nan` ne compare jamais
+    vrai et le signal deviendrait silencieusement muet."""
+    indice = _indice_de(40)
+    with pytest.raises(SeuilNonMesurable, match="0 jour"):
+        seuil_proximite(indice, 0, 40 * JOUR_MS)

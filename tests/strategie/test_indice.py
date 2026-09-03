@@ -85,3 +85,61 @@ def test_une_bougie_morte_n_est_pas_une_cotation_pour_l_indice():
     # (90/100 = -10 % sur DEUX jours de silence, mesure contre sa DERNIERE
     # cotation vivante), B +9.09 % -> moyenne des deux.
     assert indice.valeurs[1] == pytest.approx(1.10)
+
+
+def _indice_20j() -> IndiceDeMarche:
+    """20 jours NON monotones : min et max de la fenetre tombent a des jours
+    differents, sinon proximite et drawdown seraient testes sur une serie ou
+    n'importe quelle formule du bon signe passerait."""
+    closes = [100.0, 98.0, 96.0, 94.0, 92.0, 95.0, 97.0, 99.0, 101.0, 103.0,
+              101.0, 99.0, 97.0, 100.0, 104.0, 108.0, 106.0, 102.0, 99.0, 97.0]
+    a = _paire("A/USDT", closes)
+    return construire_indice(_marche([a]), ["A/USDT"], 0, 20 * JOUR_MS)
+
+
+def test_proximite_et_drawdown_valent_les_formules_exactes():
+    """`valeur/min(fenetre) - 1` et `1 - valeur/max(fenetre)`, verbatim."""
+    indice = _indice_20j()
+    ts = 10 * JOUR_MS + MINUTE_MS
+    f = 5
+    n = indice.jours_clos_avant(ts)
+    fenetre = indice.valeurs[n - f:n]
+    assert indice.proximite_du_bas_a(ts, f) == pytest.approx(fenetre[-1] / fenetre.min() - 1.0)
+    assert indice.drawdown_a(ts, f) == pytest.approx(1.0 - fenetre[-1] / fenetre.max())
+
+
+def test_proximite_et_drawdown_sont_nuls_aux_records_et_jamais_negatifs():
+    """La valeur du jour est DANS sa propre fenetre : le minimum lui est
+    inferieur ou egal, le maximum superieur ou egal. Zero exactement au record,
+    et le signe ne peut pas s'inverser — un seuil negatif ne voudrait rien dire."""
+    indice = _indice_20j()
+    for jour in range(5, 20):
+        ts = jour * JOUR_MS + MINUTE_MS
+        proximite, drawdown = indice.proximite_du_bas_a(ts, 5), indice.drawdown_a(ts, 5)
+        assert proximite >= 0.0 and drawdown >= 0.0
+        assert (proximite == 0.0) is indice.record_bas_a(ts, 5)
+        assert (drawdown == 0.0) is indice.record_haut_a(ts, 5)
+
+
+def test_les_nouveaux_accesseurs_sont_bornes_comme_les_records():
+    """Le verrou tronque/entier, etendu aux deux accesseurs : tronquer l'indice
+    au present ne change AUCUNE valeur passee, donc aucune ne lisait le futur."""
+    entier = _indice_20j()
+    for n_jours in range(5, 20):
+        tronque = IndiceDeMarche(
+            entier.debut_ms, entier.jours_fin_ms[:n_jours], entier.valeurs[:n_jours]
+        )
+        ts = n_jours * JOUR_MS + MINUTE_MS
+        assert entier.proximite_du_bas_a(ts, 5) == tronque.proximite_du_bas_a(ts, 5)
+        assert entier.drawdown_a(ts, 5) == tronque.drawdown_a(ts, 5)
+
+
+def test_une_fenetre_plus_longue_que_l_historique_leve_aussi_pour_les_nouveaux():
+    """Le bornage vit a UN endroit — `_fenetre` : ce que `record_bas_a` refuse,
+    `proximite_du_bas_a` et `drawdown_a` le refusent par la meme porte."""
+    indice = _indice_20j()
+    for accesseur in (IndiceDeMarche.proximite_du_bas_a, IndiceDeMarche.drawdown_a):
+        with pytest.raises(ValueError, match="fenetre de 60 j demandee"):
+            accesseur(indice, 10 * JOUR_MS, 60)
+        with pytest.raises(ValueError, match="strictement positif"):
+            accesseur(indice, 10 * JOUR_MS, 0)

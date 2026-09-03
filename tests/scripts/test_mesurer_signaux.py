@@ -3,7 +3,7 @@
 Le marche synthetique vient TEL QUEL de `tests/validation/test_campagne.py` : la
 passe partage le moteur de la campagne (S7.1), et une fixture parallele ecrite
 pour l'occasion pourrait etre complaisante la ou la fixture du harnais ne l'est
-pas. Seul le decoupage change — la geometrie de la passe exige 62 jours de train
+pas. Seul le decoupage change — la geometrie de la passe exige 66 jours de train
 la ou `folds_de_test` en offre 600 minutes.
 
 Le fold reel du bout-en-bout a une fenetre de test SANS AUCUNE BOUGIE : le
@@ -89,7 +89,7 @@ def livrable(sortie: Path, extension: str) -> Path:
 
 
 def marche_et_fold(tmp_path, paires: int = 3) -> tuple:
-    """Le marche synthetique de `test_campagne`, sur un fold REEL de 62 j de train.
+    """Le marche synthetique de `test_campagne`, sur un fold REEL de 66 j de train.
 
     Le marche s'arrete a `train_fin` : la fenetre de test reelle du fold n'a pas
     une bougie. Rend (racine des klines, fold reel, paires stockees).
@@ -103,7 +103,7 @@ def marche_et_fold(tmp_path, paires: int = 3) -> tuple:
 def marche_et_folds_glissants(tmp_path, paires: int = 3) -> tuple:
     """DEUX folds reels produits par `decouper` lui-meme, trains chevauchants.
 
-    Calendrier comprime — train 62 j (le minimum de la geometrie gelee), test 1 j,
+    Calendrier comprime — train 66 j (le minimum qui fasse tirer le jeu), test 1 j,
     glissement 1 j, reserve 1 j — mais c'est la MEME fonction que la campagne
     utilisera, avec le MEME chevauchement de trains que tout glissement inferieur
     a la longueur du train produit. Le marche s'arrete au `train_fin` du DERNIER

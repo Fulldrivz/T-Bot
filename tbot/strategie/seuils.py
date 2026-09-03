@@ -11,6 +11,7 @@ import numpy as np
 
 from tbot.data.colonnes import PaireColonnes
 from tbot.strategie.indice import IndiceDeMarche
+from tbot.validation.folds import JOUR_MS
 
 
 class SeuilNonMesurable(ValueError):
@@ -150,6 +151,25 @@ aurait ete un re-gel de fait (§4).
 """
 
 
+FENETRE_ESTIMATION_JOURS = 60
+"""Les derniers jours du train sur lesquels un seuil d'indice s'estime.
+
+LE SEUIL DEPLOYE DOIT ETRE LE SEUIL MESURE — c'est le ruling « mesurable =
+deployable » de SP4-W4, celui qui a ramene le R du record de 90 a 60 des deux
+cotes. Sans cette borne, la fenetre d'estimation serait celle du train RECU :
+60 jours pour la passe (pseudo-fold) mais 90 pour une campagne, sur deux
+distributions differentes. Le signal arme en campagne porterait alors un seuil
+que la passe n'a jamais mesure, et la selection ne vaudrait plus rien.
+
+Borne donc l'estimation aux `FENETRE_ESTIMATION_JOURS` DERNIERS jours de
+[debut_ms ; fin_ms) : en passe le train fait exactement 60 jours et la borne ne
+retire rien ; en campagne il en fait 90 et seuls les 60 derniers comptent. Les
+jours anterieurs restent lisibles par la fenetre de REFERENCE de chaque
+observation (elle regarde en arriere depuis le jour mesure) — ce qui est borne
+ici, c'est l'echantillon, pas le passe qu'une observation consulte.
+"""
+
+
 def _observations_d_indice(
     indice: IndiceDeMarche, debut_ms: int, fin_ms: int, accesseur, minimum_jours: int,
 ) -> np.ndarray:
@@ -160,6 +180,11 @@ def _observations_d_indice(
     les mesurer sur une fenetre tronquee melangerait deux grandeurs dans un
     seul percentile. Ils sont donc ecartes du comptage, pas comble.
 
+    L'echantillon est de plus borne aux `FENETRE_ESTIMATION_JOURS` DERNIERS
+    jours de la fenetre demandee : le seuil deploye doit etre le seuil mesure,
+    et un train de 90 j ne doit pas produire un autre seuil qu'un train de 60 j
+    (voir la docstring de la constante).
+
     D'ou le prix a payer, qui n'est pas negociable : une fenetre de mesure de
     D jours ne rend que `D - FENETRE_REFERENCE_JOURS` observations, et c'est ce
     calcul qui fixe la fenetre de reference elle-meme (voir sa docstring). Sous `minimum_jours`, la
@@ -169,9 +194,12 @@ def _observations_d_indice(
     """
     if fin_ms <= debut_ms:
         raise ValueError(f"fenetre de mesure vide : debut_ms={debut_ms} >= fin_ms={fin_ms}")
+    # Le seuil deploye doit etre le seuil mesure : l'echantillon est borne aux
+    # derniers jours, quelle que soit la longueur du train recu.
+    debut_estimation = max(debut_ms, fin_ms - FENETRE_ESTIMATION_JOURS * JOUR_MS)
     observations = []
     for ts in indice.jours_fin_ms.tolist():
-        if not debut_ms <= ts < fin_ms:
+        if not debut_estimation <= ts < fin_ms:
             continue
         if indice.jours_clos_avant(int(ts)) < FENETRE_REFERENCE_JOURS:
             continue                # fenetre de reference incomplete : pas une observation

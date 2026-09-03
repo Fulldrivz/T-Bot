@@ -4,6 +4,7 @@ import pytest
 from tbot.data.colonnes import PaireColonnes
 from tbot.strategie.indice import IndiceDeMarche
 from tbot.strategie.seuils import (
+    FENETRE_ESTIMATION_JOURS,
     FENETRE_REFERENCE_JOURS,
     SeuilNonMesurable,
     heures_favorables,
@@ -124,15 +125,24 @@ def _indice_de(n_jours: int) -> IndiceDeMarche:
     return IndiceDeMarche(0, jours_fin, valeurs)
 
 
-def _observations_attendues(indice: IndiceDeMarche, fin_ms: int) -> tuple[list, list]:
-    """Les memes observations, recalculees a la main sur `indice.valeurs` : un
-    jour clos avant `fin_ms` est une observation SI ET SEULEMENT SI les jours de
-    la fenetre de reference sont tous clos avec lui."""
+def _observations_attendues(
+    indice: IndiceDeMarche, fin_ms: int, debut_ms: int = 0, bornee: bool = True,
+) -> tuple[list, list]:
+    """Les memes observations, recalculees a la main sur `indice.valeurs`.
+
+    Un jour clos avant `fin_ms` est une observation SI ET SEULEMENT SI les jours
+    de la fenetre de reference sont tous clos avec lui ET s'il tombe dans la
+    fenetre d'ESTIMATION. `bornee=False` retire cette derniere borne : c'est le
+    contre-modele, ce que le seuil vaudrait s'il se mesurait sur tout le train.
+    """
     v = indice.valeurs
+    debut = max(debut_ms, fin_ms - FENETRE_ESTIMATION_JOURS * JOUR_MS) if bornee else debut_ms
     proximites, drawdowns = [], []
     for n in range(FENETRE_REFERENCE_JOURS, len(v) + 1):
         if n * JOUR_MS >= fin_ms:
             break
+        if n * JOUR_MS < debut:
+            continue
         fenetre = v[n - FENETRE_REFERENCE_JOURS:n]
         proximites.append(fenetre[-1] / fenetre.min() - 1.0)
         drawdowns.append(1.0 - fenetre[-1] / fenetre.max())
@@ -146,7 +156,7 @@ def test_les_seuils_d_indice_sont_les_percentiles_exacts():
     indice = _indice_de(100)
     fin = 100 * JOUR_MS
     proximites, drawdowns = _observations_attendues(indice, fin)
-    assert len(proximites) == 80, "la fixture doit porter 80 observations, pas moins"
+    assert len(proximites) == 60, "la fenetre d'estimation borne l'echantillon a 60 jours"
     assert seuil_proximite(indice, 0, fin) == pytest.approx(
         float(np.percentile(proximites, 10.0)))
     assert seuil_profondeur(indice, 0, fin) == pytest.approx(
@@ -200,3 +210,59 @@ def test_un_train_plus_court_que_la_fenetre_de_reference_leve_sans_percentile_vi
     indice = _indice_de(15)
     with pytest.raises(SeuilNonMesurable, match="0 jour"):
         seuil_proximite(indice, 0, 15 * JOUR_MS)
+
+
+def _indice_a_deux_regimes() -> IndiceDeMarche:
+    """90 jours : 30 de chute reguliere, puis 60 de calme haussier.
+
+    Les deux regimes ont des distributions radicalement differentes — en chute
+    l'indice est chaque jour a son plus-bas (proximite nulle, drawdown profond),
+    au calme il oscille au-dessus. Un seuil qui melangerait les deux ne serait le
+    seuil d'aucun des deux."""
+    chute = np.linspace(2.0, 1.0, 30)
+    calme_j = np.arange(60, dtype=np.float64)
+    calme = (1.0 + 0.0035 * calme_j + 0.04 * np.sin(calme_j / 6.0)
+             + 0.03 * np.cos(calme_j / 19.0))
+    valeurs = np.concatenate([chute, calme])
+    jours_fin = (np.arange(90, dtype=np.int64) + 1) * JOUR_MS
+    return IndiceDeMarche(0, jours_fin, valeurs)
+
+
+def test_le_seuil_se_mesure_sur_les_60_DERNIERS_jours_du_train_recu():
+    """LE SEUIL DEPLOYE DOIT ETRE LE SEUIL MESURE — ruling « mesurable =
+    deployable » (SP4-W4, le R du record ramene de 90 a 60 des deux cotes).
+
+    Sans cette borne, la fenetre d'estimation serait celle du train RECU : 60
+    jours pour le pseudo-fold de la passe, 90 pour une campagne. Le signal arme
+    en campagne porterait un seuil que la passe n'a jamais mesure, et la
+    selection ne vaudrait plus rien. Sur un train de 90 jours dont les 30
+    premiers sont d'un autre regime, le seuil doit donc valoir EXACTEMENT celui
+    des 60 derniers jours seuls, et differer de celui du train entier.
+    """
+    indice = _indice_a_deux_regimes()
+    train_90, train_60 = (0, 90 * JOUR_MS), (30 * JOUR_MS, 90 * JOUR_MS)
+    for seuil in (seuil_proximite, seuil_profondeur):
+        assert seuil(indice, *train_90) == seuil(indice, *train_60)
+
+    # Et le contre-modele : ce que le seuil vaudrait sur TOUT le train recu.
+    entier = _observations_attendues(indice, 90 * JOUR_MS, bornee=False)
+    borne = _observations_attendues(indice, 90 * JOUR_MS)
+    assert len(entier[0]) == 70 and len(borne[0]) == 60, "les deux echantillons different"
+    assert seuil_proximite(indice, *train_90) != pytest.approx(
+        float(np.percentile(entier[0], 10.0)))
+    assert seuil_profondeur(indice, *train_90) != pytest.approx(
+        float(np.percentile(entier[1], 75.0)))
+    assert seuil_proximite(indice, *train_90) == pytest.approx(
+        float(np.percentile(borne[0], 10.0)))
+    assert seuil_profondeur(indice, *train_90) == pytest.approx(
+        float(np.percentile(borne[1], 75.0)))
+
+
+def test_un_train_plus_court_que_la_fenetre_d_estimation_est_pris_ENTIER():
+    """La borne retire, elle ne complete jamais : le pseudo-fold de la passe fait
+    exactement 60 jours, et son seuil doit se mesurer sur tout ce qu'il a."""
+    indice = _indice_de(60)
+    attendues = _observations_attendues(indice, 60 * JOUR_MS)
+    assert len(attendues[0]) == 40, "60 j de train moins 20 j de fenetre de reference"
+    assert seuil_proximite(indice, 0, 60 * JOUR_MS, minimum_jours=30) == pytest.approx(
+        float(np.percentile(attendues[0], 10.0)))

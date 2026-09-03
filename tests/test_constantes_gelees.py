@@ -151,6 +151,22 @@ def test_la_fenetre_de_reference_tient_DANS_la_fenetre_de_seuils_de_la_passe():
     assert mesurables >= defaut(seuil_profondeur, "minimum_jours")
 
 
+def test_la_fenetre_d_ESTIMATION_du_seuil_est_celle_du_train_de_la_passe():
+    """LE SEUIL DEPLOYE DOIT ETRE LE SEUIL MESURE — le ruling « mesurable =
+    deployable » de SP4-W4, applique aux seuils comme il l'a ete au R du record.
+
+    L'echantillon d'un seuil d'indice est borne aux 60 DERNIERS jours du train
+    recu. Sans cette borne, la fenetre d'estimation serait celle de l'appelant :
+    60 j pour le pseudo-fold de la passe, 90 pour une campagne — deux
+    distributions, deux seuils, et le signal arme porterait un nombre que la
+    passe n'a jamais mesure. A 90 la mutation ne casse rien d'observable en
+    passe (le train n'y fait que 60 j) : elle ne se verrait qu'en campagne, une
+    fois l'alpha consomme. C'est pourquoi elle est epinglee ici.
+    """
+    assert seuils.FENETRE_ESTIMATION_JOURS == 60
+    assert seuils.FENETRE_ESTIMATION_JOURS == mesurer_signaux.SEUILS_JOURS
+
+
 def test_les_fenetres_des_creux_raccourcis_sont_vingt_et_quarante():
     """§2 : `creux_40` et `creux_20`. Une derive de 40 vers 45 ne casserait rien
     d'observable — le signal tirerait simplement un peu moins souvent — mais le

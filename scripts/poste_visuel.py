@@ -37,6 +37,7 @@ from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante, run_id_de  # noqa: E402
 from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold, decouper  # noqa: E402
+from tbot.validation.journal_campagne import PLAFOND_JOURNAL_OCTETS_DEFAUT  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
@@ -46,17 +47,16 @@ SORTIE = RACINE / "data" / "visuel"
 
 LOOKBACK_AFFICHAGE_MINUTES = 1440   # 1 jour de contexte avant la fenetre de jeu
 RESERVE_JOURS = 180
-"""La tranche scellee du S9, identique au defaut de `folds.decouper` et a la
-constante de `gardes_campagne`. Ici elle borne ce qui peut etre DESSINE."""
+"""La tranche scellee du S9, identique au defaut de `folds.decouper` et a celle de
+`gardes_campagne`. Ici elle borne ce qui peut etre DESSINE."""
 
 SIGNAL_DEFAUT = "creux_de_marche"
 VARIANTE_DEFAUT = "12h-tp8-1c1"
 
 CHAMPS_TRADE = ("pair", "qty", "entry_px", "notional", "entry_ts_ms",
                 "exit_px", "exit_ts_ms", "exit_reason", "pnl")
-"""Les colonnes du ledger recopiees TELLES QUELLES dans la page. Aucune n'est
-derivee : un ecran qui recalcule peut diverger du ledger, et c'est le defaut du
-legacy (quatre sommes de PnL divergentes) porte a l'ecran."""
+"""Les colonnes du ledger recopiees TELLES QUELLES. Aucune n'est derivee : un ecran
+qui recalcule peut diverger du ledger — le defaut du legacy, porte a l'ecran."""
 
 CODE_PAGE, CODE_GARDE, CODE_PANNE = 0, 2, 3
 """Trois issues distinctes. La garde (2) dit qu'une regle a refuse — reserve,
@@ -111,17 +111,61 @@ def fenetre_reelle(racine_klines: Path) -> tuple[int, int]:
     return premier, dernier + INTERVALLE_MS
 
 
+def taille_cumulee(chemin: Path) -> int:
+    """Les octets d'un fichier, ou de tout ce qu'un repertoire contient. 0 s'il
+    n'existe pas : une sortie encore vide n'occupe rien."""
+    chemin = Path(chemin)
+    if chemin.is_file():
+        return chemin.stat().st_size
+    if not chemin.exists():
+        return 0
+    return sum(f.stat().st_size for f in chemin.rglob("*") if f.is_file())
+
+
+def poids(octets: int) -> str:
+    """Un poids LISIBLE. Le journal pese ~800 Mo par rejeu et le poste le GARDE :
+    le taire ferait decouvrir la facture au disque plein."""
+    for unite, seuil in (("Go", 1e9), ("Mo", 1e6), ("Ko", 1e3)):
+        if octets >= seuil:
+            return f"{octets / seuil:.1f} {unite}"
+    return f"{octets} o"
+
+
+def _budget_du_journal(racine_visuel: Path, plafond_octets: int) -> int:
+    """Ce qui reste du plafond une fois `racine_visuel` deja occupee.
+
+    Le poste est le seul chemin du depot qui n'efface jamais ses bases : sans
+    cumul, dix rejeux deposent 8 Go sans qu'aucune regle ne s'y oppose. Le residu
+    part a `campagne.executer`, donc c'est `verifier_plafond` — celui du moteur,
+    oppose apres chaque flush — qui tient le CUMUL : le journal neuf depasse le
+    residu exactement quand le repertoire depasserait le plafond. Le refus
+    PREALABLE, lui, NOMME ce qu'il faut supprimer, ce qu'un `JournalSature` leve
+    en cours de rejeu ne dirait pas — et une sortie pleine a elle seule ne vaut
+    pas une heure de rejeu pour l'apprendre a la fin.
+    """
+    cumul = taille_cumulee(racine_visuel)
+    if cumul < plafond_octets:
+        return plafond_octets - cumul
+    lourds = sorted(Path(racine_visuel).glob("*"), key=taille_cumulee, reverse=True)[:3]
+    noms = ", ".join(f"{c.name} ({poids(taille_cumulee(c))})" for c in lourds)
+    raise ValueError(
+        f"{racine_visuel} occupe deja {poids(cumul)}, au plafond de "
+        f"{poids(plafond_octets)} : le poste GARDE ses bases et n'efface jamais rien "
+        f"de lui-meme. Supprimer d'abord {noms}")
+
+
 def _refus_prealables(
     racine_klines: Path, fold_reel: Fold, nom_signal: str, nom_variante: str,
-    grille: dict, racine_visuel: Path,
-) -> tuple[Fold, Variante, Path]:
+    grille: dict, racine_visuel: Path, plafond_octets: int,
+) -> tuple[Fold, Variante, Path, int]:
     """Tout ce qui doit tomber AVANT qu'une seule bougie soit chargee.
 
-    Quatre refus : signal hors `NOMS_SIGNAUX`, variante absente de la grille gelee,
-    fenetre de jeu qui mord la reserve, repertoire de bases deja present. Le dernier
-    est oppose ICI et non apres la construction de la fabrique : il ne depend
-    d'aucun calcul, et le faire tomber plus tard ferait payer une minute de
-    chargement pour un refus connu d'avance. Rend (pseudo-fold, variante, bases).
+    Cinq refus : signal hors `NOMS_SIGNAUX`, variante absente de la grille gelee,
+    fenetre de jeu qui mord la reserve, repertoire de bases deja present, sortie
+    deja au plafond de disque. Les deux derniers sont opposes ICI et non apres la
+    fabrique : ils ne dependent d'aucun calcul, et les faire tomber plus tard
+    ferait payer une minute de chargement pour un refus connu d'avance.
+    Rend (pseudo-fold, variante, bases, budget du journal).
     """
     if nom_signal not in NOMS_SIGNAUX:
         raise ValueError(f"signal inconnu : {nom_signal!r} (attendus : {NOMS_SIGNAUX}) — "
@@ -144,7 +188,8 @@ def _refus_prealables(
             f"{bases} existe deja : le poste ecrit dans un repertoire NEUF et le GARDE ; un "
             "residu ferait relire les trades d'un rejeu precedent sous les memes run_id. "
             f"Supprimer {bases} pour rejouer.")
-    return pseudo, variantes[nom_variante], bases
+    budget = _budget_du_journal(racine_visuel, plafond_octets)
+    return pseudo, variantes[nom_variante], bases, budget
 
 
 def _bougies(racine_klines: Path, pair: str, pseudo: Fold) -> list[dict]:
@@ -166,14 +211,13 @@ def _bougies(racine_klines: Path, pair: str, pseudo: Fold) -> list[dict]:
 def _equity(lignes: list[dict]) -> list[dict]:
     """Le PnL realise CUMULE, aux instants de sortie.
 
-    Les lignes arrivent triees par `decision_id` — donc par paire, puis par instant
-    d'entree. Un cumul dans cet ordre ne serait pas une equity : la valeur portee
-    par un point doit etre le PnL realise A CET INSTANT, ce qui impose l'ordre
-    chronologique des sorties (spec S5 du poste : « PnL cumule aux instants de
-    sortie »). Le `decision_id` reste le departage a horodatage egal, donc l'ordre
-    de sommation est total et deterministe. Deux trades sortis a la MEME minute ne
-    rendent qu'un point — celui qui porte le cumul apres les deux : lightweight-charts
-    refuse deux points au meme instant, et en garder deux perdrait le premier.
+    Les lignes arrivent triees par `decision_id` — par paire, puis par instant
+    d'entree. Un cumul dans cet ordre ne serait pas une equity : la valeur d'un
+    point doit etre le PnL realise A CET INSTANT, ce qui impose l'ordre
+    chronologique des sorties (spec S4 : « PnL cumule aux instants de sortie »),
+    le `decision_id` departageant a horodatage egal — ordre total, deterministe.
+    Deux trades sortis a la MEME minute ne rendent qu'un point, celui qui porte le
+    cumul apres les deux : lightweight-charts refuse deux points au meme instant.
     """
     cumul, points = 0.0, {}
     for ligne in sorted(lignes, key=lambda x: (int(x["exit_ts_ms"]), x["decision_id"])):
@@ -213,6 +257,7 @@ def _identite(pseudo: Fold, nom_signal: str, variante: Variante, grille: dict) -
 def rejouer_et_garder(
     racine_klines: Path, fold_reel: Fold, nom_signal: str, nom_variante: str,
     grille: dict, racine_visuel: Path,
+    plafond_octets: int = PLAFOND_JOURNAL_OCTETS_DEFAUT,
 ) -> dict:
     """Rejoue le couple sur le pseudo-fold, GARDE les bases, rend de quoi dessiner.
 
@@ -222,10 +267,14 @@ def rejouer_et_garder(
     donc AUCUN `rmtree` ici. Le retour du moteur est croise avec le ledger relu
     (`mesurer_couple`) avant qu'un seul chiffre ne parte a l'ecran : un cablage
     casse se lirait sinon comme un couple muet.
+
+    `plafond_octets` borne le CUMUL de `racine_visuel`, pas le seul journal neuf :
+    le poste n'efface jamais ses bases, donc c'est le repertoire entier qui grossit.
     """
     racine_klines = Path(racine_klines)
-    pseudo, variante, bases = _refus_prealables(
-        racine_klines, fold_reel, nom_signal, nom_variante, grille, racine_visuel)
+    pseudo, variante, bases, budget = _refus_prealables(
+        racine_klines, fold_reel, nom_signal, nom_variante, grille, racine_visuel,
+        plafond_octets)
     univers, ecartees = univers_mesurable(
         racine_klines, pseudo, paires_du_fold(racine_klines, pseudo))
     if not univers:
@@ -238,6 +287,7 @@ def rejouer_et_garder(
                                FENETRE_RECORD_PASSE_JOURS, frozenset({variante.horizon_ms}))
     resultats = campagne.executer(
         racine_klines, [pseudo], [variante], fabrique, bases, k_max=K_MAX_PASSE,
+        plafond_journal_octets=budget,
         univers_par_fold={pseudo.index: univers}, prefixe_run=prefixe)
     mesure = mesurer_couple(bases, prefixe, pseudo, variante,
                             resultats[variante.nom][pseudo.index])
@@ -252,9 +302,11 @@ def rejouer_et_garder(
     tradees = [p for p in univers if any(ligne["pair"] == p for ligne in lignes)]
     return {
         "identite": _identite(pseudo, nom_signal, variante, grille),
-        # L'ordre des cles est celui de l'univers, donc du VOLUME du train : c'est
-        # lui qui decide quelles paires sont servies quand k_max borne la capacite,
-        # et les onglets de la page le montrent tel quel.
+        # L'ordre de VOLUME du train decide quelles paires sont servies quand k_max
+        # borne la capacite : les onglets doivent le montrer. Il voyage dans une
+        # LISTE, seule forme que `json.dumps(sort_keys=True)` ne retrie pas — l'ordre
+        # des cles de `par_paire`, lui, est ecrase alphabetiquement a l'embarquement.
+        "ordre_paires": tradees,
         "par_paire": {p: {"candles": _bougies(racine_klines, p, pseudo),
                           "trades": [{c: ligne[c] for c in CHAMPS_TRADE}
                                      for ligne in lignes if ligne["pair"] == p]}
@@ -329,9 +381,14 @@ def main(argv: list[str] | None = None) -> int:
         traceback.print_exc()
         return CODE_PANNE
     agregats = donnees["agregats"]
-    print(f"Page : {chemin}")
-    print(f"Bases gardees : {Path(args.sortie)}/"
-          f"fold{fold.index}-{args.signal}-{args.variante}")
+    bases = Path(args.sortie) / f"fold{fold.index}-{args.signal}-{args.variante}"
+    # Le poids n'est pas decoratif : le poste GARDE tout, et un journal de 800 Mo
+    # par rejeu se decouvrirait sinon au disque plein, plusieurs rejeux trop tard.
+    detail = ", ".join(f"{f.stem} {poids(f.stat().st_size)}"
+                       for f in sorted(bases.glob("*.sqlite")))
+    print(f"Page : {chemin} ({poids(chemin.stat().st_size)})")
+    print(f"Bases gardees : {bases} ({detail})")
+    print(f"Cumul de {Path(args.sortie)} : {poids(taille_cumulee(args.sortie))}")
     print(f"Agregats du ledger : n_trades={agregats['n_trades']} "
           f"pnl_net_total={agregats['pnl_net_total']} "
           f"edge_moyen_pct={agregats['edge_moyen_pct']}")

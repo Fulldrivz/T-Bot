@@ -2,6 +2,9 @@
 """Le rendu du poste : une page, zero decision, zero recalcul.
 
 Toutes les donnees arrivent deja lues du ledger ; ce module les met en forme.
+L'ordre des onglets vient de `donnees["ordre_paires"]`, jamais des cles de
+`par_paire` : `sort_keys=True` les retrie alphabetiquement a l'embarquement, et
+lire l'ordre de volume dans un dictionnaire trie donnerait l'alphabet.
 Un ecran qui invente est pire que pas d'ecran : le JSON embarque EST la source
 unique du JS, et les tests comptent les marqueurs contre le ledger.
 
@@ -150,7 +153,10 @@ SCRIPT = """
     parent.appendChild(table);
   }
 
-  var paires = Object.keys(socle.par_paire);
+  // `ordre_paires` et NON `Object.keys(par_paire)` : le JSON est embarque avec
+  // sort_keys, qui retrie les cles alphabetiquement et detruirait l'ordre de
+  // volume du train — celui qui decide quelles paires k_max a servies.
+  var paires = socle.ordre_paires;
   var onglets = document.getElementById("onglets");
   var zone = document.getElementById("graphiques");
   var vues = {}, boutons = {}, construits = {};

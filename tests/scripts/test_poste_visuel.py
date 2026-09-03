@@ -33,10 +33,13 @@ from scripts.mesurer_signaux import pseudo_fold  # noqa: E402
 from scripts.poste_visuel import (  # noqa: E402
     LOOKBACK_AFFICHAGE_MINUTES,
     RESERVE_JOURS,
+    _budget_du_journal,
     frontiere_reserve,
+    poids,
     rejouer_et_garder,
+    taille_cumulee,
 )
-from scripts.rendu_poste import URL_LIB, ecrire_page, rendre_page  # noqa: E402
+from scripts.rendu_poste import SCRIPT, URL_LIB, ecrire_page, rendre_page  # noqa: E402
 from tbot.core.types import Candle  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold  # noqa: E402
@@ -310,3 +313,79 @@ def test_le_poste_reel_produit_sa_page_sans_rien_toucher_ailleurs(tmp_path):
     # sa doctrine —, mais pytest retient les trois derniers `tmp_path` : on le rend
     # ici pour que la suite ne laisse pas 2,4 Go derriere elle. Le ledger, lui, reste.
     (bases[0] / "journal.sqlite").unlink()
+
+
+def test_les_onglets_suivent_l_ordre_de_volume_et_non_l_alphabet(rejeu):
+    """`sort_keys=True` retrie les cles de `par_paire` a l'embarquement : lire
+    l'ordre des onglets dans ce dictionnaire donnerait l'ALPHABET, alors que
+    l'ordre de volume du train est ce qui decide quelles paires k_max a servies.
+    C'est pour cela que l'ordre voyage dans une LISTE, `ordre_paires`.
+
+    Le fold reel ne pouvait pas reveler le defaut : BTC/ETH/SOL est a la fois
+    l'ordre de volume et l'ordre alphabetique. Les paires sont donc renommees
+    ici en ordre volontairement ANTI-alphabetique.
+    """
+    assert rejeu.donnees["ordre_paires"] == list(rejeu.donnees["par_paire"])
+    noms = ["ZZZ/USDT", "MMM/USDT", "AAA/USDT"]
+    par_paire = dict(zip(noms, rejeu.donnees["par_paire"].values(), strict=True))
+    donnees = {**rejeu.donnees, "ordre_paires": noms, "par_paire": par_paire}
+    embarque = json_embarque(rendre_page(donnees))
+    assert embarque["ordre_paires"] == noms                      # l'ordre du dict
+    assert list(embarque["par_paire"]) == sorted(noms) != noms   # les cles, elles, triees
+    # Et c'est bien la LISTE que le JS parcourt pour construire ses onglets.
+    assert "socle.ordre_paires" in SCRIPT
+    assert "Object.keys(socle.par_paire)" not in SCRIPT
+
+
+def test_l_equity_est_chronologique_et_finit_sur_le_pnl_du_ledger(rejeu):
+    """Trois proprietes, sans lesquelles la courbe serait un dessin.
+
+    (a) temps STRICTEMENT croissant — lightweight-charts refuse le reste, et un
+    cumul range par `decision_id` (paire, puis entree) serait un zigzag ;
+    (b) le dernier point vaut le PnL net total du ledger — les deux chemins
+    somment les MEMES trades dans deux ordres, donc seuls les derniers bits
+    peuvent differer (meme tolerance que le croisement de la passe) ;
+    (c) un point par INSTANT DE SORTIE distinct : deux trades sortis a la meme
+    minute n'en font qu'un, celui qui porte le cumul apres les deux.
+    """
+    equity = rejeu.donnees["equity"]
+    temps = [point["time"] for point in equity]
+    assert temps == sorted(temps) and len(set(temps)) == len(temps) and temps
+
+    trades = trades_du_ledger(rejeu.bases)
+    total = sum(t["pnl"] for t in trades)
+    assert equity[-1]["value"] == pytest.approx(total, rel=1e-12)
+    assert equity[-1]["value"] == pytest.approx(
+        rejeu.donnees["agregats"]["pnl_net_total"], rel=1e-12)
+
+    instants = {t["exit_ts_ms"] for t in trades}
+    assert len(equity) == len(instants)
+    # Sur cette fixture aucune minute n'est partagee, donc la courbe porte bien
+    # un point par trade ferme. Sur le fold reel 14, 17 trades rendent 12 points.
+    assert len(equity) == len(trades)
+
+
+def test_une_sortie_deja_au_plafond_refuse_en_nommant_quoi_supprimer(tmp_path, rejeu):
+    """Le poste GARDE ses bases et n'efface jamais rien : sans borne sur le CUMUL,
+    dix rejeux deposent 8 Go sans qu'aucune regle ne s'y oppose. Le refus nomme le
+    plus lourd — un `JournalSature` leve en cours de rejeu dirait qu'on est au bout
+    du budget, jamais ce qui l'occupe."""
+    visuel = tmp_path / "v"
+    (visuel / "fold9-vieux_rejeu-1h").mkdir(parents=True)
+    (visuel / "fold9-vieux_rejeu-1h" / "journal.sqlite").write_bytes(b"x" * 4096)
+    with pytest.raises(ValueError) as leve:
+        rejouer_et_garder(rejeu.racine, rejeu.fold, SIGNAL, NOM_VARIANTE,
+                          rejeu.grille, visuel, plafond_octets=1024)
+    assert "fold9-vieux_rejeu-1h" in str(leve.value) and "plafond" in str(leve.value)
+
+
+def test_le_budget_du_journal_est_le_plafond_moins_ce_qui_est_deja_la(tmp_path):
+    """Ce que le refus prealable ne couvre pas, `verifier_plafond` le tient : le
+    residu part au moteur, donc le journal NEUF depasse son budget exactement
+    quand le repertoire depasserait le plafond."""
+    visuel = tmp_path / "v"
+    visuel.mkdir()
+    assert _budget_du_journal(visuel, 1000) == 1000          # sortie vide : tout le budget
+    (visuel / "deja.sqlite").write_bytes(b"x" * 600)
+    assert _budget_du_journal(visuel, 1000) == 400           # le CUMUL est deduit
+    assert taille_cumulee(visuel) == 600 and poids(600) == "600 o"

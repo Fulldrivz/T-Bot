@@ -21,8 +21,15 @@ qu'une mutation deplace.
 
 import inspect
 
-from scripts import lancer_campagne, mesurer_signaux
-from tbot.strategie.seuils import heures_favorables, seuil_spike
+from scripts import armement_signaux, lancer_campagne, mesurer_signaux
+from tbot.strategie import seuils
+from tbot.strategie.seuils import (
+    heures_favorables,
+    seuil_profondeur,
+    seuil_proximite,
+    seuil_spike,
+)
+from tbot.strategie.signaux import NOMS_SIGNAUX
 from tbot.validation import campagne
 
 
@@ -102,3 +109,60 @@ def test_la_geometrie_du_pseudo_fold_est_celle_qui_a_ete_gelee():
     geometrie apres avoir vu les donnees."""
     assert mesurer_signaux.SEUILS_JOURS == 60
     assert mesurer_signaux.PURGE_JOURS == 1
+
+
+def test_les_percentiles_de_la_passe_2_sont_ceux_de_la_spec():
+    """§2 : `creux_partiel` = p10 de `valeur/min_60j - 1`, `profondeur` = p75 des
+    drawdowns. A p50 le « creux partiel » tirerait un jour sur deux et cesserait
+    d'etre un creux ; a p25 la « profondeur » tirerait hors des soldes. Les deux
+    derives laissent la suite entiere verte si le defaut n'est pas asserte."""
+    assert defaut(seuil_proximite, "percentile") == 10.0
+    assert defaut(seuil_profondeur, "percentile") == 75.0
+
+
+def test_le_minimum_d_observations_d_un_seuil_d_indice_vaut_trente_jours():
+    """§3 : « minimum d'observations exige (>= 30 jours clos, sinon leve) ». Sous
+    ce plancher, un percentile est du bruit — et un seuil de bruit arme un signal
+    que personne n'a mesure."""
+    assert defaut(seuil_proximite, "minimum_jours") == 30
+    assert defaut(seuil_profondeur, "minimum_jours") == 30
+
+
+def test_la_fenetre_de_reference_tient_DANS_la_fenetre_de_seuils_de_la_passe():
+    """L'arithmetique qui fixe cette fenetre — et la seule raison qu'elle ne
+    vaille pas les 60 j du §2 de la spec.
+
+    La passe estime ses seuils sur `SEUILS_JOURS` = 60 jours de train (geometrie
+    gelee), et une fenetre de reference de W jours mange les W premiers : il ne
+    reste que `60 - W` jours mesurables. A W = 60 il en reste ZERO — mesure sur
+    la passe synthetique : « 0 jour(s) mesurable(s) entre 0 et 5184000000 », la
+    passe entiere mourait en garde. Le plancher de 30 observations impose donc
+    W <= 30, et 20 est la plus longue fenetre DEJA declaree au §2 (20 / 40 / 60)
+    qui le respecte.
+
+    Ce test est la disclosure de cette contrainte : remettre 60 le fait echouer
+    AVANT que la passe ne meure sur les donnees reelles, et allonger
+    `SEUILS_JOURS` sans rien d'autre le fait echouer aussi."""
+    assert seuils.FENETRE_REFERENCE_JOURS == 20
+    mesurables = mesurer_signaux.SEUILS_JOURS - seuils.FENETRE_REFERENCE_JOURS
+    assert mesurables >= defaut(seuil_proximite, "minimum_jours")
+    assert mesurables >= defaut(seuil_profondeur, "minimum_jours")
+
+
+def test_les_fenetres_des_creux_raccourcis_sont_vingt_et_quarante():
+    """§2 : `creux_40` et `creux_20`. Une derive de 40 vers 45 ne casserait rien
+    d'observable — le signal tirerait simplement un peu moins souvent — mais le
+    tableau annoncerait une fenetre que la mesure n'a pas portee."""
+    assert armement_signaux.FENETRES_DE_CREUX == {"creux_40": 40, "creux_20": 20}
+
+
+def test_les_huit_noms_armables_sont_ceux_du_registre_et_de_la_spec():
+    """Les QUATRE premiers ne bougent pas : la passe n°1 et le `--signal` du
+    lanceur doivent rester relisibles au caractere pres. Les quatre suivants sont
+    l'elargissement declare au §2."""
+    assert NOMS_SIGNAUX == ("creux_de_marche", "sommet_de_marche", "fade_de_spike",
+                            "saisonnalite", "creux_40", "creux_20", "creux_partiel",
+                            "profondeur")
+    assert set(armement_signaux.NOMS_D_INDICE) == {
+        "creux_de_marche", "sommet_de_marche", "creux_40", "creux_20",
+        "creux_partiel", "profondeur"}

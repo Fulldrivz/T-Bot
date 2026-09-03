@@ -117,3 +117,102 @@ def test_saisonnalite_sans_heure_leve():
     from tbot.strategie.signaux import Saisonnalite
     with pytest.raises(ValueError, match="heure"):
         Saisonnalite(frozenset())
+
+
+def test_creux_partiel_tire_pres_du_bas_et_pas_loin():
+    """Le declencheur CONTINU du creux : l'indice cloture a moins de `seuil`
+    au-dessus de son plus-bas de la fenetre. Au voisinage du creux il tire, en
+    haut de la remontee il ne tire pas."""
+    from tbot.strategie.signaux import CreuxPartiel
+    signal = CreuxPartiel(_indice_en_v(), fenetre_jours=5, seuil=0.05)
+    assert signal.nom == "creux_partiel"
+    assert signal.tire(_vue_neutre(), 5 * JOUR_MS + MINUTE_MS) is True    # au creux : 0.0
+    assert signal.tire(_vue_neutre(), 6 * JOUR_MS + MINUTE_MS) is True    # 3,26 % au-dessus
+    assert signal.tire(_vue_neutre(), 9 * JOUR_MS + MINUTE_MS) is False   # 9,78 % au-dessus
+
+
+def test_creux_partiel_ouvre_STRICTEMENT_plus_de_jours_que_le_record():
+    """Sa raison d'etre : plus de jours declencheurs, sans diluer la regle. Tout
+    jour de record de bas est un jour de creux partiel ; l'inverse est faux des
+    que le seuil est positif. Si l'inclusion n'etait pas stricte, le signal
+    n'ajouterait rien a `creux_de_marche` et la passe n°2 mesurerait un doublon."""
+    from tbot.strategie.signaux import CreuxPartiel
+    indice = _indice_en_v()
+    partiel = CreuxPartiel(indice, fenetre_jours=5, seuil=0.05)
+    record = CreuxDeMarche(indice, fenetre_jours=5)
+    jours = [j * JOUR_MS + MINUTE_MS for j in range(5, 10)]
+    tirs_partiel = {ts for ts in jours if partiel.tire(_vue_neutre(), ts)}
+    tirs_record = {ts for ts in jours if record.tire(_vue_neutre(), ts)}
+    assert tirs_record < tirs_partiel
+
+
+def test_le_seuil_est_atteint_INCLUSIVEMENT_des_deux_cotes():
+    """`<=` pour la proximite, `>=` pour la profondeur : a seuil exactement
+    egal a la mesure, le signal tire. Un `<` strict rendrait le p10 muet sur le
+    jour meme qui l'a defini."""
+    from tbot.strategie.signaux import CreuxPartiel, Profondeur
+    indice = _indice_en_v()
+    ts = 6 * JOUR_MS + MINUTE_MS
+    proximite, drawdown = indice.proximite_du_bas_a(ts, 5), indice.drawdown_a(ts, 5)
+    assert CreuxPartiel(indice, 5, proximite).tire(_vue_neutre(), ts) is True
+    assert Profondeur(indice, 5, drawdown).tire(_vue_neutre(), ts) is True
+
+
+def test_profondeur_tire_en_solde_et_pas_au_sommet():
+    """Le drawdown depuis le plus-haut de la fenetre depasse le seuil -> entrer.
+    Au creux du V il est de 8 %, au sommet de la remontee il est nul."""
+    from tbot.strategie.signaux import Profondeur
+    signal = Profondeur(_indice_en_v(), fenetre_jours=5, seuil=0.05)
+    assert signal.nom == "profondeur"
+    assert signal.tire(_vue_neutre(), 5 * JOUR_MS + MINUTE_MS) is True    # 8 % sous le haut
+    assert signal.tire(_vue_neutre(), 9 * JOUR_MS + MINUTE_MS) is False   # au plus-haut : 0.0
+
+
+def test_les_nouveaux_signaux_ignorent_la_paire_interrogee_et_sont_purs():
+    """Comme les deux anciens : signaux de niveau MARCHE, deterministes."""
+    from tbot.strategie.signaux import CreuxPartiel, Profondeur
+    ts = 5 * JOUR_MS + MINUTE_MS
+    for signal, attendu in ((CreuxPartiel(_indice_en_v(), 5, 0.05), True),
+                            (Profondeur(_indice_en_v(), 5, 0.05), True)):
+        assert [signal.tire(_vue_neutre(), ts) for _ in range(3)] == [attendu] * 3
+        assert signal.tire(_vue_avec_chute(-0.05), ts) is attendu
+
+
+def test_les_nouveaux_signaux_passent_le_verrou_tronque_entier():
+    """LE verrou d'etancheite, etendu aux QUATRE noms de la famille elargie :
+    tronquer l'indice au present ne change AUCUNE decision passee."""
+    from tbot.strategie.indice import IndiceDeMarche
+    from tbot.strategie.signaux import CreuxPartiel, Profondeur
+    entier = _indice_en_v()
+    for n_jours in range(5, 10):
+        tronque = IndiceDeMarche(
+            entier.debut_ms, entier.jours_fin_ms[:n_jours], entier.valeurs[:n_jours]
+        )
+        ts = n_jours * JOUR_MS + MINUTE_MS
+        for construire in (lambda i: CreuxDeMarche(i, 5, nom="creux_40"),
+                           lambda i: CreuxDeMarche(i, 5, nom="creux_20"),
+                           lambda i: CreuxPartiel(i, 5, 0.05),
+                           lambda i: Profondeur(i, 5, 0.05)):
+            assert construire(entier).tire(_vue_neutre(), ts) == \
+                construire(tronque).tire(_vue_neutre(), ts)
+
+
+def test_un_creux_de_marche_peut_porter_un_autre_nom_sans_changer_de_regle():
+    """`creux_40` et `creux_20` sont des PARAMETRAGES nommes de `CreuxDeMarche`,
+    pas des classes nouvelles : le nom voyage jusqu'au motif d'entree du ledger,
+    la regle ne bouge pas."""
+    indice = _indice_en_v()
+    ts = 5 * JOUR_MS + MINUTE_MS
+    nomme = CreuxDeMarche(indice, 5, nom="creux_40")
+    assert nomme.nom == "creux_40"
+    assert nomme.tire(_vue_neutre(), ts) == CreuxDeMarche(indice, 5).tire(_vue_neutre(), ts)
+
+
+def test_le_tuple_des_noms_porte_les_huit_signaux_armables():
+    """`NOMS_SIGNAUX` est ce que `--signal` et `fabrique_du_fold` acceptent. Les
+    quatre anciens gardent leur nom EXACT : la passe n°1 et le registre doivent
+    rester relisibles."""
+    from tbot.strategie.signaux import NOMS_SIGNAUX
+    assert NOMS_SIGNAUX == ("creux_de_marche", "sommet_de_marche", "fade_de_spike",
+                            "saisonnalite", "creux_40", "creux_20", "creux_partiel",
+                            "profondeur")

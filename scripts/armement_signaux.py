@@ -23,14 +23,19 @@ from tbot.data.colonnes import (  # noqa: E402
 from tbot.strategie.gabarit import StrategieSignal  # noqa: E402
 from tbot.strategie.indice import construire_indice  # noqa: E402
 from tbot.strategie.seuils import (  # noqa: E402
+    FENETRE_REFERENCE_JOURS,
     SeuilNonMesurable,
     heures_favorables,
+    seuil_profondeur,
+    seuil_proximite,
     seuil_spike,
 )
 from tbot.strategie.signaux import (  # noqa: E402
     NOMS_SIGNAUX,
     CreuxDeMarche,
+    CreuxPartiel,
     FadeDeSpike,
+    Profondeur,
     Saisonnalite,
     SommetDeMarche,
 )
@@ -47,6 +52,23 @@ FabriqueDeVariante = Callable[[Variante], StrategiePortefeuille]
 """Ce qu'attend `campagne.executer` : une strategie NEUVE par variante."""
 
 SIGNAUX_D_INDICE = {"creux_de_marche": CreuxDeMarche, "sommet_de_marche": SommetDeMarche}
+"""Les deux signaux de la passe n°1 : armes `classe(indice, fenetre_record_jours)`,
+donc leur fenetre vient du LANCEUR."""
+
+FENETRES_DE_CREUX = {"creux_40": 40, "creux_20": 20}
+"""Les parametrages NOMMES de `CreuxDeMarche` de la passe n°2 (spec §2).
+
+Ils ne peuvent pas rejoindre `SIGNAUX_D_INDICE` : ce dictionnaire-la est consomme
+comme `classe(indice, fenetre_record_jours)`, et `creux_40` porterait alors la
+fenetre du lanceur au lieu de la sienne — le tableau annoncerait trois signaux la
+ou il n'y en aurait qu'un, mesure trois fois. La fenetre vit donc ICI, epinglee,
+et le nom voyage jusqu'au motif d'entree du ledger.
+"""
+
+NOMS_D_INDICE = (frozenset(SIGNAUX_D_INDICE) | frozenset(FENETRES_DE_CREUX)
+                 | {"creux_partiel", "profondeur"})
+"""Les signaux de niveau MARCHE : ils lisent l'indice du fold, jamais les vues des
+paires. Ce sont exactement ceux que la passe n°2 met en concurrence."""
 
 """Un seuil non mesurable se reconnait desormais a son TYPE — `SeuilNonMesurable` — et
 non plus a une correspondance de texte sur le message leve, qu'une reformulation de
@@ -93,6 +115,30 @@ def _vues_completes(marche: MarcheAligne, paires: list[str]) -> dict[str, PaireC
     return {p: marche.vue_a(p, n - 1) for p in paires}
 
 
+def _signal_d_indice(nom_signal: str, indice, fold: Fold, fenetre_record_jours: int):
+    """Le signal de niveau MARCHE portant ce nom, arme sur l'indice du fold.
+
+    Trois parametrages, et c'est pourquoi un seul dictionnaire ne suffit pas :
+    les deux signaux de la passe n°1 recoivent la fenetre du LANCEUR ; `creux_40`
+    et `creux_20` portent la LEUR, epinglee dans `FENETRES_DE_CREUX` ; les deux
+    signaux a percentile portent la fenetre de reference de la famille ET un
+    seuil mesure sur le TRAIN de ce fold — `seuil_proximite` / `seuil_profondeur`,
+    qui LEVENT si le train est trop court plutot que de servir un nombre choisi.
+
+    Le seuil est mesure avec la MEME fenetre de reference que celle armee ici :
+    un percentile mesure sur une fenetre et compare a une autre au runtime
+    jugerait une grandeur qu'il n'a pas mesuree (precedent seuil_spike/FadeDeSpike).
+    """
+    if nom_signal in SIGNAUX_D_INDICE:
+        return SIGNAUX_D_INDICE[nom_signal](indice, fenetre_record_jours)
+    if nom_signal in FENETRES_DE_CREUX:
+        return CreuxDeMarche(indice, FENETRES_DE_CREUX[nom_signal], nom=nom_signal)
+    train = (indice, fold.train_debut_ms, fold.train_fin_ms)
+    if nom_signal == "creux_partiel":
+        return CreuxPartiel(indice, FENETRE_REFERENCE_JOURS, seuil_proximite(*train))
+    return Profondeur(indice, FENETRE_REFERENCE_JOURS, seuil_profondeur(*train))
+
+
 def fabrique_du_fold(
     racine_klines: Path, fold: Fold, paires: list[str], nom_signal: str,
     fenetre_record_jours: int, horizons_ms: frozenset[int],
@@ -125,11 +171,11 @@ def fabrique_du_fold(
     if not horizons_ms:
         raise ValueError("aucun horizon : une fabrique sans variante a servir n'existe pas")
     marche = marche_du_fold(racine_klines, paires, fold)
-    if nom_signal in SIGNAUX_D_INDICE:
+    if nom_signal in NOMS_D_INDICE:
         # L'indice couvre train ET test : il est LU pendant le test, et
         # `IndiceDeMarche` ne rend que les jours clos avant l'instant demande.
         indice = construire_indice(marche, paires, fold.train_debut_ms, fold.test_fin_ms)
-        signal_fixe = SIGNAUX_D_INDICE[nom_signal](indice, fenetre_record_jours)
+        signal_fixe = _signal_d_indice(nom_signal, indice, fold, fenetre_record_jours)
         return lambda variante: StrategieSignal(signal_fixe, variante)
     vues = _vues_completes(marche, paires)
     if nom_signal == "fade_de_spike":

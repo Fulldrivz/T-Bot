@@ -7,9 +7,14 @@ prouve sur la fixture du harnais lui-meme, jamais sur une fixture parallele
 ecrite pour l'occasion, qui pourrait etre complaisante.
 
 La fenetre de `folds_de_test` (600 minutes de train) ne suffit pas a armer les
-quatre signaux — `heures_favorables` exige 100 observations pour CHACUNE des 24
-heures UTC. Les tests de la fabrique se donnent donc un fold plus long sur le
-MEME marche synthetique ; seul le decoupage change.
+signaux — `heures_favorables` exige 100 observations pour CHACUNE des 24 heures
+UTC. Les tests de la fabrique se donnent donc un fold plus long sur le MEME
+marche synthetique ; seul le decoupage change.
+
+Deux signaux echappent a cette fixture : `creux_partiel` et `profondeur` mesurent
+leur seuil en JOURS d'indice (60 j de fenetre de reference plus 30 observations),
+la ou 4 000 minutes n'en font que 2,8. Ils recoivent un marche journalier de
+120 jours — voir `marche_journalier_et_fold`.
 """
 
 import dataclasses
@@ -19,13 +24,26 @@ import numpy as np
 import pytest
 
 from scripts import lancer_campagne, mesurer_signaux
-from scripts.armement_signaux import fabrique_du_fold
+from scripts.armement_signaux import FENETRES_DE_CREUX, fabrique_du_fold
 from scripts.lancer_campagne import executer_fold_par_fold
+from tbot.core.types import Candle
 from tbot.data.colonnes import MarcheAligne, PaireColonnes
+from tbot.data.klines import KlineStore
 from tbot.engine.barrieres import Barrieres
-from tbot.strategie.indice import IndiceDeMarche
-from tbot.strategie.seuils import heures_favorables
-from tbot.strategie.signaux import NOMS_SIGNAUX
+from tbot.strategie.indice import IndiceDeMarche, construire_indice
+from tbot.strategie.seuils import (
+    FENETRE_REFERENCE_JOURS,
+    SeuilNonMesurable,
+    heures_favorables,
+    seuil_profondeur,
+    seuil_proximite,
+)
+from tbot.strategie.signaux import (
+    NOMS_SIGNAUX,
+    CreuxDeMarche,
+    CreuxPartiel,
+    Profondeur,
+)
 from tbot.validation import campagne
 from tbot.validation.campagne import Variante
 from tbot.validation.folds import JOUR_MS, Fold
@@ -60,11 +78,59 @@ def marche_et_fold(tmp_path, paires: int = 4) -> tuple:
     return racine, fold, paires_du_fold(racine, fold)
 
 
+SIGNAUX_A_SEUIL_D_INDICE = ("creux_partiel", "profondeur")
+"""Les deux signaux dont le SEUIL se mesure en jours d'indice, pas en minutes.
+
+`seuil_proximite` et `seuil_profondeur` exigent la fenetre de reference (20 j)
+PLUS 30 observations, soit 50 jours de train au moins. La fixture minute de
+`marche_et_fold` en porte 2,8 (4 000 minutes) : elle ne peut pas les armer, et
+l'allonger a 50 jours de bougies minute couterait 72 000 lignes par paire a
+chaque cas parametre. Ils recoivent donc le marche JOURNALIER ci-dessous."""
+
+JOURS_DU_MARCHE_JOURNALIER = 120
+TRAIN_JOURS_JOURNALIER = 100
+"""Train de 100 jours : `100 - 20 = 80` observations, bien au-dessus du minimum
+de 30 — la fixture ne doit pas frole le plancher, sinon elle testerait la levee
+au lieu de la mesure."""
+
+
+def marche_journalier_et_fold(tmp_path, paires: int = 2) -> tuple:
+    """UNE bougie par jour sur 120 jours, et un fold dont le train en porte 100.
+
+    L'indice ne lit que le dernier close VIVANT de chaque jour : une bougie
+    quotidienne lui suffit, et la fixture tient en 120 lignes par paire au lieu
+    des 172 800 qu'exigeraient des bougies minute sur la meme duree. Les prix
+    sont non monotones, sinon min et max de chaque fenetre de reference
+    tomberaient au meme jour et le seuil serait degenere.
+    """
+    store = KlineStore(Path(tmp_path) / "klines")
+    for k in range(paires):
+        bougies = []
+        for jour in range(JOURS_DU_MARCHE_JOURNALIER):
+            prix = 100.0 * (1.0 + 0.10 * np.sin((jour + 7 * k) / 9.0)
+                            + 0.05 * np.cos((jour + 7 * k) / 23.0))
+            ts = jour * JOUR_MS + (JOUR_MS - MINUTE_MS)
+            bougies.append(Candle(ts, prix, prix, prix, prix, 10.0 + k))
+        store.ecrire(f"J{k:02d}/USDT", bougies)
+    fold = Fold(0, 0, TRAIN_JOURS_JOURNALIER * JOUR_MS,
+                (TRAIN_JOURS_JOURNALIER + 1) * JOUR_MS,
+                JOURS_DU_MARCHE_JOURNALIER * JOUR_MS)
+    return Path(tmp_path) / "klines", fold, [f"J{k:02d}/USDT" for k in range(paires)]
+
+
+def marche_et_fold_pour(tmp_path, nom: str) -> tuple:
+    """La fixture qu'un signal donne peut reellement armer — voir
+    `SIGNAUX_A_SEUIL_D_INDICE`."""
+    if nom in SIGNAUX_A_SEUIL_D_INDICE:
+        return marche_journalier_et_fold(tmp_path)
+    return marche_et_fold(tmp_path)
+
+
 @pytest.mark.parametrize("nom", NOMS_SIGNAUX)
 def test_la_fabrique_arme_chaque_variante_avec_ses_barrieres(tmp_path, nom):
     """La fabrique rend une strategie portant LA variante qu'on lui donne : c'est
     par elle que les barrieres et l'horizon geles lient la campagne."""
-    racine, fold, paires = marche_et_fold(tmp_path)
+    racine, fold, paires = marche_et_fold_pour(tmp_path, nom)
     fabrique = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
                                 horizons_ms=frozenset({HEURE_MS}))
     strategie = fabrique(VARIANTE)
@@ -127,7 +193,7 @@ def test_rien_du_marche_charge_ne_survit_a_la_fabrique(tmp_path, nom):
     Le test refuse donc a la fois les objets du marche et tout tableau qui n'est
     pas proprietaire de ses donnees.
     """
-    racine, fold, paires = marche_et_fold(tmp_path)
+    racine, fold, paires = marche_et_fold_pour(tmp_path, nom)
     fabrique = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
                                 horizons_ms=frozenset({HEURE_MS}))
     tenus = _tenu_par(fabrique)
@@ -293,3 +359,67 @@ def test_le_ruling_conditionnel_de_fade_de_spike_survit_dans_le_code():
     assert "RULING SP4" in doc
     assert "univers_mesurable" in doc
     assert "CHEMIN DE CAMPAGNE" in doc
+
+
+def test_les_quatre_nouveaux_noms_sont_servis_avec_les_bons_parametres(tmp_path):
+    """`creux_40`/`creux_20` sont des `CreuxDeMarche` a fenetre 40 et 20 ;
+    `creux_partiel`/`profondeur` portent la fenetre de reference de la famille et
+    le seuil-percentile mesure sur le TRAIN du fold.
+
+    L'egalite du seuil est EXACTE, pas approchee : la fabrique doit appeler la
+    fonction de `seuils.py` sur la meme fenetre, pas recalculer une variante.
+    """
+    racine, fold, paires = marche_journalier_et_fold(tmp_path)
+    indice = construire_indice(marche_du_fold(racine, paires, fold), paires,
+                               fold.train_debut_ms, fold.test_fin_ms)
+
+    def signal_de(nom):
+        return fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
+                                horizons_ms=frozenset({HEURE_MS}))(VARIANTE).signal
+
+    for nom, fenetre in FENETRES_DE_CREUX.items():
+        signal = signal_de(nom)
+        assert isinstance(signal, CreuxDeMarche)
+        assert signal.nom == nom
+        assert signal.fenetre_jours == fenetre
+
+    partiel = signal_de("creux_partiel")
+    assert isinstance(partiel, CreuxPartiel)
+    assert partiel.nom == "creux_partiel"
+    assert partiel.fenetre_jours == FENETRE_REFERENCE_JOURS
+    assert partiel.seuil == seuil_proximite(indice, fold.train_debut_ms, fold.train_fin_ms)
+
+    profondeur = signal_de("profondeur")
+    assert isinstance(profondeur, Profondeur)
+    assert profondeur.nom == "profondeur"
+    assert profondeur.fenetre_jours == FENETRE_REFERENCE_JOURS
+    assert profondeur.seuil == seuil_profondeur(indice, fold.train_debut_ms, fold.train_fin_ms)
+
+
+def test_la_fenetre_des_nouveaux_creux_ne_depend_PAS_du_parametre_de_record(tmp_path):
+    """`SIGNAUX_D_INDICE` appelle `classe(indice, fenetre_record_jours)` : les
+    quatre nouveaux noms ne passent PAS par ce dictionnaire, sinon `creux_40`
+    porterait la fenetre du lanceur au lieu de la sienne — et le tableau
+    annoncerait quatre signaux la ou il n'y en aurait qu'un, quatre fois."""
+    racine, fold, paires = marche_journalier_et_fold(tmp_path)
+    for record in (30, 90):
+        fenetres = {}
+        for nom in ("creux_40", "creux_20", "creux_partiel", "profondeur"):
+            signal = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=record,
+                                      horizons_ms=frozenset({HEURE_MS}))(VARIANTE).signal
+            fenetres[nom] = signal.fenetre_jours
+        assert fenetres == {"creux_40": 40, "creux_20": 20,
+                            "creux_partiel": FENETRE_REFERENCE_JOURS,
+                            "profondeur": FENETRE_REFERENCE_JOURS}
+
+
+def test_un_train_trop_court_pour_le_seuil_d_indice_leve_plutot_que_d_inventer(tmp_path):
+    """La fenetre de reference mange le debut du train : un train de 25 jours
+    n'offre que 5 observations. La fabrique LEVE — un seuil par defaut ferait
+    tirer le signal sur un nombre que personne n'a mesure."""
+    racine, _fold, paires = marche_journalier_et_fold(tmp_path)
+    court = Fold(0, 0, 25 * JOUR_MS, 26 * JOUR_MS, 40 * JOUR_MS)
+    for nom in ("creux_partiel", "profondeur"):
+        with pytest.raises(SeuilNonMesurable, match="5 jour"):
+            fabrique_du_fold(racine, court, paires, nom, fenetre_record_jours=60,
+                             horizons_ms=frozenset({HEURE_MS}))

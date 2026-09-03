@@ -1,9 +1,17 @@
-"""Les quatre signaux d'entree — chacun UNE hypothese du trader, falsifiable.
+"""Les signaux d'entree — chacun UNE hypothese du trader, falsifiable.
 
 `creux_de_marche` teste « record de bas -> acheter » au seul etage ou sa
 justification existe (l'indice reconstitue) ; `sommet_de_marche` est son
 controle miroir : si le miroir gagne, le momentum regne et la mesure l'aura
 dit. Un instrument qui ne peut pas contredire le conseil ne mesure rien.
+
+La passe n°1 a rendu une abstention : la famille contrarienne d'indice est la
+seule positive, et elle echoue sur la FREQUENCE (mediane 14 trades/fold contre
+30 exiges). SP6 elargit donc CETTE famille — `creux_40` et `creux_20` raccourcissent
+la fenetre du record, `CreuxPartiel` et `Profondeur` remplacent l'egalite stricte
+au minimum par un percentile du train. Plus de jours declencheurs, meme regle,
+memes barres. Les quatre anciens noms ne bougent pas : la passe n°1 et le
+registre doivent rester relisibles.
 
 Tous purs, deterministes, sans etat mutable, sans tirage.
 """
@@ -14,7 +22,13 @@ from typing import Protocol
 from tbot.data.colonnes import PaireColonnes
 from tbot.strategie.indice import IndiceDeMarche
 
-NOMS_SIGNAUX = ("creux_de_marche", "sommet_de_marche", "fade_de_spike", "saisonnalite")
+NOMS_SIGNAUX = ("creux_de_marche", "sommet_de_marche", "fade_de_spike", "saisonnalite",
+                "creux_40", "creux_20", "creux_partiel", "profondeur")
+"""Tout ce qu'un `--signal` ou une `fabrique_du_fold` accepte d'armer.
+
+Ce n'est PAS le jeu d'une passe : `mesurer_signaux.SIGNAUX_PASSE` declare, lui,
+les signaux qu'une passe donnee met en concurrence. Les quatre premiers noms sont
+ceux de la passe n°1, inchanges au caractere pres."""
 
 
 class SignalEntree(Protocol):
@@ -45,6 +59,53 @@ class SommetDeMarche:
 
     def tire(self, vue: PaireColonnes, ts_ms: int) -> bool:
         return self.indice.record_haut_a(ts_ms, self.fenetre_jours)
+
+
+@dataclass(frozen=True, slots=True)
+class CreuxPartiel:
+    """L'indice cloture a MOINS DE `seuil` au-dessus de son plus-bas de la
+    fenetre -> la porte s'ouvre.
+
+    L'elargissement du `creux_de_marche` : la ou celui-ci exige l'egalite stricte
+    au minimum (un seul jour sur la fenetre, d'ou la mediane de 14 trades/fold qui
+    a fait echouer la passe n°1), celui-ci ouvre le voisinage du creux. `seuil`
+    n'est jamais un nombre choisi : c'est le p10 de la distribution du TRAIN,
+    mesure par `seuils.seuil_proximite` avec la MEME fenetre de reference que
+    celle armee ici — sans quoi le percentile mesurerait une grandeur differente
+    de celle comparee au runtime (precedent seuil_spike/FadeDeSpike).
+
+    Comparaison INCLUSIVE : a seuil exactement egal a la mesure, le signal tire.
+    Un `<` strict rendrait le p10 muet sur le jour meme qui l'a defini.
+    """
+
+    indice: IndiceDeMarche
+    fenetre_jours: int
+    seuil: float
+    nom: str = "creux_partiel"
+
+    def tire(self, vue: PaireColonnes, ts_ms: int) -> bool:
+        return bool(self.indice.proximite_du_bas_a(ts_ms, self.fenetre_jours) <= self.seuil)
+
+
+@dataclass(frozen=True, slots=True)
+class Profondeur:
+    """Le drawdown de l'indice depuis son plus-haut de la fenetre depasse
+    `seuil` -> la porte s'ouvre.
+
+    « Acheter en solde » : l'hypothese contrarienne mesuree en AMPLITUDE de
+    baisse plutot qu'en position relative au plus-bas. `seuil` est le p75 de la
+    distribution du train (`seuils.seuil_profondeur`), meme fenetre de reference
+    que celle armee ici, et comparaison INCLUSIVE pour la meme raison que
+    `CreuxPartiel`.
+    """
+
+    indice: IndiceDeMarche
+    fenetre_jours: int
+    seuil: float
+    nom: str = "profondeur"
+
+    def tire(self, vue: PaireColonnes, ts_ms: int) -> bool:
+        return bool(self.indice.drawdown_a(ts_ms, self.fenetre_jours) >= self.seuil)
 
 
 FENETRE_SPIKE = 30

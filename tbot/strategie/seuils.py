@@ -122,14 +122,31 @@ def heures_favorables(
     return frozenset(sorted(moyennes, key=moyennes.get, reverse=True)[:k])
 
 
-FENETRE_REFERENCE_JOURS = 60
-"""La fenetre de reference de la famille contrarienne d'indice, en jours.
+FENETRE_REFERENCE_JOURS = 20
+"""La fenetre de reference des deux signaux a percentile, en jours.
 
-C'est celle du `creux_de_marche` de la passe n°1 — celle que la campagne
-armerait, et contre laquelle tout elargissement se mesure. Le seuil et le signal
-partagent le MEME estimateur (precedent `seuil_spike`/`FadeDeSpike`) : mesurer la
-distribution sur une fenetre et comparer le runtime a une autre ferait du seuil
-le percentile d'une grandeur DIFFERENTE de celle qu'il juge.
+Le seuil et le signal partagent le MEME estimateur (precedent
+`seuil_spike`/`FadeDeSpike`) : mesurer la distribution sur une fenetre et
+comparer le runtime a une autre ferait du seuil le percentile d'une grandeur
+DIFFERENTE de celle qu'il juge. Cette constante est donc LA fenetre des deux
+cotes, et c'est la geometrie de la passe qui la borne.
+
+POURQUOI 20 ET NON 60 (la valeur du §2 de la spec SP6) — c'est une contrainte
+arithmetique, pas un reglage. La passe estime ses seuils sur `SEUILS_JOURS` = 60
+jours de train (geometrie gelee, epinglee), et une fenetre de reference de W
+jours mange les W premiers : il ne reste que `60 - W` jours mesurables. A W = 60
+il en reste ZERO — mesure sur la passe synthetique : « 0 jour(s) mesurable(s)
+entre 0 et 5184000000 ». Le plancher de 30 observations impose donc W <= 30, et
+20 est la plus longue fenetre DEJA DECLAREE au §2 (20 / 40 / 60) qui le
+respecte, avec 10 observations de marge la ou W = 30 n'en laisserait aucune.
+
+Ce que cela change, dit en face : `creux_partiel` est le voisinage du plus-bas
+de 20 jours, pas de 60, et `profondeur` la baisse depuis le plus-haut de 20
+jours. La famille reste contrarienne et l'elargissement reste reel (un
+percentile ouvre strictement plus de jours qu'un record), mais l'horizon des
+deux signaux a percentile est plus court que celui de `creux_de_marche`. La
+correction est faite AVANT la premiere execution de la passe n°2 — apres, elle
+aurait ete un re-gel de fait (§4).
 """
 
 
@@ -144,7 +161,8 @@ def _observations_d_indice(
     seul percentile. Ils sont donc ecartes du comptage, pas comble.
 
     D'ou le prix a payer, qui n'est pas negociable : une fenetre de mesure de
-    D jours ne rend que `D - 60 + 1` observations. Sous `minimum_jours`, la
+    D jours ne rend que `D - FENETRE_REFERENCE_JOURS` observations, et c'est ce
+    calcul qui fixe la fenetre de reference elle-meme (voir sa docstring). Sous `minimum_jours`, la
     fonction LEVE — un seuil par defaut serait un mensonge, et un `np.percentile`
     sur un tableau vide rendrait un `nan` qui ne compare jamais vrai, rendant le
     signal silencieusement muet.
@@ -172,12 +190,13 @@ def seuil_proximite(
     indice: IndiceDeMarche, debut_ms: int, fin_ms: int,
     percentile: float = 10.0, minimum_jours: int = 30,
 ) -> float:
-    """p10 de `valeur/min_60j - 1` sur les jours clos du train (S6, §2).
+    """p10 de `valeur/min(fenetre de reference) - 1` sur les jours clos du train.
 
     Le declencheur de `creux_partiel` : l'indice cloture a moins de x % au-dessus
-    de son plus-bas de 60 jours, ou x est ce percentile — le dixieme des jours
-    du train les plus proches de leur plus-bas. p10 et non un nombre choisi : le
-    seuil se recalcule a CHAQUE fold sur SON train, comme tous les autres.
+    de son plus-bas de `FENETRE_REFERENCE_JOURS` jours, ou x est ce percentile —
+    le dixieme des jours du train les plus proches de leur plus-bas. p10 et non
+    un nombre choisi : le seuil se recalcule a CHAQUE fold sur SON train, comme
+    tous les autres.
     """
     observations = _observations_d_indice(
         indice, debut_ms, fin_ms, indice.proximite_du_bas_a, minimum_jours)
@@ -188,12 +207,12 @@ def seuil_profondeur(
     indice: IndiceDeMarche, debut_ms: int, fin_ms: int,
     percentile: float = 75.0, minimum_jours: int = 30,
 ) -> float:
-    """p75 de `1 - valeur/max_60j` sur les jours clos du train (S6, §2).
+    """p75 de `1 - valeur/max(fenetre de reference)` sur les jours clos du train.
 
-    Le declencheur de `profondeur` : le drawdown depuis le plus-haut de 60 jours
-    depasse y, ou y est ce percentile — le quart des jours du train les plus en
-    solde. Le miroir de `seuil_proximite`, et le meme geste : mesure sur le train
-    du fold, jamais un nombre pose a la main.
+    Le declencheur de `profondeur` : le drawdown depuis le plus-haut de
+    `FENETRE_REFERENCE_JOURS` jours depasse y, ou y est ce percentile — le quart
+    des jours du train les plus en solde. Le miroir de `seuil_proximite`, et le
+    meme geste : mesure sur le train du fold, jamais un nombre pose a la main.
     """
     observations = _observations_d_indice(
         indice, debut_ms, fin_ms, indice.drawdown_a, minimum_jours)

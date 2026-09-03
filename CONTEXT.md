@@ -1,7 +1,7 @@
 # CONTEXT.md — état du projet T-Bot
 
 > Document de reprise. Donné à une session fraîche, il doit suffire à reprendre le travail
-> exactement où il en est. Dernière mise à jour : 2026-09-02, master à `6137b06` (SP4 mergé).
+> exactement où il en est. Dernière mise à jour : 2026-09-03, master à `cbce0b3` (SP6 mergé).
 > Complément : le journal intégral des décisions est dans `docs/decisions/`.
 
 ## 1. Le projet en trois phrases
@@ -103,7 +103,36 @@ Rulings conditionnels VIVANTS (dans les docstrings, verrouillés par test) : dur
 mesurabilité côté campagne si `fade_de_spike` en arme une. R (record d'indice) = 60 j
 partout — écart documenté à la spec §4 (le mesurable est le déployable).
 
-## 4bis. Les options du propriétaire après l'abstention
+## 4ter. SP5 — le Poste visuel (mergé le 2026-09-03, 600 tests à sa clôture)
+
+`python scripts/poste_visuel.py [--signal --variante --fold]` rejoue un couple train-only
+en GARDANT le ledger et génère une page chandeliers façon Binance (TradingView 4.2.0
+épinglé) dans `data/visuel/` — marqueurs == ledger (testé), réserve jamais affichée,
+plafond de cumul 10 Go. Page réelle : `data/visuel/poste_creux_de_marche_12h-tp8-1c1_fold14.html`.
+V2 parquée : résolution 5-15 min, étiquettes chevauchantes, tableaux dans le repli.
+
+## 4quater. SP6 — la passe n°2 (mergé le 2026-09-03, 643 tests) : la frontière mesurée
+
+Six signaux d'indice déclarés ex-ante (creux 60/40/20 j, creux_partiel p10, profondeur p75,
+contrôle sommet), mêmes barres. **ABSTENTION n°2 — résultat scientifique** : la frontière
+fréquence-edge de la famille contrarienne est MONOTONE et passe sous le coin du critère —
+creux_60 : +0,311 %/trade à 14 trades/fold ; creux_partiel : −0,008 % à 33 (l'edge meurt
+exactement quand la fréquence est atteinte) ; le contrôle perd partout. Aucun point de
+fonctionnement ne satisfait edge ≥ 0,5 ET médiane ≥ 30. **Attendre des données ne soulève
+pas un zéro et ne change pas la fréquence intrinsèque : cette famille est ÉPUISÉE.**
+Acquis méthodologiques : fenêtre d'estimation des seuils = 60 derniers jours du train
+partout (mesurable = déployable) ; livrables versionnés `signaux_candidats_<fenetre>_<hash>_pNN`.
+
+## 5bis. La décision du propriétaire (2026-09-03) et la suite
+
+**Option choisie : une NOUVELLE classe d'hypothèses** (pas un raffinement du creux — épuisé).
+Piste privilégiée : la **sélection transversale** — quelle paire acheter plutôt que quand —
+jamais testée, et qui attaque directement la frontière mesurée (un classement existe chaque
+jour → la fréquence est gratuite ; toute la question devient l'edge). SP7 à brainstormer.
+Discipline inchangée : passe train-only gratuite en α, biais de sélection déclaré, la
+campagne reste l'arbitre. α intact (registre 1 ligne, 0,0125 disponible).
+
+## 4bis. Les options du propriétaire après l'abstention (n°1 — historique)
 
 1. **S'arrêter là** (l'issue par défaut de la doctrine) : l'abstention est un résultat,
    le budget est intact, l'instrument complet reste prêt.

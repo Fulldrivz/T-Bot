@@ -1,7 +1,7 @@
 # CONTEXT.md — état du projet T-Bot
 
 > Document de reprise. Donné à une session fraîche, il doit suffire à reprendre le travail
-> exactement où il en est. Dernière mise à jour : 2026-09-01, master à `c20caaa`.
+> exactement où il en est. Dernière mise à jour : 2026-09-02, master à `6137b06` (SP4 mergé).
 > Complément : le journal intégral des décisions est dans `docs/decisions/`.
 
 ## 1. Le projet en trois phrases
@@ -80,25 +80,43 @@ mesurée de ce legacy.
   en coûterait un de plus (il n'en resterait que deux). Ne re-geler que sur décision du
   propriétaire.
 
-## 4. Ce qu'il reste à faire : SP4
+## 4. SP4 : livré, mergé — verdict de la passe : ABSTENTION
 
-**Aucune stratégie n'existe** — c'est voulu, SP3 livre l'instrument. SP4 = écrire la
-première stratégie candidate et la faire passer sous la porte :
+SP4 (21 commits, 584 tests) a livré : 4 signaux d'entrée falsifiables issus des conseils
+d'un trader (la règle des records testée à l'étage indice avec son contrôle miroir, le
+fade de spike, la saisonnalité), l'`IndiceDeMarche` borné par horodatage, le gabarit
+`StrategieSignal`, l'armement du lanceur (`--signal`), et la passe de mesure train-only
+(`scripts/mesurer_signaux.py`) qui a TOURNÉ sur les données réelles (15 folds).
 
-1. **Brainstorming SP4 d'abord** (superpowers:brainstorming, chemin architectural) : quelle
-   classe de signal, sur quel sous-ensemble de l'univers, avec quelle règle d'entrée —
-   les SORTIES sont déjà gelées (les barrières/horizon de la variante lient la stratégie).
-2. La stratégie s'injecte : `lancer_campagne.lancer(strategie_fabrique=...)` où la
-   fabrique reçoit la `Variante`. Interface : `StrategiePortefeuille` (voir
-   `tbot/validation/campagne.py`).
-3. Lancer la campagne : `python scripts/lancer_campagne.py` (grille et registre par
-   défaut dans `data/`). La déclaration ex ante s'imprime AVANT tout run.
-4. **Si verdict 0/N** : c'est un résultat final consigné. Trois continuations légitimes
-   (§9) : plus de données même grille / nouvelle classe d'hypothèses sur la réserve
-   scellée / arrêt sans argent réel (l'issue par défaut). Attention : une continuation
-   qui re-gèle ne laisse qu'une campagne après elle.
-5. Si une variante passe : palier suivant du projet (paper trading, puis réel aux
-   conditions du cadrage — jamais avant).
+**Résultat (data/signaux_candidats.md, passe n°1)** : ABSTENTION — aucun signal ne passe
+les trois critères gelés (edge ≥ 0,5 %/trade, médiane ≥ 30 trades/fold, concentration
+≤ 20 %). La seule cellule positive : `creux_de_marche` × `12h-tp8-1c1` à **+0,311 %/trade
+net**, qui échoue sur DEUX barres (edge ET médiane). Lecture statistique honnête (panel) :
+ce +0,311 repose sur 3 paires (BTC/ETH/SOL via k_max=3) et ~30 jours de marché corrélés
+(+0,92) — t = 1,39, p = 0,17, IC [−0,13 ; +0,75] : indistinguable de zéro. Son miroir
+(`sommet_de_marche`) perd partout : la direction du conseil est la bonne, l'échantillon
+ne suffit pas. **Le cran d'α est intact** (registre inchangé, 1 ligne).
+
+Journal des décisions : docs/decisions/2026-09-02-journal-sdd-sp4.md (+ vague finale).
+Rulings conditionnels VIVANTS (dans les docstrings, verrouillés par test) : durcir
+`heures_favorables` si la saisonnalité arme un jour une campagne ; pré-filtre de
+mesurabilité côté campagne si `fade_de_spike` en arme une. R (record d'indice) = 60 j
+partout — écart documenté à la spec §4 (le mesurable est le déployable).
+
+## 4bis. Les options du propriétaire après l'abstention
+
+1. **S'arrêter là** (l'issue par défaut de la doctrine) : l'abstention est un résultat,
+   le budget est intact, l'instrument complet reste prêt.
+2. **Passe n°2 déclarée** : une nouvelle famille de signaux (ou un raffinement autour de
+   la cellule positive — ex. plus de déclencheurs du creux d'indice pour monter la
+   fréquence), mesurée par la MÊME passe, mêmes critères gelés — train-only, donc sans
+   consommer d'α. Toute passe s'exécute : `python scripts/mesurer_signaux.py
+   --debut-ms 1725931920000 --fin-ms 1788198900000` (~2 h détachée, livrable versionné).
+3. **Plus de données, même hypothèse** : attendre que l'histoire s'allonge (chaque mois
+   ajoute ~1 fold) et re-mesurer — la cellule positive manquait surtout d'échantillon.
+Si un jour un signal passe les trois barres : campagne 1 via
+`python scripts/lancer_campagne.py --signal <nom>` (consomme le cran d'α = 0,0125,
+3 verdicts max) — feu du propriétaire uniquement.
 
 **Contraintes connues pour SP4** : budget mémoire de la campagne ~100,9 Mo/fold (tient
 jusqu'à ~19 folds ; au-delà, passer les folds en flux — la campagne les consomme déjà un

@@ -284,13 +284,13 @@ def rejouer_et_garder(
             "il n'y a rien a rejouer, donc rien a montrer")
     prefixe = f"poste-{nom_signal}"
     fabrique = fabrique_du_fold(racine_klines, pseudo, univers, nom_signal,
-                               FENETRE_RECORD_PASSE_JOURS, frozenset({variante.horizon_ms}))
+                                FENETRE_RECORD_PASSE_JOURS,
+                                frozenset({variante.horizon_ms}), K_MAX_PASSE)
     resultats = campagne.executer(
         racine_klines, [pseudo], [variante], fabrique, bases, k_max=K_MAX_PASSE,
         plafond_journal_octets=budget,
         univers_par_fold={pseudo.index: univers}, prefixe_run=prefixe)
-    mesure = mesurer_couple(bases, prefixe, pseudo, variante,
-                            resultats[variante.nom][pseudo.index])
+    mesure = mesurer_couple(bases, prefixe, pseudo, variante, resultats[variante.nom][pseudo.index])
     ledger = Ledger(bases / "ledger.sqlite", run_id_de(pseudo.index, variante, prefixe),
                     campagne.CAPITAL_BASE, FEE_BPS_DEFAUT)
     try:
@@ -312,8 +312,7 @@ def rejouer_et_garder(
                                      for ligne in lignes if ligne["pair"] == p]}
                       for p in tradees},
         "equity": _equity(lignes),
-        "agregats": _agregats(lignes, mesure),
-    }
+        "agregats": _agregats(lignes, mesure)}
 
 
 def _fold_choisi(folds: list[Fold], index: int | None) -> Fold:

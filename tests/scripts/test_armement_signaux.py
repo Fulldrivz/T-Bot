@@ -14,7 +14,9 @@ marche synthetique ; seul le decoupage change.
 Deux signaux echappent a cette fixture : `creux_partiel` et `profondeur` mesurent
 leur seuil en JOURS d'indice (60 j de fenetre de reference plus 30 observations),
 la ou 4 000 minutes n'en font que 2,8. Ils recoivent un marche journalier de
-120 jours — voir `marche_journalier_et_fold`.
+120 jours — voir `marche_journalier_et_fold`. Les SIX signaux transversaux le
+recoivent aussi : leur plus longue fenetre est de 20 JOURS, et 4 000 minutes n'en
+font pas trois.
 """
 
 import dataclasses
@@ -23,8 +25,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts import lancer_campagne, mesurer_signaux
-from scripts.armement_signaux import FENETRES_DE_CREUX, fabrique_du_fold
+from scripts import armement_signaux, lancer_campagne, mesurer_signaux
+from scripts.armement_signaux import (
+    FENETRES_DE_CREUX,
+    FENETRES_TRANSVERSALES,
+    PARAMETRES_TRANSVERSAUX,
+    fabrique_du_fold,
+)
 from scripts.lancer_campagne import executer_fold_par_fold
 from tbot.core.types import Candle
 from tbot.data.colonnes import MarcheAligne, PaireColonnes
@@ -43,6 +50,7 @@ from tbot.strategie.signaux import (
     CreuxDeMarche,
     CreuxPartiel,
     Profondeur,
+    SelectionTransversale,
 )
 from tbot.validation import campagne
 from tbot.validation.campagne import Variante
@@ -66,6 +74,10 @@ chacune, sinon `heures_favorables` leve) et depasser les 1 000 rendements
 EMBARGO_MINUTES = 60
 N_BOUGIES = 6_000
 VARIANTE = Variante("t", HEURE_MS, Barrieres(3.0, 3.0), 7.0)
+BORNES = 2
+"""Le B servi par ces tests. DIFFERENT du `k_max` par defaut (3) a dessein : une
+fabrique qui coderait ses bornes en dur a 3 au lieu de transmettre celles qu'on
+lui donne passerait inapercue sous un B de test egal a 3."""
 
 
 def marche_et_fold(tmp_path, paires: int = 4) -> tuple:
@@ -118,10 +130,16 @@ def marche_journalier_et_fold(tmp_path, paires: int = 2) -> tuple:
     return Path(tmp_path) / "klines", fold, [f"J{k:02d}/USDT" for k in range(paires)]
 
 
+SIGNAUX_EN_JOURS = (*SIGNAUX_A_SEUIL_D_INDICE, *PARAMETRES_TRANSVERSAUX)
+"""Tous ceux qui se mesurent en JOURS et non en minutes : les deux signaux a
+percentile d'indice, et les six transversaux dont la plus longue fenetre de
+rendement glissant vaut 20 jours."""
+
+
 def marche_et_fold_pour(tmp_path, nom: str) -> tuple:
     """La fixture qu'un signal donne peut reellement armer — voir
-    `SIGNAUX_A_SEUIL_D_INDICE`."""
-    if nom in SIGNAUX_A_SEUIL_D_INDICE:
+    `SIGNAUX_EN_JOURS`."""
+    if nom in SIGNAUX_EN_JOURS:
         return marche_journalier_et_fold(tmp_path)
     return marche_et_fold(tmp_path)
 
@@ -132,7 +150,7 @@ def test_la_fabrique_arme_chaque_variante_avec_ses_barrieres(tmp_path, nom):
     par elle que les barrieres et l'horizon geles lient la campagne."""
     racine, fold, paires = marche_et_fold_pour(tmp_path, nom)
     fabrique = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
-                                horizons_ms=frozenset({HEURE_MS}))
+                                horizons_ms=frozenset({HEURE_MS}), bornes_selection=BORNES)
     strategie = fabrique(VARIANTE)
     assert strategie.variante is VARIANTE
     assert strategie.signal.nom == nom
@@ -146,7 +164,7 @@ def test_un_nom_de_signal_inconnu_leve(tmp_path):
     racine, fold, paires = marche_et_fold(tmp_path)
     with pytest.raises(ValueError, match="signal"):
         fabrique_du_fold(racine, fold, paires, "martingale", fenetre_record_jours=30,
-                         horizons_ms=frozenset({HEURE_MS}))
+                         horizons_ms=frozenset({HEURE_MS}), bornes_selection=BORNES)
 
 
 def test_une_fabrique_sans_horizon_a_servir_leve(tmp_path):
@@ -155,7 +173,7 @@ def test_une_fabrique_sans_horizon_a_servir_leve(tmp_path):
     racine, fold, paires = marche_et_fold(tmp_path)
     with pytest.raises(ValueError, match="horizon"):
         fabrique_du_fold(racine, fold, paires, "saisonnalite", fenetre_record_jours=30,
-                         horizons_ms=frozenset())
+                         horizons_ms=frozenset(), bornes_selection=BORNES)
 
 
 def _tenu_par(fabrique) -> list:
@@ -195,7 +213,7 @@ def test_rien_du_marche_charge_ne_survit_a_la_fabrique(tmp_path, nom):
     """
     racine, fold, paires = marche_et_fold_pour(tmp_path, nom)
     fabrique = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
-                                horizons_ms=frozenset({HEURE_MS}))
+                                horizons_ms=frozenset({HEURE_MS}), bornes_selection=BORNES)
     tenus = _tenu_par(fabrique)
     assert tenus, f"la fabrique de {nom!r} ne ferme sur rien : le test ne mesure plus rien"
     survivants = [o for o in tenus if isinstance(o, MarcheAligne | PaireColonnes)]
@@ -212,7 +230,7 @@ def test_la_saisonnalite_sert_les_heures_de_l_horizon_de_la_variante(tmp_path):
     """
     racine, fold, paires = marche_et_fold(tmp_path)
     horizons = frozenset({HEURE_MS, 2 * HEURE_MS})
-    fabrique = fabrique_du_fold(racine, fold, paires, "saisonnalite", 30, horizons)
+    fabrique = fabrique_du_fold(racine, fold, paires, "saisonnalite", 30, horizons, BORNES)
 
     marche = marche_du_fold(racine, paires, fold)
     vues = {p: marche.vue_a(p, len(marche.horodatages()) - 1) for p in paires}
@@ -314,11 +332,33 @@ def test_sans_signal_le_lanceur_n_invente_aucune_strategie():
     leve. `_fabrique_par_fold` doit le rendre TEL QUEL pour chaque fold, sans jamais
     le remplacer par un signal choisi a la place de l'operateur."""
     fabrique = lancer_campagne._fabrique_par_fold(
-        Path("."), {}, [], None, lancer_campagne._strategie_absente)
+        Path("."), {}, [], None, lancer_campagne._strategie_absente, 3)
     fold = Fold(0, 0, 1, 2, 3)
     assert fabrique(fold) is lancer_campagne._strategie_absente
     with pytest.raises(NotImplementedError):
         fabrique(fold)(VARIANTE)
+
+
+def test_le_lanceur_transmet_SON_k_max_comme_B_de_la_selection(monkeypatch):
+    """`--k-max` decide combien de positions le portefeuille tient ; B decide
+    combien de paires sont elues. Ce sont la MEME valeur, et le lanceur la
+    transmet — un 3 fige dans `_fabrique_par_fold` ferait elire trois paires
+    pendant que le moteur en tiendrait cinq, ou l'inverse, sans que rien ne le
+    dise. La mutation « figer 3 ici » ne cassait aucun test avant celui-ci.
+    """
+    recu: dict = {}
+
+    def espion(*args):
+        recu["bornes"] = args[-1]
+        return None
+
+    monkeypatch.setattr(lancer_campagne, "fabrique_du_fold", espion)
+    for k_max in (3, 5):
+        fabrique = lancer_campagne._fabrique_par_fold(
+            Path("."), {0: ["A/USDT"]}, [VARIANTE], "faible_5",
+            lancer_campagne._strategie_absente, k_max)
+        fabrique(Fold(0, 0, 1, 2, 3))
+        assert recu["bornes"] == k_max
 
 
 def test_le_flag_signal_est_clos_sur_les_noms_connus(tmp_path, monkeypatch):
@@ -375,7 +415,8 @@ def test_les_quatre_nouveaux_noms_sont_servis_avec_les_bons_parametres(tmp_path)
 
     def signal_de(nom):
         return fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
-                                horizons_ms=frozenset({HEURE_MS}))(VARIANTE).signal
+                                horizons_ms=frozenset({HEURE_MS}),
+                                bornes_selection=BORNES)(VARIANTE).signal
 
     for nom, fenetre in FENETRES_DE_CREUX.items():
         signal = signal_de(nom)
@@ -406,7 +447,8 @@ def test_la_fenetre_des_nouveaux_creux_ne_depend_PAS_du_parametre_de_record(tmp_
         fenetres = {}
         for nom in ("creux_40", "creux_20", "creux_partiel", "profondeur"):
             signal = fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=record,
-                                      horizons_ms=frozenset({HEURE_MS}))(VARIANTE).signal
+                                      horizons_ms=frozenset({HEURE_MS}),
+                                      bornes_selection=BORNES)(VARIANTE).signal
             fenetres[nom] = signal.fenetre_jours
         assert fenetres == {"creux_40": 40, "creux_20": 20,
                             "creux_partiel": FENETRE_REFERENCE_JOURS,
@@ -422,4 +464,102 @@ def test_un_train_trop_court_pour_le_seuil_d_indice_leve_plutot_que_d_inventer(t
     for nom in ("creux_partiel", "profondeur"):
         with pytest.raises(SeuilNonMesurable, match="5 jour"):
             fabrique_du_fold(racine, court, paires, nom, fenetre_record_jours=60,
-                             horizons_ms=frozenset({HEURE_MS}))
+                             horizons_ms=frozenset({HEURE_MS}), bornes_selection=BORNES)
+
+
+def _signal_transversal(racine, fold, paires, nom, bornes=BORNES):
+    return fabrique_du_fold(racine, fold, paires, nom, fenetre_record_jours=30,
+                            horizons_ms=frozenset({HEURE_MS}),
+                            bornes_selection=bornes)(VARIANTE).signal
+
+
+def test_les_six_noms_transversaux_sont_servis_avec_leur_fenetre_et_leur_extremite(tmp_path):
+    """Chaque nom porte SA fenetre et SA direction, epinglees dans
+    `PARAMETRES_TRANSVERSAUX` — jamais celle du lanceur, jamais celle d'un
+    voisin. Le nom voyage jusqu'au motif d'entree du ledger : `faible_10` qui
+    classerait sur 5 jours ferait annoncer au tableau une fenetre que la mesure
+    n'a pas portee."""
+    racine, fold, paires = marche_journalier_et_fold(tmp_path)
+    assert len(PARAMETRES_TRANSVERSAUX) == 6
+    for nom, (lookback, extremite) in PARAMETRES_TRANSVERSAUX.items():
+        signal = _signal_transversal(racine, fold, paires, nom)
+        assert isinstance(signal, SelectionTransversale)
+        assert (signal.nom, signal.lookback_jours, signal.extremite) == (nom, lookback, extremite)
+
+
+def test_les_bornes_sont_CELLES_TRANSMISES_jamais_une_constante_locale(tmp_path):
+    """B = `k_max`, transmis. Une fabrique qui coderait 3 en dur ferait elire
+    trois paires quel que soit le regime de capacite sous lequel le signal est
+    compare puis deploye — et `lancer_campagne` expose `--k-max`."""
+    racine, fold, paires = marche_journalier_et_fold(tmp_path)
+    for bornes in (1, 2, 4):
+        for nom in ("faible_5", "fort_20"):
+            assert _signal_transversal(racine, fold, paires, nom, bornes).bornes == bornes
+
+
+def test_des_bornes_non_positives_levent_plutot_que_d_elire_personne(tmp_path):
+    """Un signal qui n'elit personne ne mesure rien : la porte est a l'armement,
+    pas au premier pas de marche."""
+    racine, fold, paires = marche_journalier_et_fold(tmp_path)
+    for bornes in (0, -1):
+        with pytest.raises(ValueError, match="bornes_selection"):
+            _signal_transversal(racine, fold, paires, "faible_5", bornes)
+
+
+def test_le_classement_se_construit_UNE_FOIS_avec_les_TROIS_fenetres_ensemble(tmp_path,
+                                                                              monkeypatch):
+    """Un classement par fabrique, portant les trois fenetres du jeu — jamais un
+    classement par fenetre.
+
+    Les trois lookbacks parcourent les MEMES closes journaliers : les construire
+    separement relirait trois fois le meme marche, et rien ne garantirait plus
+    que `faible_5` et `fort_5` lisent le meme classement. L'espion compte les
+    appels ET verifie ce qu'ils portent.
+    """
+    appels: list = []
+    vrai = armement_signaux.construire_classement
+
+    def espion(marche, paires, debut_ms, fin_ms, lookbacks_jours):
+        appels.append((lookbacks_jours, debut_ms, fin_ms))
+        return vrai(marche, paires, debut_ms, fin_ms, lookbacks_jours)
+
+    monkeypatch.setattr(armement_signaux, "construire_classement", espion)
+    racine, fold, paires = marche_journalier_et_fold(tmp_path)
+    for nom in PARAMETRES_TRANSVERSAUX:
+        _signal_transversal(racine, fold, paires, nom)
+    assert appels == [(FENETRES_TRANSVERSALES, fold.train_debut_ms, fold.test_fin_ms)] * 6
+    # Le classement couvre train ET test : il est LU pendant le test, borne au
+    # jour clos. Le borner au train le rendrait muet des la premiere decision.
+    assert fold.test_fin_ms > fold.train_fin_ms
+
+
+def test_les_parametres_transversaux_couvrent_exactement_les_noms_armables(tmp_path):
+    """Les cles du dictionnaire SONT les noms transversaux de `NOMS_SIGNAUX`, et
+    ses fenetres SONT `FENETRES_TRANSVERSALES`. Un nom arme sans parametrage
+    leverait un KeyError en pleine passe ; une fenetre hors du frozenset ne
+    serait jamais construite et le signal lirait un classement inexistant."""
+    assert set(PARAMETRES_TRANSVERSAUX) == {n for n in NOMS_SIGNAUX
+                                            if n.startswith(("faible_", "fort_"))}
+    assert {lookback for lookback, _e in PARAMETRES_TRANSVERSAUX.values()} == \
+        FENETRES_TRANSVERSALES
+    assert {e for _l, e in PARAMETRES_TRANSVERSAUX.values()} == {"faible", "fort"}
+    racine, fold, paires = marche_journalier_et_fold(tmp_path)
+    for nom in PARAMETRES_TRANSVERSAUX:
+        classement = _signal_transversal(racine, fold, paires, nom).classement
+        assert set(classement.rangs) == set(FENETRES_TRANSVERSALES)
+
+
+def test_les_signaux_transversaux_elisent_reellement_B_paires_par_jour(tmp_path):
+    """Bout du cablage : sur un fold a 6 paires, `faible_2` elit exactement les
+    deux plus faibles et `fort_2` les deux plus fortes, sans recouvrement. Sans
+    cette mesure, la fabrique pourrait armer un signal qui ne tire jamais."""
+    racine, fold, paires = marche_journalier_et_fold(tmp_path, paires=6)
+    marche = marche_du_fold(racine, paires, fold)
+    ts = (TRAIN_JOURS_JOURNALIER + 5) * JOUR_MS + MINUTE_MS
+    vues = {p: marche.vue_a(p, len(marche.horodatages()) - 1) for p in paires}
+    faible = _signal_transversal(racine, fold, paires, "faible_5")
+    fort = _signal_transversal(racine, fold, paires, "fort_5")
+    elues_faibles = {p for p, v in vues.items() if faible.tire(v, ts)}
+    elues_fortes = {p for p, v in vues.items() if fort.tire(v, ts)}
+    assert len(elues_faibles) == len(elues_fortes) == BORNES
+    assert not (elues_faibles & elues_fortes)

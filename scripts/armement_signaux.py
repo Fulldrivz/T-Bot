@@ -20,6 +20,7 @@ from tbot.data.colonnes import (  # noqa: E402
     charger,
     fenetre,
 )
+from tbot.strategie.classement import construire_classement  # noqa: E402
 from tbot.strategie.gabarit import StrategieSignal  # noqa: E402
 from tbot.strategie.indice import construire_indice  # noqa: E402
 from tbot.strategie.seuils import (  # noqa: E402
@@ -37,6 +38,7 @@ from tbot.strategie.signaux import (  # noqa: E402
     FadeDeSpike,
     Profondeur,
     Saisonnalite,
+    SelectionTransversale,
     SommetDeMarche,
 )
 from tbot.validation import campagne  # noqa: E402
@@ -69,6 +71,28 @@ NOMS_D_INDICE = (frozenset(SIGNAUX_D_INDICE) | frozenset(FENETRES_DE_CREUX)
                  | {"creux_partiel", "profondeur"})
 """Les signaux de niveau MARCHE : ils lisent l'indice du fold, jamais les vues des
 paires. Ce sont exactement ceux que la passe n°2 met en concurrence."""
+
+FENETRES_TRANSVERSALES = frozenset({5, 10, 20})
+"""Les trois fenetres de rendement glissant declarees ex ante (spec SP7 §2).
+
+Elles se construisent ENSEMBLE, en un seul classement par fold : les six signaux
+miroirs lisent le meme objet, chacun SA fenetre. Une fenetre est une structure
+declaree, pas un reglage — comme les fenetres de creux de SP6."""
+
+PARAMETRES_TRANSVERSAUX = {
+    "faible_5": (5, "faible"), "faible_10": (10, "faible"), "faible_20": (20, "faible"),
+    "fort_5": (5, "fort"), "fort_10": (10, "fort"), "fort_20": (20, "fort"),
+}
+"""(fenetre, extremite) de chaque nom transversal — le pendant de `FENETRES_DE_CREUX`.
+
+Le nom voyage jusqu'au motif d'entree du ledger, et il DIT la fenetre : une derive
+de `faible_5` vers 7 jours ne casserait rien d'observable — le signal tirerait
+simplement sur un autre classement — mais le tableau annoncerait une fenetre que
+la mesure n'a pas portee. C'est pourquoi les valeurs sont epinglees, et pourquoi
+elles doivent rester exactement les trois de `FENETRES_TRANSVERSALES`.
+
+Les six vont par PAIRES de miroirs : chaque fenetre porte ses deux directions,
+sans quoi « faible_L gagne » n'aurait pas de refutateur a sa propre fenetre."""
 
 """Un seuil non mesurable se reconnait desormais a son TYPE — `SeuilNonMesurable` — et
 non plus a une correspondance de texte sur le message leve, qu'une reformulation de
@@ -139,9 +163,38 @@ def _signal_d_indice(nom_signal: str, indice, fold: Fold, fenetre_record_jours: 
     return Profondeur(indice, FENETRE_REFERENCE_JOURS, seuil_profondeur(*train))
 
 
+def _selection_transversale(
+    nom_signal: str, marche: MarcheAligne, paires: list[str], fold: Fold, bornes: int,
+) -> SelectionTransversale:
+    """Le signal transversal portant ce nom, arme sur LE classement du fold.
+
+    Le classement se construit UNE fois, avec les TROIS fenetres ensemble : c'est
+    le meme objet qui sert `faible_5` et `fort_20`, et le construire fenetre par
+    fenetre reparcourrait trois fois les memes closes journaliers.
+
+    Il couvre train ET test, comme l'indice : il est LU pendant le test, et
+    `ClassementTransversal` ne rend que les jours clos avant l'instant demande.
+
+    `bornes` vient de l'APPELANT — le `k_max` de la campagne, le `K_MAX_PASSE` de
+    la passe. Une constante locale dupliquee ici ferait elire un nombre de paires
+    sans rapport avec la capacite du portefeuille sous laquelle le signal serait
+    ensuite compare, puis deploye. C'est pourquoi `fabrique_du_fold` l'exige de
+    TOUS ses appelants plutot que de lui donner un defaut : un defaut de 3 se
+    confondrait avec le `k_max` transmis, donc passerait inapercu le jour ou
+    l'appelant cesserait de le transmettre. La porte est ICI, ou la valeur est lue.
+    """
+    if bornes <= 0:
+        raise ValueError(f"bornes_selection doit etre strictement positif, recu {bornes} : "
+                         "un signal transversal qui n'elit personne ne mesure rien")
+    classement = construire_classement(marche, paires, fold.train_debut_ms,
+                                       fold.test_fin_ms, FENETRES_TRANSVERSALES)
+    lookback, extremite = PARAMETRES_TRANSVERSAUX[nom_signal]
+    return SelectionTransversale(classement, lookback, bornes, extremite, nom_signal)
+
+
 def fabrique_du_fold(
     racine_klines: Path, fold: Fold, paires: list[str], nom_signal: str,
-    fenetre_record_jours: int, horizons_ms: frozenset[int],
+    fenetre_record_jours: int, horizons_ms: frozenset[int], bornes_selection: int,
 ) -> FabriqueDeVariante:
     """Construit indice et seuils du TRAIN du fold, puis rend la fabrique.
 
@@ -157,6 +210,9 @@ def fabrique_du_fold(
     lacher le marche. Un horizon jamais annonce leve a l'appel, plutot que de
     servir les heures d'un autre.
 
+    `bornes_selection` : B, le nombre de paires elues par les signaux transversaux
+    — OBLIGATOIRE pour TOUS les noms (raison : `_selection_transversale`).
+
     RULING SP4 — SI `fade_de_spike` ARME UNE CAMPAGNE : le pre-filtre de
     mesurabilite (`univers_mesurable`) doit s'appliquer AU CHEMIN DE CAMPAGNE
     d'abord. Il n'est appele aujourd'hui que par la passe de departage ;
@@ -171,6 +227,9 @@ def fabrique_du_fold(
     if not horizons_ms:
         raise ValueError("aucun horizon : une fabrique sans variante a servir n'existe pas")
     marche = marche_du_fold(racine_klines, paires, fold)
+    if nom_signal in PARAMETRES_TRANSVERSAUX:
+        croise = _selection_transversale(nom_signal, marche, paires, fold, bornes_selection)
+        return lambda variante: StrategieSignal(croise, variante)
     if nom_signal in NOMS_D_INDICE:
         # L'indice couvre train ET test : il est LU pendant le test, et
         # `IndiceDeMarche` ne rend que les jours clos avant l'instant demande.

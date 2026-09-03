@@ -251,7 +251,7 @@ def _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages,
 
 def _fabrique_par_fold(
     racine_klines: Path, univers: dict[int, list[str]], variantes: list[campagne.Variante],
-    nom_signal: str | None, strategie_fabrique: Callable[[campagne.Variante], object],
+    nom_signal: str | None, strategie_fabrique: Callable[[campagne.Variante], object], k_max: int,
 ) -> Callable[[Fold], Callable[[campagne.Variante], object]]:
     """LA DECISION : quel signal la campagne arme, et sur quelles paires.
 
@@ -259,13 +259,14 @@ def _fabrique_par_fold(
     le lanceur n'invente aucune strategie, et le defaut `_strategie_absente` leve. Avec un
     signal, l'indice et les seuils se mesurent sur l'UNIVERS COMMUN du fold, celui-la meme que
     les baselines : les mesurer sur un autre univers ferait juger la strategie sur un marche
-    que le S5.6 ne neutralise plus.
+    que le S5.6 ne neutralise plus. `k_max` devient le B des signaux transversaux :
+    LA valeur passee au moteur, jamais un B fige a cote de la capacite reelle.
     """
     if nom_signal is None:
         return lambda _fold: strategie_fabrique
     horizons = frozenset(v.horizon_ms for v in variantes)
     return lambda fold: fabrique_du_fold(racine_klines, fold, univers[fold.index], nom_signal,
-                                         FENETRE_RECORD_JOURS, horizons)
+                                         FENETRE_RECORD_JOURS, horizons, k_max)
 
 
 def lancer(
@@ -305,14 +306,14 @@ def lancer(
     univers = {index: mesure[0] for index, mesure in marches.items()}
     print(f"[3/9] campagne : {len(variantes)} variante(s) x {len(folds)} fold(s), univers commun "
           f"de {min(map(len, univers.values()))} a {max(map(len, univers.values()))} paires")
-    fabrique = _fabrique_par_fold(racine_klines, univers, variantes, nom_signal, strategie_fabrique)
+    fabrique = _fabrique_par_fold(racine_klines, univers, variantes, nom_signal,
+                                  strategie_fabrique, k_max)
     resultats = executer_fold_par_fold(racine_klines, folds, variantes, fabrique, bases, univers,
                                        prefixe, k_max=k_max)
     print("[4/9] quatre baselines et excedents journaliers")
     mesures_par_variante = {
         v.nom: excedents_de_variante(marches, bases, folds, v, resultats[v.nom], graine, prefixe)
-        for v in variantes
-    }
+        for v in variantes}
     excedents = {nom: m[0] for nom, m in mesures_par_variante.items()}
     rendements = {nom: m[1] for nom, m in mesures_par_variante.items()}
     edges = {nom: m[2] for nom, m in mesures_par_variante.items()}
@@ -323,8 +324,7 @@ def lancer(
              "sha_git": sha_git_courant(), "hash_donnees": hash_donnees}
     etat["verdict"], numero = consigner_verdict(
         registre, grille["hash_gel"], alpha, etat["retenues"], etat["sha_git"],
-        etat["hash_donnees"], etat["sous_puissantes"], (debut_ms, fin_ms),
-    )
+        etat["hash_donnees"], etat["sous_puissantes"], (debut_ms, fin_ms))
     print(f"[8/9] verdict consigne : {etat['verdict']} (campagne {numero})")
     return _ecrire_le_rapport(etat, Path(sortie), grille["hash_gel"], numero)
 

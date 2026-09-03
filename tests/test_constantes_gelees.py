@@ -174,16 +174,60 @@ def test_les_fenetres_des_creux_raccourcis_sont_vingt_et_quarante():
     assert armement_signaux.FENETRES_DE_CREUX == {"creux_40": 40, "creux_20": 20}
 
 
-def test_les_huit_noms_armables_sont_ceux_du_registre_et_de_la_spec():
+def test_les_quatorze_noms_armables_sont_ceux_du_registre_et_des_specs():
     """Les QUATRE premiers ne bougent pas : la passe n°1 et le `--signal` du
     lanceur doivent rester relisibles au caractere pres. Les quatre suivants sont
-    l'elargissement declare au §2."""
+    l'elargissement declare au §2 de SP6, les six derniers la famille
+    transversale declaree au §2 de SP7."""
     assert NOMS_SIGNAUX == ("creux_de_marche", "sommet_de_marche", "fade_de_spike",
                             "saisonnalite", "creux_40", "creux_20", "creux_partiel",
-                            "profondeur")
+                            "profondeur", "faible_5", "faible_10", "faible_20",
+                            "fort_5", "fort_10", "fort_20")
     assert set(armement_signaux.NOMS_D_INDICE) == {
         "creux_de_marche", "sommet_de_marche", "creux_40", "creux_20",
         "creux_partiel", "profondeur"}
+
+
+def test_les_trois_fenetres_transversales_sont_celles_declarees_ex_ante():
+    """§2 de SP7 : {5, 10, 20} jours de rendement glissant, declarees AVANT la
+    mesure comme les fenetres de creux de SP6.
+
+    Une derive de 5 vers 7 ne casserait rien d'observable — le signal tirerait
+    simplement sur un autre classement — mais `faible_5` annoncerait au tableau
+    une fenetre que la mesure n'a pas portee. Le dictionnaire ET le frozenset
+    sont epingles, et leur ACCORD aussi : construire {7, 10, 20} pendant que
+    `faible_5` demande 5 ferait lever « lookback jamais construit » en pleine
+    passe, apres des heures de mesure."""
+    declarees = frozenset({5, 10, 20})
+    assert declarees == armement_signaux.FENETRES_TRANSVERSALES
+    assert armement_signaux.PARAMETRES_TRANSVERSAUX == {
+        "faible_5": (5, "faible"), "faible_10": (10, "faible"), "faible_20": (20, "faible"),
+        "fort_5": (5, "fort"), "fort_10": (10, "fort"), "fort_20": (20, "fort")}
+    fenetres = {lookback for lookback, _e in armement_signaux.PARAMETRES_TRANSVERSAUX.values()}
+    assert fenetres == armement_signaux.FENETRES_TRANSVERSALES
+
+
+def test_chaque_fenetre_transversale_porte_SES_DEUX_directions():
+    """Les miroirs sont la MOITIE du jeu (§2). Retirer `fort_10` ne casserait
+    rien d'observable — la passe tournerait, plus vite meme — mais « faible_10
+    gagne » n'aurait plus de refutateur a sa propre fenetre, exactement comme
+    un jeu sans `sommet_de_marche` a la passe n°2."""
+    parametres = armement_signaux.PARAMETRES_TRANSVERSAUX
+    for fenetre in sorted(armement_signaux.FENETRES_TRANSVERSALES):
+        assert parametres[f"faible_{fenetre}"] == (fenetre, "faible")
+        assert parametres[f"fort_{fenetre}"] == (fenetre, "fort")
+        assert f"faible_{fenetre}" in NOMS_SIGNAUX and f"fort_{fenetre}" in NOMS_SIGNAUX
+
+
+def test_le_B_de_la_selection_est_la_capacite_du_portefeuille_transmise():
+    """B = `k_max`, jamais une constante locale : on elit autant de paires qu'on
+    peut en tenir. `fabrique_du_fold` l'EXIGE de tous ses appelants — un defaut
+    de 3 se confondrait avec le `k_max` transmis et passerait inapercu le jour
+    ou l'appelant cesserait de le transmettre."""
+    parametre = inspect.signature(armement_signaux.fabrique_du_fold).parameters
+    assert "bornes_selection" in parametre
+    assert parametre["bornes_selection"].default is inspect.Parameter.empty
+    assert "k_max" in inspect.signature(lancer_campagne._fabrique_par_fold).parameters
 
 
 def test_le_jeu_de_la_passe_2_est_gele_avec_son_controle():
@@ -210,7 +254,7 @@ def test_le_jeu_de_la_passe_est_un_sous_ensemble_STRICT_des_noms_armables():
     n°1, et les re-mesurer regonflerait le biais sans hypothese nouvelle."""
     assert set(jeu_de_passe.SIGNAUX_PASSE) < set(NOMS_SIGNAUX)
     assert set(NOMS_SIGNAUX) - set(jeu_de_passe.SIGNAUX_PASSE) == {
-        "fade_de_spike", "saisonnalite"}
+        "fade_de_spike", "saisonnalite", *armement_signaux.PARAMETRES_TRANSVERSAUX}
 
 
 def test_le_compte_de_cellules_du_preambule_suit_le_jeu_et_la_grille():

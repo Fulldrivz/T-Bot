@@ -13,6 +13,13 @@ au minimum par un percentile du train. Plus de jours declencheurs, meme regle,
 memes barres. Les quatre anciens noms ne bougent pas : la passe n°1 et le
 registre doivent rester relisibles.
 
+La passe n°2 a rendu une abstention elle aussi : la frontiere frequence-edge de
+cette famille est monotone et passe sous le coin du critere. SP7 change donc de
+FAMILLE, sans rien retirer : `SelectionTransversale` ne demande plus « quand
+acheter » mais « quelle paire » — un classement existe CHAQUE JOUR, la frequence
+est gratuite, et toute la mesure se concentre sur l'edge. Six noms, trois
+fenetres declarees x deux directions : les miroirs sont la moitie du jeu.
+
 Tous purs, deterministes, sans etat mutable, sans tirage.
 """
 
@@ -20,15 +27,20 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from tbot.data.colonnes import PaireColonnes
+from tbot.strategie.classement import ClassementTransversal
 from tbot.strategie.indice import IndiceDeMarche
 
 NOMS_SIGNAUX = ("creux_de_marche", "sommet_de_marche", "fade_de_spike", "saisonnalite",
-                "creux_40", "creux_20", "creux_partiel", "profondeur")
+                "creux_40", "creux_20", "creux_partiel", "profondeur",
+                "faible_5", "faible_10", "faible_20", "fort_5", "fort_10", "fort_20")
 """Tout ce qu'un `--signal` ou une `fabrique_du_fold` accepte d'armer.
 
 Ce n'est PAS le jeu d'une passe : `mesurer_signaux.SIGNAUX_PASSE` declare, lui,
 les signaux qu'une passe donnee met en concurrence. Les quatre premiers noms sont
-ceux de la passe n°1, inchanges au caractere pres."""
+ceux de la passe n°1, inchanges au caractere pres ; les quatre suivants
+l'elargissement de la passe n°2 ; les SIX derniers la famille transversale de la
+passe n°3, appariee par construction — `faible_L` et `fort_L` vont par deux, et
+retirer un miroir priverait son hypothese de refutateur."""
 
 
 class SignalEntree(Protocol):
@@ -106,6 +118,40 @@ class Profondeur:
 
     def tire(self, vue: PaireColonnes, ts_ms: int) -> bool:
         return bool(self.indice.drawdown_a(ts_ms, self.fenetre_jours) >= self.seuil)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionTransversale:
+    """La paire est parmi les `bornes` plus faibles (ou plus fortes) de l'univers
+    en rendement glissant `lookback_jours` -> la porte d'entree s'ouvre.
+
+    UNE classe, DEUX directions : `extremite` vaut « faible » (l'hypothese
+    contrarienne, portee de l'indice a la coupe transversale) ou « fort » (son
+    controle miroir — si la force gagne, le momentum transversal regne). Un
+    miroir n'est pas une variante optionnelle : c'est ce qui rend « faible
+    gagne » refutable.
+
+    `bornes` = B est la CAPACITE du portefeuille (`k_max`), transmise, jamais une
+    constante locale dupliquee : on elit autant de paires qu'on peut en tenir.
+    Le moteur sert les paires dans l'ordre de volume et prend les k premieres qui
+    tirent ; un signal transversal ne tirant QUE pour ses B elues, les creneaux de
+    `k_max` vont exactement aux paires classees. Le classement EST l'allocation,
+    sans que le moteur soit touche — et sans ponderation par rang.
+
+    Le bornage temporel vit tout entier dans `ClassementTransversal` : ce signal
+    ne connait ni les jours ni les closes, il pose une question et transmet la
+    reponse.
+    """
+
+    classement: ClassementTransversal
+    lookback_jours: int
+    bornes: int
+    extremite: str
+    nom: str
+
+    def tire(self, vue: PaireColonnes, ts_ms: int) -> bool:
+        return self.classement.est_parmi(vue.pair, ts_ms, self.lookback_jours,
+                                         self.bornes, self.extremite)
 
 
 FENETRE_SPIKE = 30

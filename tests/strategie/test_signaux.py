@@ -65,6 +65,96 @@ def test_decisions_identiques_a_serie_tronquee_et_entiere():
                 cls(tronque, 5).tire(_vue_neutre(), ts)
 
 
+def _vue_de(nom: str) -> PaireColonnes:
+    """Une vue nue portant le NOM de la paire : c'est tout ce qu'un signal
+    transversal lit d'elle — son rang, lui, vit dans le classement du fold."""
+    ts = np.arange(40, dtype=np.int64) * MINUTE_MS
+    c = np.full(40, 100.0)
+    return PaireColonnes(nom, ts, c, c, c, c, np.full(40, 10.0))
+
+
+CLOSES_TRANSVERSAUX = {
+    "A/USDT": [100 * 1.02 ** i for i in range(10)],     # la plus FORTE
+    "B/USDT": [100.0] * 10,
+    "C/USDT": [100 * 0.98 ** i for i in range(10)],     # la plus FAIBLE
+}
+UNIVERS_TRANSVERSAL = ["A/USDT", "B/USDT", "C/USDT"]
+
+
+def _classement(n_jours: int = 10):
+    from tbot.strategie.classement import construire_classement
+    marche = _marche([_paire(p, c[:n_jours]) for p, c in CLOSES_TRANSVERSAUX.items()])
+    return construire_classement(marche, UNIVERS_TRANSVERSAL, 0, n_jours * JOUR_MS,
+                                 frozenset({5}))
+
+
+def _selection(extremite: str, bornes: int = 1):
+    from tbot.strategie.signaux import SelectionTransversale
+    return SelectionTransversale(_classement(), 5, bornes, extremite, f"{extremite}_5")
+
+
+def test_la_selection_tire_pour_ses_elues_et_pour_elles_seules():
+    """`tire` EST `est_parmi` : la paire est elue ce jour-la, ou elle ne l'est
+    pas. Le classement est l'allocation — le moteur sert les paires dans l'ordre
+    de volume et prend les k premieres qui tirent, donc les creneaux de `k_max`
+    vont exactement aux elues, sans que le moteur soit touche."""
+    faible = _selection("faible")
+    ts = 8 * JOUR_MS + MINUTE_MS
+    assert faible.nom == "faible_5"
+    assert faible.tire(_vue_de("C/USDT"), ts) is True
+    assert faible.tire(_vue_de("B/USDT"), ts) is False
+    assert faible.tire(_vue_de("A/USDT"), ts) is False
+
+
+def test_les_deux_extremites_sont_des_miroirs_exacts():
+    """Le controle du jeu : si la FORCE gagne, le momentum transversal regne et
+    la mesure l'aura dit. Aucune paire ne peut etre elue des deux cotes a la
+    fois tant que l'effectif depasse 2 x bornes."""
+    faible, fort = _selection("faible"), _selection("fort")
+    ts = 8 * JOUR_MS + MINUTE_MS
+    for pair in UNIVERS_TRANSVERSAL:
+        vue = _vue_de(pair)
+        assert not (faible.tire(vue, ts) and fort.tire(vue, ts))
+    assert fort.tire(_vue_de("A/USDT"), ts) is True
+    assert fort.tire(_vue_de("C/USDT"), ts) is False
+
+
+def test_la_selection_lit_LA_paire_interrogee_contrairement_aux_signaux_d_indice():
+    """Un signal d'indice rend la meme reponse quelle que soit la vue ; un signal
+    transversal, non — c'est toute la difference entre « quand » et « quelle
+    paire », et c'est ce qui fait de cette famille une hypothese nouvelle."""
+    faible = _selection("faible")
+    ts = 8 * JOUR_MS + MINUTE_MS
+    assert faible.tire(_vue_de("C/USDT"), ts) != faible.tire(_vue_de("A/USDT"), ts)
+
+
+def test_la_selection_est_deterministe_et_pure():
+    faible = _selection("faible")
+    ts = 8 * JOUR_MS + MINUTE_MS
+    assert [faible.tire(_vue_de("C/USDT"), ts) for _ in range(3)] == [True, True, True]
+
+
+def test_un_effectif_sous_2B_leve_au_lieu_d_elire_presque_tout_l_univers():
+    """3 paires classees, bornes = 2 : le podium designerait deux tiers de
+    l'univers. Le signal LEVE plutot que de tirer sur presque tout."""
+    with pytest.raises(ValueError, match="effectif 3 au jour 7"):
+        _selection("faible", bornes=2).tire(_vue_de("C/USDT"), 8 * JOUR_MS + MINUTE_MS)
+
+
+def test_decisions_de_selection_identiques_a_marche_tronque_et_entier():
+    """LE verrou d'etancheite, porte au classement : tronquer le marche au
+    present ne change AUCUNE decision passee — donc aucune decision ne lisait le
+    futur."""
+    from tbot.strategie.signaux import SelectionTransversale
+    for n_jours in (7, 8, 9):
+        ts = n_jours * JOUR_MS + MINUTE_MS
+        for extremite in ("faible", "fort"):
+            entier = SelectionTransversale(_classement(), 5, 1, extremite, "x")
+            tronque = SelectionTransversale(_classement(n_jours), 5, 1, extremite, "x")
+            for pair in UNIVERS_TRANSVERSAL:
+                assert entier.tire(_vue_de(pair), ts) is tronque.tire(_vue_de(pair), ts)
+
+
 def _vue_avec_chute(pct: float, n: int = 60) -> PaireColonnes:
     """n minutes plates puis une chute de `pct` sur les 30 dernieres (ou moins si n < 30)."""
     closes = np.full(n, 100.0)
@@ -208,11 +298,25 @@ def test_un_creux_de_marche_peut_porter_un_autre_nom_sans_changer_de_regle():
     assert nomme.tire(_vue_neutre(), ts) == CreuxDeMarche(indice, 5).tire(_vue_neutre(), ts)
 
 
-def test_le_tuple_des_noms_porte_les_huit_signaux_armables():
+def test_le_tuple_des_noms_porte_les_quatorze_signaux_armables():
     """`NOMS_SIGNAUX` est ce que `--signal` et `fabrique_du_fold` acceptent. Les
-    quatre anciens gardent leur nom EXACT : la passe n°1 et le registre doivent
-    rester relisibles."""
+    huit anciens gardent leur nom EXACT : les passes n°1 et n°2 et le registre
+    doivent rester relisibles. Les six derniers sont la famille transversale du
+    §2 de SP7, DECLAREE avant toute mesure."""
     from tbot.strategie.signaux import NOMS_SIGNAUX
     assert NOMS_SIGNAUX == ("creux_de_marche", "sommet_de_marche", "fade_de_spike",
                             "saisonnalite", "creux_40", "creux_20", "creux_partiel",
-                            "profondeur")
+                            "profondeur", "faible_5", "faible_10", "faible_20",
+                            "fort_5", "fort_10", "fort_20")
+
+
+def test_les_six_transversaux_vont_par_paires_de_miroirs():
+    """Chaque fenetre declaree porte SES DEUX directions. Retirer `fort_10` ne
+    casserait rien d'observable — la passe tournerait, plus vite meme — mais
+    « faible_10 gagne » n'aurait plus de refutateur a sa propre fenetre."""
+    from tbot.strategie.signaux import NOMS_SIGNAUX
+    fenetres = sorted(int(n.removeprefix("faible_")) for n in NOMS_SIGNAUX
+                      if n.startswith("faible_"))
+    assert fenetres == [5, 10, 20]
+    for fenetre in fenetres:
+        assert f"fort_{fenetre}" in NOMS_SIGNAUX, "un miroir manque a sa fenetre"

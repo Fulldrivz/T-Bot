@@ -100,7 +100,7 @@ def test_fade_de_spike_traverse_la_campagne_sur_un_fold_court_reel(tmp_path):
 
     def fabrique(f):
         return fabrique_du_fold(RACINE_KLINES, f, paires, "fade_de_spike", 20,
-                                horizons_ms=frozenset({HEURE_MS}))
+                                horizons_ms=frozenset({HEURE_MS}), bornes_selection=3)
 
     a = executer_fold_par_fold(RACINE_KLINES, [fold], variantes, fabrique, tmp_path / "a",
                                {fold.index: paires})

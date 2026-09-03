@@ -259,8 +259,11 @@ def _mesurer_les_signaux(
                     f"{bases} existe deja : la passe ecrit dans un repertoire NEUF par couple "
                     "et le supprime ensuite ; un residu ferait relire les trades d'une passe "
                     "precedente sous les memes run_id (n_trades gonfle, mediane faussee)")
+            # B = K_MAX_PASSE, la MEME capacite que celle passee au moteur trois
+            # lignes plus bas : les signaux transversaux elisent autant de paires
+            # que le portefeuille peut en tenir sous le regime de la comparaison.
             fabrique = fabrique_du_fold(racine_klines, pseudo, univers, nom,
-                                        FENETRE_RECORD_PASSE_JOURS, horizons)
+                                        FENETRE_RECORD_PASSE_JOURS, horizons, K_MAX_PASSE)
             # Le retour du moteur n'est PAS jete : il est croise avec la lecture
             # du ledger, couple par couple, dans `mesurer_couple`.
             resultats = campagne.executer(

@@ -529,6 +529,32 @@ def test_le_regime_de_capacite_est_nomme_servi_et_consigne(tmp_path, monkeypatch
     assert "k_max = 3" in livrable(tmp_path / "out", "md").read_text()
 
 
+def test_le_B_des_signaux_transversaux_EST_le_k_max_de_la_passe(tmp_path, monkeypatch):
+    """`bornes_selection` recu par la fabrique == `K_MAX_PASSE` == le `k_max`
+    passe au moteur, a chaque couple.
+
+    B est la CAPACITE du portefeuille : on elit autant de paires qu'on peut en
+    tenir. Une constante locale de 3 cote fabrique se confondrait aujourd'hui
+    avec `K_MAX_PASSE` et divergerait en silence le jour ou le regime de capacite
+    de la passe changerait — la selection porterait alors sur un nombre de paires
+    que le moteur ne peut pas detenir, ou l'inverse.
+    """
+    recu: dict = {}
+    vraie_fabrique = mesurer_signaux.fabrique_du_fold
+
+    def espion(*args, **kwargs):
+        recu.setdefault("bornes", []).append(args[6] if len(args) > 6
+                                             else kwargs["bornes_selection"])
+        return vraie_fabrique(*args, **kwargs)
+
+    monkeypatch.setattr(mesurer_signaux, "fabrique_du_fold", espion)
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+
+    assert recu["bornes"] == [mesurer_signaux.K_MAX_PASSE] * len(SIGNAUX_PASSE)
+    assert set(recu["bornes"]) == {3} == {mesurer_signaux.GEOMETRIE["k_max"]}
+
+
 def test_le_tableau_annonce_la_fenetre_de_record_que_la_campagne_armera(tmp_path):
     """La passe mesurait R = 60 et la campagne armait R = 90, sans que le tableau
     ne le dise : le signal mesure n'etait pas le signal deployable. Les deux
@@ -643,7 +669,7 @@ def test_un_cablage_casse_entre_moteur_et_ledger_leve_au_lieu_de_se_lire_muet(tm
     horizons = frozenset(v.horizon_ms for v in VARIANTES)
     fabrique = armement_signaux.fabrique_du_fold(
         racine, pseudo, univers[pseudo.index], "fade_de_spike",
-        mesurer_signaux.FENETRE_RECORD_PASSE_JOURS, horizons)
+        mesurer_signaux.FENETRE_RECORD_PASSE_JOURS, horizons, mesurer_signaux.K_MAX_PASSE)
     resultats = mesurer_signaux.campagne.executer(
         racine, [pseudo], VARIANTES, fabrique, bases, k_max=mesurer_signaux.K_MAX_PASSE,
         univers_par_fold={pseudo.index: univers[pseudo.index]}, prefixe_run="sonde-")

@@ -29,6 +29,7 @@ from scripts.mesurer_signaux import (  # noqa: E402
     SPREAD_BPS_PASSE,
     pseudo_fold,
 )
+from scripts.rendu_poste import ecrire_page  # noqa: E402
 from tbot.core.costs import FEE_BPS_DEFAUT  # noqa: E402
 from tbot.core.ledger import Ledger  # noqa: E402
 from tbot.data.colonnes import charger, fenetre  # noqa: E402
@@ -302,7 +303,7 @@ def _parseur() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Le poste en ligne de commande. 0 rejeu fait, 2 garde, 3 panne."""
+    """Le poste en ligne de commande. 0 page ecrite, 2 garde, 3 panne."""
     args = _parseur().parse_args(argv)
     try:
         grille = charger_grille(args.grille)
@@ -314,6 +315,9 @@ def main(argv: list[str] | None = None) -> int:
         fold = _fold_choisi(folds, args.fold)
         donnees = rejouer_et_garder(args.klines, fold, args.signal, args.variante,
                                     grille, args.sortie)
+        chemin = Path(args.sortie) / (
+            f"poste_{args.signal}_{args.variante}_fold{fold.index}.html")
+        ecrire_page(donnees, chemin)
     except (ValueError, KeyError, FileNotFoundError) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)
         return CODE_GARDE
@@ -325,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
         traceback.print_exc()
         return CODE_PANNE
     agregats = donnees["agregats"]
+    print(f"Page : {chemin}")
     print(f"Bases gardees : {Path(args.sortie)}/"
           f"fold{fold.index}-{args.signal}-{args.variante}")
     print(f"Agregats du ledger : n_trades={agregats['n_trades']} "

@@ -15,6 +15,7 @@ dernier prix connu. Sans elle, le magasin synthetique serait entierement dans sa
 propre reserve et la garde refuserait tout.
 """
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -33,6 +34,7 @@ from scripts.poste_visuel import (  # noqa: E402
     frontiere_reserve,
     rejouer_et_garder,
 )
+from scripts.rendu_poste import URL_LIB, ecrire_page, rendre_page  # noqa: E402
 from tbot.core.types import Candle  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold  # noqa: E402
@@ -193,3 +195,59 @@ def test_un_signal_ou_une_variante_inconnus_sont_refuses(tmp_path):
     with pytest.raises(ValueError, match="variante"):
         rejouer_et_garder(tmp_path / "klines", fold, SIGNAL, "12h-tp8-1c1",
                           grille, tmp_path / "v")
+
+
+def json_embarque(html: str) -> dict:
+    """Le bloc `<script type="application/json" id="donnees">` de la page.
+
+    C'est la SOURCE UNIQUE du JS : compter les marqueurs revient donc a compter
+    ce bloc, et le comparer au ledger ferme la porte a un ecran qui inventerait.
+    """
+    ouverture = '<script type="application/json" id="donnees">'
+    debut = html.index(ouverture) + len(ouverture)
+    return json.loads(html[debut:html.index("</script>", debut)])
+
+
+def test_la_page_porte_autant_de_marqueurs_que_de_trades(rejeu):
+    embarque = json_embarque(rendre_page(rejeu.donnees))
+    n_embarques = sum(len(p["trades"]) for p in embarque["par_paire"].values())
+    assert n_embarques == len(trades_du_ledger(rejeu.bases)) > 0
+
+
+def test_l_en_tete_reprend_les_agregats_du_ledger_sans_recalcul(rejeu):
+    """L'en-tete est peint par le JS depuis le JSON embarque : si celui-ci porte
+    les agregats a l'identique, aucun chiffre de l'en-tete n'est recalcule."""
+    embarque = json_embarque(rendre_page(rejeu.donnees))
+    assert embarque["agregats"] == rejeu.donnees["agregats"]
+    assert embarque["identite"] == rejeu.donnees["identite"]
+
+
+def test_deux_rendus_du_meme_ledger_sont_sha_identiques(tmp_path, rejeu):
+    """Determinisme de bout en bout : le MEME couple rejoue dans un autre
+    repertoire rend le meme ledger, donc la meme page, au sha pres. Une horloge
+    murale dans la page — ne serait-ce qu'une date de generation — les separerait."""
+    bis = rejouer_et_garder(rejeu.racine, rejeu.fold, SIGNAL, NOM_VARIANTE,
+                            rejeu.grille, tmp_path / "v")
+    empreintes = [hashlib.sha256(rendre_page(d).encode()).hexdigest()
+                  for d in (rejeu.donnees, bis)]
+    assert empreintes[0] == empreintes[1]
+
+
+def test_la_librairie_est_epinglee_et_le_repli_est_visible(rejeu):
+    """Le CDN est epingle a une version EXACTE, et son echec se voit : une page
+    blanche silencieuse ferait croire a l'absence de trades."""
+    html = rendre_page(rejeu.donnees)
+    assert html.count(URL_LIB) == 1
+    assert "lightweight-charts@4.2.0" in URL_LIB
+    assert "librairie non chargee" in html.lower()
+    assert "onerror=" in html and "typeof LightweightCharts" in html
+
+
+def test_la_page_refuse_d_ecraser_un_chemin_existant(tmp_path, rejeu):
+    """Meme doctrine que la passe : un livrable ne s'ecrase pas en silence."""
+    chemin = tmp_path / "poste.html"
+    ecrire_page(rejeu.donnees, chemin)
+    assert chemin.read_text(encoding="utf-8") == rendre_page(rejeu.donnees)
+    with pytest.raises(ValueError) as leve:
+        ecrire_page(rejeu.donnees, chemin)
+    assert str(chemin) in str(leve.value)

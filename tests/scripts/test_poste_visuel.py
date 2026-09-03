@@ -26,6 +26,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from scripts import poste_visuel  # noqa: E402
+from scripts.excedents_campagne import empreinte_donnees  # noqa: E402
 from scripts.lancer_campagne import charger_grille  # noqa: E402
 from scripts.mesurer_signaux import pseudo_fold  # noqa: E402
 from scripts.poste_visuel import (  # noqa: E402
@@ -40,6 +42,14 @@ from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.validation.folds import INTERVALLE_MS, JOUR_MS, Fold  # noqa: E402
 from tbot.validation.registre import hash_gel, hash_grille  # noqa: E402
 from tests.validation.test_campagne import bougies_de_marche, preparer_marche  # noqa: E402
+
+RACINE = Path(__file__).resolve().parent.parent.parent
+RACINE_KLINES = RACINE / "data" / "klines"
+ARTEFACTS = ("grille_gelee.json", "registre_campagnes.jsonl",
+             "signaux_candidats.json", "signaux_candidats.md")
+"""Ce que le poste doit trouver INTACT apres son passage : la grille gelee, le
+registre qui porte le budget de multiplicite, et les livrables de la passe."""
+
 
 HEURE_MS = 3_600_000
 TRAIN_JOURS = 62
@@ -251,3 +261,52 @@ def test_la_page_refuse_d_ecraser_un_chemin_existant(tmp_path, rejeu):
     with pytest.raises(ValueError) as leve:
         ecrire_page(rejeu.donnees, chemin)
     assert str(chemin) in str(leve.value)
+
+
+def empreintes_du_depot() -> dict[str, str]:
+    """Le magasin et les artefacts de decision, au hash pres. `empreinte_donnees`
+    est la MEME lecture que celle dont la campagne tire son identite de donnees."""
+    empreintes = {"klines": empreinte_donnees(RACINE_KLINES)}
+    for nom in ARTEFACTS:
+        chemin = RACINE / "data" / nom
+        empreintes[nom] = (hashlib.sha256(chemin.read_bytes()).hexdigest()
+                           if chemin.exists() else "absent")
+    return empreintes
+
+
+@pytest.mark.skipif(not RACINE_KLINES.exists(),
+                    reason="data/klines absent : integrite reelle uniquement")
+def test_le_poste_reel_produit_sa_page_sans_rien_toucher_ailleurs(tmp_path):
+    """Le couple par DEFAUT, le fold le plus recent, sur les vraies bougies.
+
+    Trois choses qu'aucune fixture ne peut prouver : que la CLI trouve seule sa
+    fenetre, son decoupage et son fold ; que les marqueurs de la page reelle
+    comptent exactement les trades du ledger reel ; et que l'ecran n'ecrit
+    RIEN hors de sa sortie — grille, registre, klines et artefacts de passe sont
+    compares au hash avant et apres.
+    """
+    avant = empreintes_du_depot()
+    assert poste_visuel.main(["--sortie", str(tmp_path)]) == poste_visuel.CODE_PAGE
+    assert empreintes_du_depot() == avant, "le poste a modifie le depot hors de sa sortie"
+
+    pages = sorted(tmp_path.glob("poste_creux_de_marche_12h-tp8-1c1_fold*.html"))
+    assert len(pages) == 1, f"une page attendue, trouve {[p.name for p in pages]}"
+    bases = sorted(tmp_path.glob("fold*-creux_de_marche-12h-tp8-1c1"))
+    assert len(bases) == 1 and (bases[0] / "ledger.sqlite").exists()   # bases GARDEES
+
+    embarque = json_embarque(pages[0].read_text(encoding="utf-8"))
+    trades = trades_du_ledger(bases[0])
+    n_marques = sum(len(p["trades"]) for p in embarque["par_paire"].values())
+    assert n_marques == len(trades) > 0
+    assert embarque["agregats"]["n_trades"] == len(trades)
+    assert embarque["agregats"]["pnl_net_total"] == sum(t["pnl"] for t in trades)
+
+    # La reserve ne s'affiche JAMAIS, verifie sur la frontiere REELLE du magasin.
+    frontiere = frontiere_reserve(RACINE_KLINES)
+    for paire in embarque["par_paire"].values():
+        assert max(c["time"] for c in paire["candles"]) * 1000 < frontiere
+
+    # Le journal contrefactuel du fold reel pese ~800 Mo. Le poste le GARDE — c'est
+    # sa doctrine —, mais pytest retient les trois derniers `tmp_path` : on le rend
+    # ici pour que la suite ne laisse pas 2,4 Go derriere elle. Le ledger, lui, reste.
+    (bases[0] / "journal.sqlite").unlink()

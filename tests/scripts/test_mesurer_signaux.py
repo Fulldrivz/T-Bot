@@ -30,6 +30,7 @@ from scripts.mesurer_signaux import (  # noqa: E402
     CODE_GARDE,
     CODE_PANNE,
     CRITERE,
+    SIGNAUX_PASSE,  # noqa: E402
     SPREAD_BPS_PASSE,
     agreger,
     executer_la_passe,
@@ -42,7 +43,6 @@ from tbot.core.ledger import Ledger  # noqa: E402
 from tbot.core.types import Candle  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.engine.barrieres import Barrieres  # noqa: E402
-from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation.campagne import CAPITAL_BASE, Variante, run_id_de  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
@@ -51,10 +51,20 @@ from tests.validation.test_campagne import bougies_de_marche, preparer_marche  #
 
 RACINE = Path(__file__).resolve().parent.parent.parent
 HEURE_MS = 3_600_000
-TRAIN_JOURS = 62
-"""Le plus court train que la geometrie gelee accepte : 60 j de seuils, 1 j de
-purge, 1 j de jeu. Il tient le bout-en-bout en quelques secondes la ou les 90 j
-reels demanderaient 29 jours de rejeu par couple."""
+TRAIN_JOURS = 66
+"""60 j de seuils, 1 j de purge, 5 j de jeu — le plus court train qui fasse TIRER
+le jeu declare, et non le plus court que la geometrie accepte (62 j).
+
+Le jeu de la passe n°2 est ENTIEREMENT de niveau indice, et un signal d'indice ne
+tire que les jours ou l'indice fait son record ou franchit son percentile. Sur un
+jeu d'UN jour, la fixture ne produisait aucun trade : mesure a 62 j, les six
+signaux tirent 0 barre ; a 66 j, cinq d'entre eux tirent (24 a 96 barres). La
+passe n°1 masquait le probleme — `saisonnalite` tirait 3 h par jour et remplissait
+le ledger a elle seule, or elle est justement sortie du jeu. Un bout-en-bout sans
+un seul trade n'aurait verifie que la plomberie.
+
+`sommet_de_marche` reste muet sur cette fixture, et c'est fidele : le controle
+miroir sort au tableau meme muet, et les tests d'abstention l'exercent."""
 
 VARIANTES = [
     Variante("passe-1h", HEURE_MS, Barrieres(3.0, 3.0), SPREAD_BPS_PASSE),
@@ -99,7 +109,7 @@ def marche_et_folds_glissants(tmp_path, paires: int = 3) -> tuple:
     a la longueur du train produit. Le marche s'arrete au `train_fin` du DERNIER
     fold : aucune fenetre de test reelle n'existe.
     """
-    folds = decouper(0, 66 * JOUR_MS, max(v.horizon_ms for v in VARIANTES),
+    folds = decouper(0, 70 * JOUR_MS, max(v.horizon_ms for v in VARIANTES),
                      train_jours=TRAIN_JOURS, test_jours=1, glissement_jours=1,
                      reserve_jours=1)
     assert len(folds) == 2, f"la fixture doit rendre 2 folds glissants, pas {len(folds)}"
@@ -241,16 +251,16 @@ def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
     assert str(fold.train_fin_ms) in tableau
 
 
-def test_la_passe_rend_toujours_les_quatre_signaux(tmp_path):
+def test_la_passe_rend_toujours_tous_les_signaux_du_jeu(tmp_path):
     """Le controle miroir est OBLIGATOIRE : `sommet_de_marche` sort du tableau
     meme muet, sinon « creux gagne » ne serait plus qu'une affirmation sans son
     refutateur. Un couple par (signal, variante), jamais moins."""
     racine, fold, _paires = marche_et_fold(tmp_path)
     resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     couples = {(x["signal"], x["variante"]) for x in resultat["lignes"]}
-    assert couples == {(nom, v.nom) for nom in NOMS_SIGNAUX for v in VARIANTES}
+    assert couples == {(nom, v.nom) for nom in SIGNAUX_PASSE for v in VARIANTES}
     tableau = livrable(tmp_path / "out", "md").read_text()
-    assert all(nom in tableau for nom in NOMS_SIGNAUX)
+    assert all(nom in tableau for nom in SIGNAUX_PASSE)
 
 
 def test_le_json_porte_la_decomposition_et_elle_redonne_l_agregat(tmp_path):
@@ -324,7 +334,7 @@ def test_l_abstention_est_consignee_avec_ses_chiffres(tmp_path):
     assert resultat["gagnant"] is None, "la fixture doit produire une abstention"
     tableau = livrable(tmp_path / "out", "md").read_text()
     assert "ABSTENTION" in tableau
-    for signal in NOMS_SIGNAUX:
+    for signal in SIGNAUX_PASSE:
         couple = mesurer_signaux.meilleur_couple(resultat["lignes"], signal)
         if couple is None:
             assert f"`{signal}` : muet" in tableau
@@ -343,6 +353,11 @@ CELLULE_REELLE = {
 compte rendu de la branche l'a dite « recalee uniquement sur la frequence » : elle
 manque DEUX barres sur trois, et c'est ce que le verdict doit imprimer."""
 
+
+PREAMBULE = mesurer_signaux.preambule_de_selection(
+    len(SIGNAUX_PASSE) * len(VARIANTES))
+"""L'aveu de selection tel que la passe le calcule : `rendre` le RECOIT, il ne le
+decide pas — le test appelle donc le rendu avec le meme texte que la passe."""
 
 PROVENANCE = {"debut_ms": 0, "fin_ms": 400 * JOUR_MS, "hash_gel": "c184ee9ac8ac792e",
               "sha_git": "0" * 40, "arbre_propre": True}
@@ -364,7 +379,7 @@ def test_le_verdict_impute_nommement_chaque_barre_manquee_avec_son_ecart():
     l'edge est a 62 % de sa barre.
     """
     texte = rendre(_resultat_nu([CELLULE_REELLE]), mesurer_signaux.GEOMETRIE, CRITERE,
-                   {"creux_de_marche": CELLULE_REELLE}, PROVENANCE)
+                   {"creux_de_marche": CELLULE_REELLE}, PROVENANCE, PREAMBULE)
     assert "echoue sur 2 critere(s)" in texte
     assert "edge 0.31103769858419605 < 0.5 : manque 0.18896230141580395 pt" in texte
     assert "mediane 14 < 30 : manque 16 trades" in texte
@@ -380,7 +395,7 @@ def test_le_verdict_impute_aussi_la_concentration_quand_elle_deborde():
     trop_concentre = {**CELLULE_REELLE, "edge_net_par_trade": 0.9,
                       "mediane_trades_par_fold": 40, "concentration": 0.35}
     texte = rendre(_resultat_nu([trop_concentre]), mesurer_signaux.GEOMETRIE, CRITERE,
-                   {"creux_de_marche": trop_concentre}, PROVENANCE)
+                   {"creux_de_marche": trop_concentre}, PROVENANCE, PREAMBULE)
     assert "echoue sur 1 critere(s)" in texte
     assert "concentration 0.35 > 0.2 : depasse de " in texte
 
@@ -455,7 +470,7 @@ def test_un_ts_hors_du_train_de_son_propre_fold_leve_en_nommant_le_fold(tmp_path
         return {(nom, VARIANTES[0].nom, k): mesure(
             [1.0], {k: 0.01}, 1, {"P00/USDT": 1}, 1,
             ts_max=89 * JOUR_MS if k == 0 else ts_du_fold_1)
-            for nom in NOMS_SIGNAUX for k in (0, 1)}
+            for nom in SIGNAUX_PASSE for k in (0, 1)}
 
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
                         lambda *_a, **_k: couples(119 * JOUR_MS))
@@ -759,7 +774,7 @@ def test_les_metriques_extraites_valent_celles_des_bases_conservees(tmp_path, mo
     pseudo = pseudo_fold(fold)
     assert list((tmp_path / "bases").iterdir()) == []
     assert any(m["n_trades"] > 0 for m in par_couple.values()), "l'egalite porterait sur du vide"
-    for nom in NOMS_SIGNAUX:
+    for nom in SIGNAUX_PASSE:
         conservees = tmp_path / "archive" / f"fold{pseudo.index}-{nom}"
         prefixe = mesurer_signaux.PREFIXE_PASSE + nom
         for variante in VARIANTES:
@@ -779,7 +794,7 @@ def test_rejouer_est_sain_mais_un_residu_de_couple_est_refuse(tmp_path):
     racine, fold, _paires = marche_et_fold(tmp_path)
     executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
     executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)      # sain, et prouve
-    residu = tmp_path / "out" / "bases" / f"fold{fold.index}-{NOMS_SIGNAUX[0]}"
+    residu = tmp_path / "out" / "bases" / f"fold{fold.index}-{SIGNAUX_PASSE[0]}"
     residu.mkdir(parents=True)
     with pytest.raises(ValueError, match="existe deja"):
         executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
@@ -800,8 +815,8 @@ def test_l_etancheite_rompue_leve_et_n_ecrit_aucun_tableau(tmp_path, monkeypatch
     fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
     fuite = {(nom, VARIANTES[0].nom, 0): mesure(
         [1.0], {0: 0.01}, 1, {"P00/USDT": 1}, 1,
-        ts_max=fold.train_fin_ms if nom == NOMS_SIGNAUX[0] else None)
-        for nom in NOMS_SIGNAUX}
+        ts_max=fold.train_fin_ms if nom == SIGNAUX_PASSE[0] else None)
+        for nom in SIGNAUX_PASSE}
     univers_simule(monkeypatch, [fold])
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux",
                         lambda *_a, **_k: fuite)
@@ -815,7 +830,7 @@ def test_un_signal_absent_du_tableau_arrete_la_passe(tmp_path, monkeypatch):
     """Les quatre sont rendus, toujours : sans `sommet_de_marche`, « creux
     gagne » perdrait son refutateur et ne serait plus une mesure."""
     fold = Fold(0, 0, 90 * JOUR_MS, 91 * JOUR_MS, 121 * JOUR_MS)
-    partiel = {(NOMS_SIGNAUX[0], VARIANTES[0].nom, 0): mesure(
+    partiel = {(SIGNAUX_PASSE[0], VARIANTES[0].nom, 0): mesure(
         [1.0], {0: 0.01}, 1, {"P00/USDT": 1}, 1, ts_max=1)}
     univers_simule(monkeypatch, [fold])
     monkeypatch.setattr(mesurer_signaux, "_mesurer_les_signaux", lambda *_a, **_k: partiel)
@@ -841,7 +856,7 @@ def test_une_paire_non_mesurable_est_ecartee_du_pseudo_fold_entier(tmp_path):
     assert "870" in ecartees[0]["raison"] and "1000" in ecartees[0]["raison"]
 
     # Les 4 signaux ont bien tourne, sur l'univers REDUIT et sur lui seul.
-    assert {x["signal"] for x in resultat["lignes"]} == set(NOMS_SIGNAUX)
+    assert {x["signal"] for x in resultat["lignes"]} == set(SIGNAUX_PASSE)
     univers, _ = mesurer_signaux._univers_par_fold(racine, [fold])
     attendu = [p for p in paires_du_fold(racine, pseudo) if p != "JEUNE/USDT"]
     assert univers[pseudo.index] == attendu       # l'ordre par volume est PRESERVE
@@ -1006,3 +1021,61 @@ def test_une_panne_du_moteur_sort_en_trois_jamais_en_abstention(tmp_path):
     code = _code_de_sortie(tmp_path, PANNE_DU_MOTEUR)
     assert code == CODE_PANNE
     assert code != CODE_ABSTENTION
+
+
+def test_le_jeu_de_la_passe_2_est_declare_ex_ante_et_porte_son_controle():
+    """Six signaux, TOUS de niveau indice, et le controle miroir parmi eux.
+
+    `fade_de_spike` et `saisonnalite` ont ete juges a la passe n°1 et perdent
+    partout : les re-mesurer regonflerait le biais de selection sans hypothese
+    nouvelle. Ils restent ARMABLES par `--signal` — ils sont dans `NOMS_SIGNAUX`
+    — mais sortent du JEU de la passe n°2. C'est la declaration du §2, faite
+    avant la mesure.
+    """
+    from tbot.strategie.signaux import NOMS_SIGNAUX
+    assert SIGNAUX_PASSE == ("creux_de_marche", "creux_40", "creux_20",
+                             "creux_partiel", "profondeur", "sommet_de_marche")
+    assert "sommet_de_marche" in SIGNAUX_PASSE, "le controle miroir n'est pas optionnel"
+    assert set(SIGNAUX_PASSE) <= set(NOMS_SIGNAUX), "un signal du jeu doit etre armable"
+    assert {"fade_de_spike", "saisonnalite"}.isdisjoint(SIGNAUX_PASSE)
+    assert {"fade_de_spike", "saisonnalite"} <= set(NOMS_SIGNAUX)
+
+
+def test_la_passe_rend_EXACTEMENT_le_jeu_declare_ni_plus_ni_moins(tmp_path):
+    """Ni plus ni moins : un signal en trop gonfle le biais de selection sans
+    hypothese nouvelle, un signal en moins retire une cellule du compte declare
+    — et si c'est le controle, « creux gagne » cesse d'avoir un refutateur."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    assert {x["signal"] for x in resultat["lignes"]} == set(SIGNAUX_PASSE)
+    tableau = livrable(tmp_path / "out", "md").read_text()
+    for hors_jeu in ("fade_de_spike", "saisonnalite"):
+        assert hors_jeu not in tableau, f"{hors_jeu} a ete juge a la passe n°1"
+
+
+def test_le_preambule_de_biais_de_selection_est_imprime_avec_son_compte(tmp_path):
+    """Le §4, imprime sur le livrable : le nombre de cellules est CALCULE par la
+    passe (signaux x variantes), pas recopie a la main — un compte faux
+    minimiserait le biais que la phrase existe pour avouer. `rapport_signaux`
+    recoit le texte, il ne le decide pas."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    tableau = livrable(tmp_path / "out", "md").read_text()
+    attendu = mesurer_signaux.preambule_de_selection(len(SIGNAUX_PASSE) * len(VARIANTES))
+    assert f"{len(SIGNAUX_PASSE) * len(VARIANTES)} cellules mesurees" in attendu
+    assert "optimiste par selection" in attendu
+    assert "Romano-Wolf" in attendu
+    assert attendu in tableau
+    # Sous la geometrie, avant le tableau brut : un aveu place apres le verdict
+    # se lirait comme une note de bas de page.
+    assert tableau.index("Geometrie, gelee") < tableau.index(attendu) < tableau.index(
+        "## Tableau brut")
+
+
+def test_le_preambule_compte_les_cellules_REELLEMENT_mesurees(tmp_path):
+    """Le compte suit le jeu et la grille : avec une seule variante, 6 cellules,
+    pas 30. Une constante figee mentirait des que la grille change."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES[:1], tmp_path / "out", IDENTITE)
+    tableau = livrable(tmp_path / "out", "md").read_text()
+    assert f"{len(SIGNAUX_PASSE)} cellules mesurees" in tableau

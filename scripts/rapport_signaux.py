@@ -218,8 +218,14 @@ def _provenance_en_texte(provenance: dict) -> list[str]:
 
 
 def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
-            provenance: dict, exclusions: list[dict]) -> list[str]:
-    """En-tete, identite, geometrie, preuve d'etancheite PAR FOLD, paires ecartees."""
+            provenance: dict, exclusions: list[dict], preambule: str) -> list[str]:
+    """En-tete, identite, geometrie, aveu de selection, etancheite, paires ecartees.
+
+    `preambule` ARRIVE ecrit : c'est la passe qui compte ses cellules et decide
+    ce qu'elle avoue, ce module ne fait que l'imprimer — comme pour la geometrie,
+    le critere et le gagnant. Il est place SOUS la geometrie et AVANT le tableau
+    brut : un aveu de biais relegue apres le verdict se lirait comme une note de
+    bas de page, alors qu'il conditionne la lecture de chaque ligne."""
     seuils, purge = geometrie["seuils_jours"], geometrie["purge_jours"]
     return [
         "# Signaux candidats — la passe qui departage, train-only", "",
@@ -231,6 +237,7 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
         f"fenetre que la campagne armerait. Capacite : k_max = {geometrie['k_max']} positions "
         f"simultanees toutes paires. Cout aller-retour = 0.27 % (spread_bps = "
         f"{geometrie['spread_bps']}). Folds reels : {len(preuves)}.", "",
+        f"**Biais de selection.** {preambule}", "",
         "## Preuve d'etancheite — PAR FOLD : dernier ts consomme vs frontiere de SON train", "",
         "Les trains de folds glissants se chevauchent : l'invariant est que la mesure d'un "
         "fold reste dans le train de CE fold, jamais qu'elle reste avant le premier.", "",
@@ -240,8 +247,8 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
         f"{provenance['sha_git']}", "",
         "## Paires ecartees — seuil non mesurable sur la fenetre de seuils", "",
         "Une paire dont le seuil ne se mesure pas est ECARTEE du pseudo-fold entier, pour "
-        "les QUATRE signaux : ils competitionnent sur le meme univers, ou la comparaison "
-        "ment. Exclusion disclosee, jamais substitution silencieuse.", "",
+        "TOUS les signaux du jeu : ils competitionnent sur le meme univers, ou la "
+        "comparaison ment. Exclusion disclosee, jamais substitution silencieuse.", "",
         *_exclusions_en_texte(exclusions), "",
         "## Critere de lancement, gele AVANT toute mesure", "",
         f"edge >= {critere['edge_minimal_pct']} %/trade ET mediane >= "
@@ -251,12 +258,13 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
 
 
 def rendre(resultat: dict, geometrie: dict, critere: dict,
-           representants: dict[str, dict | None], provenance: dict) -> str:
+           representants: dict[str, dict | None], provenance: dict,
+           preambule: str) -> str:
     """Le document entier, dans le format de `grille_candidate.md`."""
     return "\n".join([
         *_entete(geometrie, critere, resultat["etancheite_par_fold"],
                  resultat["ts_max_consomme"], provenance,
-                 resultat["paires_ecartees_par_fold"]),
+                 resultat["paires_ecartees_par_fold"], preambule),
         "## Tableau brut", "",
         "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
         "| Trades totaux | Folds avec trade / mesures |", "|---|---|---|---|---|---|---|",
@@ -266,7 +274,8 @@ def rendre(resultat: dict, geometrie: dict, critere: dict,
 
 
 def ecrire(resultat: dict, racine_sortie: Path, geometrie: dict, critere: dict,
-           representants: dict[str, dict | None], identite: Identite) -> tuple[Path, Path]:
+           representants: dict[str, dict | None], identite: Identite,
+           preambule: str) -> tuple[Path, Path]:
     """Le tableau humain et les donnees brutes, memes chiffres, sans arrondi.
 
     Les deux fichiers sont TOUT ce que la passe laisse derriere elle : les bases
@@ -289,7 +298,8 @@ def ecrire(resultat: dict, racine_sortie: Path, geometrie: dict, critere: dict,
     provenance = {**asdict(identite), "sha_git": sha_git_courant(),
                   "arbre_propre": arbre_git_propre()}
     chemin_md.parent.mkdir(parents=True, exist_ok=True)
-    chemin_md.write_text(rendre(resultat, geometrie, critere, representants, provenance))
+    chemin_md.write_text(
+        rendre(resultat, geometrie, critere, representants, provenance, preambule))
     chemin_json.write_text(json.dumps({
         **resultat, **provenance, "n_folds": len(resultat["etancheite_par_fold"]),
         "geometrie": geometrie, "critere": critere,

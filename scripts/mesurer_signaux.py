@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""La passe qui departage les quatre signaux — train-only, meme moteur que la campagne.
+"""La passe qui departage les signaux d'un jeu declare — train-only, meme moteur
+que la campagne.
 
 Geometrie : seuils sur train[0;60j), purge 1 j, jeu sur train[61j;90j). Les
 seuils viennent du passe du jeu, comme en campagne. La passe REUTILISE
@@ -14,12 +15,13 @@ sur LES 5 VARIANTES de la grille gelee entiere.
 
 Le journal contrefactuel n'est PAS retenu par la passe, et c'est un choix, pas un
 oubli. Il est retenu pour les CAMPAGNES : 48 couples, regime sature, et c'est le
-verdict qui engage de l'argent. La passe, elle, compte 300 couples (4 signaux x 5
-variantes x 15 folds) et tourne au regime SELECTIF — un signal muet n'ouvre rien,
-`k_max` ne sature jamais, et chacune des 60 paires ecrit sa ligne de rejet a chaque
-barre : 2,5 M lignes par couple au maximum structurel, 359 o la ligne, 11,46 Go par
-fold, ~172 Go projetes pour 15 folds contre 50 Go de disque et un plafond de 10 Go
-par journal (mesure de la tache 9 : mort en `JournalSature` au 19e couple du fold 0).
+verdict qui engage de l'argent. La passe n°2, elle, compte 450 couples (6 signaux
+x 5 variantes x 15 folds) et tourne au regime SELECTIF — un signal muet n'ouvre
+rien, `k_max` ne sature jamais, et chacune des 60 paires ecrit sa ligne de rejet
+a chaque barre : 2,5 M lignes par
+couple au maximum structurel, 359 o la ligne, 11,46 Go par fold, ~172 Go projetes
+pour 15 folds contre 50 Go de disque et un plafond de 10 Go par journal (mesure de
+la tache 9 : mort en `JournalSature` au 19e couple du fold 0).
 La passe ne LIT jamais son journal — ses metriques viennent du ledger seul, via
 `courbe_strategie`. Chaque couple (fold, signal) recoit donc un repertoire de bases
 NEUF, ses metriques sont extraites, et le repertoire est SUPPRIME avant le suivant :
@@ -50,9 +52,12 @@ from scripts.decomposition_signaux import (  # noqa: E402
     mesurer_couple,
     par_fold,
 )
+from scripts.jeu_de_passe import (  # noqa: E402
+    SIGNAUX_PASSE,
+    preambule_de_selection,
+)
 from scripts.lancer_campagne import charger_grille, variantes_de_grille  # noqa: E402
 from scripts.rapport_signaux import Identite, ecrire  # noqa: E402
-from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
@@ -211,7 +216,7 @@ def _univers_par_fold(
     """Un univers filtre par pseudo-fold, et la disclosure qui l'accompagne.
 
     Un univers VIDE apres filtrage arrete la passe en nommant le fold : il ne porte
-    aucun seuil mesurable, et le taire ferait juger les quatre signaux sur rien.
+    aucun seuil mesurable, et le taire ferait juger le jeu entier sur rien.
     """
     univers: dict[int, list[str]] = {}
     exclusions: list[dict] = []
@@ -233,13 +238,13 @@ def _mesurer_les_signaux(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante], racine_bases: Path,
     univers_par_fold: dict[int, list[str]],
 ) -> dict[tuple, dict]:
-    """Les 4 signaux x variantes x folds, un couple (fold, signal) a la fois.
+    """Les signaux DU JEU x variantes x folds, un couple (fold, signal) a la fois.
 
     Chaque couple recoit un repertoire de bases NEUF et le rend AUSSITOT : ses
     metriques extraites, le repertoire est supprime avant le couple suivant. Le
     pic disque vaut un seul couple au lieu des ~172 Go que la passe accumulait
     (doctrine de retention : docstring du module). L'univers arrive DEJA filtre
-    de ses paires non mesurables et sert aux quatre signaux comme au moteur :
+    de ses paires non mesurables et sert a TOUS les signaux comme au moteur :
     l'indice et les seuils se mesurent sur les paires que le moteur tradera.
     """
     horizons = frozenset(v.horizon_ms for v in variantes)
@@ -247,7 +252,7 @@ def _mesurer_les_signaux(
     for fold in folds:
         pseudo = pseudo_fold(fold)
         univers = univers_par_fold[pseudo.index]
-        for nom in NOMS_SIGNAUX:
+        for nom in SIGNAUX_PASSE:
             prefixe, bases = f"{PREFIXE_PASSE}{nom}", racine_bases / f"fold{pseudo.index}-{nom}"
             if bases.exists():
                 raise ValueError(
@@ -323,16 +328,18 @@ def executer_la_passe(
     par_couple = _mesurer_les_signaux(racine_klines, folds, variantes,
                                       racine_sortie / "bases", univers)
     lignes = agreger(par_couple)
-    absents = set(NOMS_SIGNAUX) - {x["signal"] for x in lignes}
+    absents = set(SIGNAUX_PASSE) - {x["signal"] for x in lignes}
     if absents:
-        raise ValueError(f"signaux absents du tableau : {sorted(absents)} — les quatre sont "
-                         "rendus, le controle miroir n'est pas optionnel")
+        raise ValueError(f"signaux absents du tableau : {sorted(absents)} — les "
+                         f"{len(SIGNAUX_PASSE)} du jeu declare sont rendus, et le controle "
+                         "miroir n'est pas optionnel")
     preuves = etancheite_par_fold(par_couple, folds)
     ts_max = max((p["ts_max"] for p in preuves if p["ts_max"] is not None), default=None)
     resultat = {"lignes": lignes, "gagnant": gagnant(lignes), "ts_max_consomme": ts_max,
                 "etancheite_par_fold": preuves, "paires_ecartees_par_fold": exclusions}
     representants = {s: meilleur_couple(lignes, s) for s in sorted({x["signal"] for x in lignes})}
-    ecrire(resultat, racine_sortie, GEOMETRIE, CRITERE, representants, identite)
+    ecrire(resultat, racine_sortie, GEOMETRIE, CRITERE, representants, identite,
+           preambule_de_selection(len(SIGNAUX_PASSE) * len(variantes)))
     return resultat
 
 

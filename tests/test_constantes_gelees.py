@@ -21,7 +21,9 @@ qu'une mutation deplace.
 
 import inspect
 
-from scripts import armement_signaux, lancer_campagne, mesurer_signaux
+import pytest
+
+from scripts import armement_signaux, jeu_de_passe, lancer_campagne, mesurer_signaux
 from tbot.strategie import seuils
 from tbot.strategie.seuils import (
     heures_favorables,
@@ -166,3 +168,45 @@ def test_les_huit_noms_armables_sont_ceux_du_registre_et_de_la_spec():
     assert set(armement_signaux.NOMS_D_INDICE) == {
         "creux_de_marche", "sommet_de_marche", "creux_40", "creux_20",
         "creux_partiel", "profondeur"}
+
+
+def test_le_jeu_de_la_passe_2_est_gele_avec_son_controle():
+    """Le jeu declare ex ante (§2), et le controle miroir dedans.
+
+    Retirer `sommet_de_marche` du tuple ne casserait RIEN d'observable — la passe
+    tournerait, plus vite meme, et rendrait un tableau d'apparence normale — mais
+    « creux gagne » n'aurait plus de refutateur : c'est exactement la mutation que
+    ce test existe pour mordre. Ajouter un signal au jeu gonfle le biais de
+    selection sans hypothese nouvelle, et le compte imprime au livrable suivrait
+    sans que personne l'ait decide.
+    """
+    assert jeu_de_passe.SIGNAUX_PASSE == (
+        "creux_de_marche", "creux_40", "creux_20", "creux_partiel",
+        "profondeur", "sommet_de_marche")
+    assert "sommet_de_marche" in jeu_de_passe.SIGNAUX_PASSE
+    assert mesurer_signaux.SIGNAUX_PASSE is jeu_de_passe.SIGNAUX_PASSE
+
+
+def test_le_jeu_de_la_passe_est_un_sous_ensemble_STRICT_des_noms_armables():
+    """Un signal du jeu doit etre armable, sinon la passe meurt au premier fold ;
+    et le jeu doit etre STRICTEMENT plus petit — `fade_de_spike` et
+    `saisonnalite` restent armables par `--signal` mais ont ete juges a la passe
+    n°1, et les re-mesurer regonflerait le biais sans hypothese nouvelle."""
+    assert set(jeu_de_passe.SIGNAUX_PASSE) < set(NOMS_SIGNAUX)
+    assert set(NOMS_SIGNAUX) - set(jeu_de_passe.SIGNAUX_PASSE) == {
+        "fade_de_spike", "saisonnalite"}
+
+
+def test_le_compte_de_cellules_du_preambule_suit_le_jeu_et_la_grille():
+    """30 cellules = 6 signaux x 5 variantes de la grille gelee. Le texte est
+    formate, jamais recopie : un compte fige survivrait a un changement de jeu."""
+    attendu = len(jeu_de_passe.SIGNAUX_PASSE) * 5
+    assert attendu == 30
+    assert f"{attendu} cellules mesurees" in jeu_de_passe.preambule_de_selection(attendu)
+    assert "optimiste par selection" in jeu_de_passe.preambule_de_selection(attendu)
+    assert "Romano-Wolf" in jeu_de_passe.preambule_de_selection(attendu)
+    # Un compte fige rendrait « 30 cellules » quel que soit le jeu : on l'exerce
+    # sur un AUTRE nombre, sinon la mutation passerait sous le test.
+    assert "6 cellules mesurees" in jeu_de_passe.preambule_de_selection(6)
+    with pytest.raises(ValueError, match="cellule"):
+        jeu_de_passe.preambule_de_selection(0)

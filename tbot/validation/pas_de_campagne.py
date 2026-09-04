@@ -31,7 +31,17 @@ from tbot.engine.journal import ACTION_ENTREE, ACTION_REJET
 from tbot.engine.replay import Intent
 from tbot.validation.journal_campagne import PAIRE_PORTEFEUILLE, censurer_kmax
 
-__all__ = ["avancer_un_pas", "cloturer_fold"]
+MOTIF_FIN_DE_FOLD = "fin_de_fold"
+"""Le `exit_reason` d'une position que la CLOTURE a fermee, pas une barriere.
+
+C'est une CENSURE au sens de l'analyse de survie : le trade n'a pas fini sa
+course, la fenetre s'est fermee dessus. La part qu'elle represente est une
+colonne du tableau des signaux (`decomposition_signaux`), et elle croit avec
+l'horizon — a 7 jours dans une fenetre de jeu de 29, un quart des entrees en
+releve. Le motif est nomme ici, la ou il est ECRIT : en litteral des deux cotes,
+une reformulation aurait rendu la colonne muette au lieu de la faire echouer."""
+
+__all__ = ["MOTIF_FIN_DE_FOLD", "avancer_un_pas", "cloturer_fold"]
 
 
 def _ts(ctx: dict, indice: int) -> int:
@@ -310,4 +320,4 @@ def cloturer_fold(ctx: dict, dernier: int) -> None:
     ctx["en_attente"].clear()
     for pair in list(ctx["ouvertes"]):
         bougie = _derniere_bougie(ctx["marche"], pair, dernier)
-        _fermer(ctx, pair, bougie.close, bougie.open_time_ms, "fin_de_fold")
+        _fermer(ctx, pair, bougie.close, bougie.open_time_ms, MOTIF_FIN_DE_FOLD)

@@ -1,0 +1,15 @@
+{
+  "titre": "Passe exploratoire n°4 — le gradient des horizons longs (SP8)",
+  "exploratoire": true,
+  "fee_bps": 7.5,
+  "spread_bps": 5.0,
+  "signaux": ["creux_de_marche", "creux_40", "sommet_de_marche"],
+  "variantes": [
+    {"nom": "1j-tp8-1c1",  "horizon_ms": 86400000,  "tp_pct": 8.0,  "sl_pct": 8.0},
+    {"nom": "1j-tp25-1c1", "horizon_ms": 86400000,  "tp_pct": 25.0, "sl_pct": 25.0},
+    {"nom": "3j-tp8-1c1",  "horizon_ms": 259200000, "tp_pct": 8.0,  "sl_pct": 8.0},
+    {"nom": "3j-tp25-1c1", "horizon_ms": 259200000, "tp_pct": 25.0, "sl_pct": 25.0},
+    {"nom": "7j-tp8-1c1",  "horizon_ms": 604800000, "tp_pct": 8.0,  "sl_pct": 8.0},
+    {"nom": "7j-tp25-1c1", "horizon_ms": 604800000, "tp_pct": 25.0, "sl_pct": 25.0}
+  ]
+}

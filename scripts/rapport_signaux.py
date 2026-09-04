@@ -29,7 +29,7 @@ reutiliser un numero : deux tableaux homonymes seraient indiscernables."""
 
 @dataclass(frozen=True, slots=True)
 class Identite:
-    """De QUOI le tableau parle : la fenetre exacte et la grille qui l'a produit.
+    """De QUOI le tableau parle : la fenetre exacte et ce qui l'a produit.
 
     Le livrable s'ecrivait sous un nom FIXE et ne consignait que le SHA du CODE —
     invariant a la grille, a la fenetre et aux donnees, alors que `--grille`,
@@ -45,18 +45,31 @@ class Identite:
     debut_ms: int
     fin_ms: int
     hash_gel: str
+    """L'empreinte de CE QUI a produit le tableau : le hash de gel de la grille en
+    mode normal, celle du document declare en mode exploratoire (SP8). Le champ
+    garde son nom — il est la cle du json de tous les livrables anterieurs — et
+    `exploratoire` dit laquelle des deux il porte."""
+    exploratoire: bool = False
+    """Vrai quand le tableau ne decide RIEN : il marque le nom du livrable et le
+    json. Faux par defaut — une passe qui arme est le cas normal, et c'est
+    l'exception qui doit se declarer."""
 
     def __post_init__(self) -> None:
         if not self.hash_gel.strip():
-            raise ValueError("hash_gel vide : un tableau qui ne nomme pas sa grille "
-                             "ne peut pas etre re-identifie")
+            raise ValueError("hash_gel vide : un tableau qui ne nomme pas la grille ou la "
+                             "declaration qu'il mesure ne peut pas etre re-identifie")
         if self.fin_ms <= self.debut_ms:
             raise ValueError(f"fenetre inversee : {self.debut_ms} -> {self.fin_ms}")
 
     def base_du_nom(self) -> str:
         """Le nom sans numero ni extension. AUCUN horodatage : deux passes de meme
-        fenetre et de meme grille doivent rendre des fichiers comparables au sha."""
-        return f"signaux_candidats_{self.debut_ms}-{self.fin_ms}_{self.hash_gel[:8]}"
+        fenetre et de meme grille doivent rendre des fichiers comparables au sha.
+
+        Le mot `exploratoire` entre DANS le nom : range dans le meme repertoire que
+        les tableaux qui designent un signal de campagne, un tableau qui n'arme rien
+        doit se distinguer avant d'etre ouvert."""
+        marque = "exploratoire_" if self.exploratoire else ""
+        return f"signaux_candidats_{marque}{self.debut_ms}-{self.fin_ms}_{self.hash_gel[:8]}"
 
 
 def chemins_de_passe(racine_sortie: Path, identite: Identite, numero: int) -> tuple[Path, Path]:
@@ -103,7 +116,8 @@ def _lignes_du_tableau(lignes: list[dict]) -> list[str]:
     return [
         f"| `{x['signal']}` | `{x['variante']}` | {en_texte(x['edge_net_par_trade'])} "
         f"| {en_texte(x['mediane_trades_par_fold'])} | {en_texte(x['concentration'])} "
-        f"| {x['n_trades_total']} | {_folds_avec_trade(x)} / {x['n_folds']} |"
+        f"| {x['n_trades_total']} | {_folds_avec_trade(x)} / {x['n_folds']} "
+        f"| {en_texte(x['censure'])} |"
         for x in lignes
     ]
 
@@ -203,11 +217,13 @@ def _provenance_en_texte(provenance: dict) -> list[str]:
     """
     propre = ("propre" if provenance["arbre_propre"]
               else "MODIFIE — le SHA ne decrit pas le code execute")
+    source = ("declaration exploratoire : empreinte" if provenance["exploratoire"]
+              else "grille gelee : hash_gel")
     return [
         "## Identite de cette passe — de quoi ce tableau parle", "",
         f"- fenetre declaree : `--debut-ms {provenance['debut_ms']}` "
         f"`--fin-ms {provenance['fin_ms']}` (les folds en decoulent par `decouper`)",
-        f"- grille gelee : hash_gel `{provenance['hash_gel']}`",
+        f"- {source} `{provenance['hash_gel']}`",
         f"- code : SHA git `{provenance['sha_git']}`, arbre de travail {propre}",
         "",
         "L'univers de SELECTION de la passe (volume du pseudo-train, jours 30 a 60 du "
@@ -217,17 +233,31 @@ def _provenance_en_texte(provenance: dict) -> list[str]:
     ]
 
 
+def cout_aller_retour_pct(geometrie: dict) -> float:
+    """Le cout d'un aller-retour, en %, CALCULE des deux nombres factures.
+
+    Les frais frappent les deux jambes, le spread une seule fois (`round_trip_cost`).
+    Le chiffre etait ecrit en dur a « 0.27 % » : juste tant que la passe payait 10
+    bps de frais, faux des le premier autre cout — et c'est precisement ce que SP8
+    fait varier. Aucun arrondi : 2 x 7,5 + 5,0 rend 0.2, pas « 0,20 % ».
+    """
+    return (2.0 * geometrie["fee_bps"] + geometrie["spread_bps"]) / 100.0
+
+
 def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
-            provenance: dict, exclusions: list[dict], preambule: str) -> list[str]:
+            provenance: dict, exclusions: list[dict], preambule: str,
+            bandeau: str = "") -> list[str]:
     """En-tete, identite, geometrie, aveu de selection, etancheite, paires ecartees.
 
-    `preambule` ARRIVE ecrit : c'est la passe qui compte ses cellules et decide
-    ce qu'elle avoue, ce module ne fait que l'imprimer — comme pour la geometrie,
-    le critere et le gagnant. Il est place SOUS la geometrie et AVANT le tableau
-    brut : un aveu de biais relegue apres le verdict se lirait comme une note de
-    bas de page, alors qu'il conditionne la lecture de chaque ligne."""
+    `preambule` et `bandeau` ARRIVENT ecrits : c'est la passe qui compte ses
+    cellules, decide ce qu'elle avoue et sait si elle arme quelque chose ; ce
+    module ne fait que l'imprimer — comme pour la geometrie, le critere et le
+    gagnant. L'aveu de biais est place SOUS la geometrie et AVANT le tableau brut,
+    et le bandeau AVANT TOUT : un tableau qui n'arme rien doit le dire a la
+    premiere ligne, pas en note de bas de page."""
     seuils, purge = geometrie["seuils_jours"], geometrie["purge_jours"]
     return [
+        *([bandeau, ""] if bandeau else []),
         "# Signaux candidats — la passe qui departage, train-only", "",
         *_provenance_en_texte(provenance),
         f"Geometrie, gelee avant la mesure : pour chaque fold reel, un pseudo-fold "
@@ -235,8 +265,9 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
         f"sur train[{seuils + purge} j; fin du train). Univers : `paires_du_fold` du "
         f"pseudo-train. Record d'indice : {geometrie['fenetre_record_jours']} jours — LA MEME "
         f"fenetre que la campagne armerait. Capacite : k_max = {geometrie['k_max']} positions "
-        f"simultanees toutes paires. Cout aller-retour = 0.27 % (spread_bps = "
-        f"{geometrie['spread_bps']}). Folds reels : {len(preuves)}.", "",
+        f"simultanees toutes paires. Cout aller-retour = {cout_aller_retour_pct(geometrie)} % "
+        f"(fee_bps = {geometrie['fee_bps']}, spread_bps = {geometrie['spread_bps']}). "
+        f"Folds reels : {len(preuves)}.", "",
         f"**Biais de selection.** {preambule}", "",
         "## Preuve d'etancheite — PAR FOLD : dernier ts consomme vs frontiere de SON train", "",
         "Les trains de folds glissants se chevauchent : l'invariant est que la mesure d'un "
@@ -259,15 +290,22 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
 
 def rendre(resultat: dict, geometrie: dict, critere: dict,
            representants: dict[str, dict | None], provenance: dict,
-           preambule: str) -> str:
-    """Le document entier, dans le format de `grille_candidate.md`."""
+           preambule: str, bandeau: str = "") -> str:
+    """Le document entier, dans le format de `grille_candidate.md`.
+
+    `bandeau` vide = passe normale, et c'est le defaut : le mode qui n'arme rien
+    est celui qui doit se declarer. La colonne de CENSURE ferme le tableau — la
+    part des trades que la cloture du fold a coupes, structurelle aux horizons
+    longs : une cellule qu'il faudrait deviner ne serait pas une mesure.
+    """
     return "\n".join([
         *_entete(geometrie, critere, resultat["etancheite_par_fold"],
                  resultat["ts_max_consomme"], provenance,
-                 resultat["paires_ecartees_par_fold"], preambule),
+                 resultat["paires_ecartees_par_fold"], preambule, bandeau),
         "## Tableau brut", "",
         "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
-        "| Trades totaux | Folds avec trade / mesures |", "|---|---|---|---|---|---|---|",
+        "| Trades totaux | Folds avec trade / mesures | Censure fin_de_fold |",
+        "|---|---|---|---|---|---|---|---|",
         *_lignes_du_tableau(resultat["lignes"]), "", "## Verdict", "",
         *_verdict_en_texte(resultat["gagnant"], representants, critere), "",
     ])
@@ -275,7 +313,7 @@ def rendre(resultat: dict, geometrie: dict, critere: dict,
 
 def ecrire(resultat: dict, racine_sortie: Path, geometrie: dict, critere: dict,
            representants: dict[str, dict | None], identite: Identite,
-           preambule: str) -> tuple[Path, Path]:
+           preambule: str, bandeau: str = "") -> tuple[Path, Path]:
     """Le tableau humain et les donnees brutes, memes chiffres, sans arrondi.
 
     Les deux fichiers sont TOUT ce que la passe laisse derriere elle : les bases
@@ -299,7 +337,7 @@ def ecrire(resultat: dict, racine_sortie: Path, geometrie: dict, critere: dict,
                   "arbre_propre": arbre_git_propre()}
     chemin_md.parent.mkdir(parents=True, exist_ok=True)
     chemin_md.write_text(
-        rendre(resultat, geometrie, critere, representants, provenance, preambule))
+        rendre(resultat, geometrie, critere, representants, provenance, preambule, bandeau))
     chemin_json.write_text(json.dumps({
         **resultat, **provenance, "n_folds": len(resultat["etancheite_par_fold"]),
         "geometrie": geometrie, "critere": critere,
@@ -307,4 +345,5 @@ def ecrire(resultat: dict, racine_sortie: Path, geometrie: dict, critere: dict,
     return chemin_md, chemin_json
 
 
-__all__ = ["Identite", "chemins_de_passe", "ecrire", "en_texte", "prochain_numero", "rendre"]
+__all__ = ["Identite", "chemins_de_passe", "cout_aller_retour_pct", "ecrire", "en_texte",
+           "prochain_numero", "rendre"]

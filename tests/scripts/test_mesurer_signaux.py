@@ -23,7 +23,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from scripts import armement_signaux, mesurer_signaux, rapport_signaux  # noqa: E402
+from scripts import (  # noqa: E402
+    armement_signaux,
+    jeu_de_passe,
+    mesurer_signaux,
+    rapport_signaux,
+)
 from scripts.mesurer_signaux import (  # noqa: E402
     CODE_ABSTENTION,
     CODE_GAGNANT,
@@ -140,16 +145,19 @@ def ajouter_paire(racine: Path, pair: str, debut_ms: int, minutes: int, graine: 
 
 
 def mesure(edges: list[float], pnl_par_jour: dict, n_trades: int,
-           trades_par_paire: dict[str, int], jours_avec_trade: int, ts_max=None) -> dict:
+           trades_par_paire: dict[str, int], jours_avec_trade: int, ts_max=None,
+           n_fin_de_fold: int = 0) -> dict:
     """Une mesure de couple SIMULEE, avec toutes ses cles.
 
-    `agreger` exige la decomposition (`trades_par_paire`, `jours_avec_trade`) au
-    meme titre que les edges : une cle absente doit lever, jamais etre comblee par
-    un zero qui se lirait ensuite comme « ce couple n'a trade qu'une paire ».
+    `agreger` exige la decomposition (`trades_par_paire`, `jours_avec_trade`,
+    `n_fin_de_fold`) au meme titre que les edges : une cle absente doit lever,
+    jamais etre comblee par un zero qui se lirait ensuite comme « ce couple n'a
+    trade qu'une paire » ou « rien n'a ete censure ».
     """
     return {"edges": edges, "pnl_par_jour": pnl_par_jour, "n_trades": n_trades,
             "trades_par_paire": trades_par_paire, "jours_avec_trade": jours_avec_trade,
-            "ts_max": ts_max}
+            "ts_max": ts_max, "n_fin_de_fold": n_fin_de_fold,
+            "censure": n_fin_de_fold / n_trades if n_trades else 0.0}
 
 
 def test_le_pseudo_fold_vit_entierement_dans_le_train():
@@ -384,6 +392,10 @@ CELLULE_REELLE = {
     "signal": "creux_de_marche", "variante": "12h-tp8-1c1",
     "edge_net_par_trade": 0.31103769858419605,
     "mediane_trades_par_fold": 14, "concentration": 0.09061871961445628,
+    # La passe qui a produit cette cellule ne mesurait pas encore la censure : la
+    # colonne est ABSENTE de ce qu'elle a publie, donc `None` — « — » au tableau —
+    # et non un zero qui se lirait comme « aucun trade coupe en fin de fold ».
+    "censure": None,
     "n_trades_total": 219, "n_folds": 15, "jours_avec_trade": 30,
     "trades_par_paire": {}, "par_fold": [],
 }
@@ -398,7 +410,10 @@ PREAMBULE = mesurer_signaux.preambule_de_selection(
 decide pas — le test appelle donc le rendu avec le meme texte que la passe."""
 
 PROVENANCE = {"debut_ms": 0, "fin_ms": 400 * JOUR_MS, "hash_gel": "c184ee9ac8ac792e",
-              "sha_git": "0" * 40, "arbre_propre": True}
+              "exploratoire": False, "sha_git": "0" * 40, "arbre_propre": True}
+"""La provenance telle qu'`ecrire` la construit — `asdict(identite)` plus le code.
+`exploratoire` en fait partie : l'omettre ferait LEVER le rendu, et c'est voulu —
+un tableau dont on ne sait pas s'il arme quelque chose ne doit pas s'ecrire."""
 
 
 def _resultat_nu(lignes: list[dict]) -> dict:
@@ -1001,8 +1016,9 @@ def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch
     l'abstention (1) doit rester discernable du lancement (0)."""
     recu: dict = {}
 
-    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite):
-        recu.update(folds=folds, variantes=variantes, sortie=racine_sortie, identite=identite)
+    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite, declaration):
+        recu.update(folds=folds, variantes=variantes, sortie=racine_sortie,
+                    identite=identite, declaration=declaration)
         return {"lignes": [], "gagnant": recu.get("verdict"), "ts_max_consomme": 0}
 
     monkeypatch.setattr(mesurer_signaux, "charger_grille", lambda _c: _grille_factice())
@@ -1019,6 +1035,9 @@ def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch
     assert recu["folds"] == mesurer_signaux.decouper(0, 400 * JOUR_MS, 12 * HEURE_MS)
     # L'identite du livrable vient de la CLI et de la grille, jamais d'un defaut.
     assert recu["identite"] == Identite(0, 400 * JOUR_MS, "c184ee9ac8ac792e")
+    assert recu["identite"].exploratoire is False
+    # `--grille` : la passe GELEE garde son jeu, son cout et son absence de bandeau.
+    assert recu["declaration"] == mesurer_signaux.DECLARATION_GELEE
 
 
 def test_la_cli_rend_deux_quand_une_garde_tombe(tmp_path, monkeypatch):
@@ -1161,3 +1180,341 @@ def test_le_preambule_compte_les_cellules_REELLEMENT_mesurees(tmp_path):
     executer_la_passe(racine, [fold], VARIANTES[:1], tmp_path / "out", IDENTITE)
     tableau = livrable(tmp_path / "out", "md").read_text()
     assert f"{len(SIGNAUX_PASSE)} cellules mesurees" in tableau
+
+
+# --------------------------------------------------------------------------
+# SP8 — le mode exploratoire : un document versionne, un bandeau, une censure.
+# --------------------------------------------------------------------------
+
+DECLARATION_DU_DEPOT = RACINE / "docs" / "declarations" / \
+    "2026-09-04-passe-exploratoire-longue.json"
+"""LA declaration de la passe n°4, versionnee AVANT la mesure. Le test qui la
+charge la lit avec le lecteur REEL : elle n'est pas un texte decoratif."""
+
+PHRASE_D_ARMEMENT = ("un franchissement n'arme RIEN — il justifie un re-gel, "
+                     "au coût d'un cran d'α")
+"""Le §3 de SP8, verbatim. Le livrable exploratoire la porte, ou il laisserait
+croire qu'un franchissement suffit."""
+
+
+def document_hypothetique(signaux=("creux_de_marche", "sommet_de_marche"), **retouches) -> dict:
+    """Un document exploratoire minimal : 2 signaux, 2 variantes, cout BNB.
+
+    `retouches` sert aux tests de refus — ajouter `hash_gel`, retirer une cle,
+    nommer un signal inconnu : le document reste valide partout ailleurs, donc
+    c'est bien la garde visee qui tombe, et pas une autre."""
+    document = {
+        "titre": "passe de test", "exploratoire": True, "fee_bps": 7.5, "spread_bps": 5.0,
+        "signaux": list(signaux),
+        "variantes": [
+            {"nom": "1h-tp3-1c1", "horizon_ms": HEURE_MS, "tp_pct": 3.0, "sl_pct": 3.0},
+            {"nom": "4h-tp8-2c1", "horizon_ms": 4 * HEURE_MS, "tp_pct": 8.0, "sl_pct": 4.0},
+        ],
+    }
+    document.update(retouches)
+    return document
+
+
+def ecrire_document(tmp_path, document: dict) -> Path:
+    chemin = tmp_path / "hypothetique.json"
+    chemin.write_text(json.dumps(document))
+    return chemin
+
+
+def trades_archives(archive: Path) -> list[dict]:
+    """Toutes les lignes de ledger des couples ARCHIVES avant suppression.
+
+    La passe supprime le repertoire de chaque couple des ses metriques extraites :
+    sans archivage, le cout reellement facture ne serait plus lisible nulle part."""
+    lignes = []
+    for base in sorted(Path(archive).iterdir()):
+        conn = sqlite3.connect(base / "ledger.sqlite")
+        conn.row_factory = sqlite3.Row
+        lignes += [dict(r) for r in conn.execute("SELECT * FROM trades")]
+        conn.close()
+    return lignes
+
+
+def test_le_lecteur_hypothetique_refuse_un_document_avec_hash_gel(tmp_path):
+    """Le premier verrou, et le plus important : une grille GELEE n'entre pas ici.
+
+    `charger_grille` verifie les deux empreintes du document et l'oppose au
+    registre ; ce lecteur-la ne verifie aucun gel, parce qu'il n'arme rien. Si
+    un document portant `hash_gel` pouvait passer par le mode hypothetique, la
+    grille officielle serait mesurable sans sa verification, sous un bandeau qui
+    dit n'engager a rien — deux chemins vers la meme grille, un seul verifie.
+    """
+    chemin = ecrire_document(tmp_path, document_hypothetique(hash_gel="c184ee9ac8ac792e"))
+    with pytest.raises(ValueError, match="charger_grille"):
+        jeu_de_passe.charger_hypothetique(chemin)
+
+
+def test_le_lecteur_hypothetique_exige_le_statut_exploratoire_ecrit(tmp_path):
+    """Le second verrou : `"exploratoire": true` s'ECRIT. Un document muet sur
+    son statut serait exploratoire par defaut — et c'est le defaut qui arme."""
+    sans = document_hypothetique()
+    del sans["exploratoire"]
+    with pytest.raises(ValueError, match="exploratoire"):
+        jeu_de_passe.charger_hypothetique(ecrire_document(tmp_path, sans))
+    faux = ecrire_document(tmp_path, document_hypothetique(exploratoire=False))
+    with pytest.raises(ValueError, match="exploratoire"):
+        jeu_de_passe.charger_hypothetique(faux)
+
+
+def test_un_signal_hors_NOMS_SIGNAUX_dans_le_document_leve(tmp_path):
+    """Le jeu du document est BORNE aux noms armables. Un nom inconnu leverait
+    de toute facon a la fabrique — mais apres le decoupage des folds, l'ouverture
+    des bases et le premier couple mesure : la garde doit tomber a la lecture."""
+    chemin = ecrire_document(
+        tmp_path, document_hypothetique(signaux=["creux_de_marche", "creux_de_lune"]))
+    with pytest.raises(ValueError, match="creux_de_lune"):
+        jeu_de_passe.charger_hypothetique(chemin)
+
+
+def test_une_cle_absente_du_document_leve(tmp_path):
+    """Donnee absente = lever. Un `fee_bps` manquant ferait mesurer au cout de
+    repli du module, pendant que le tableau annoncerait la declaration."""
+    for cle in ("fee_bps", "spread_bps", "signaux", "variantes"):
+        ampute = document_hypothetique()
+        del ampute[cle]
+        with pytest.raises(ValueError, match=cle):
+            jeu_de_passe.charger_hypothetique(ecrire_document(tmp_path, ampute))
+
+
+def test_une_variante_impossible_du_document_leve_avant_toute_mesure(tmp_path):
+    """Chaque variante est CONSTRUITE au chargement : `Barrieres` et `Variante`
+    opposent leurs propres gardes la ou l'echec coute une seconde, pas une passe."""
+    chemin = ecrire_document(tmp_path, document_hypothetique(variantes=[
+        {"nom": "1h-tp1-1c1", "horizon_ms": HEURE_MS, "tp_pct": 1.0, "sl_pct": 1.0}]))
+    with pytest.raises(ValueError, match="tp_pct"):
+        jeu_de_passe.charger_hypothetique(chemin)
+
+
+def test_le_mode_hypothetique_mesure_les_signaux_du_document(tmp_path, monkeypatch):
+    """Bout-en-bout exploratoire : le jeu, le cout et le nom viennent du document.
+
+    Quatre choses en une, parce qu'elles se tiennent : les cellules du tableau
+    sont EXACTEMENT celles declarees ; le ledger a facture le cout declare (7,5
+    bps de frais, 5,0 de spread) et non le forfait du module ; le livrable porte
+    le bandeau et la phrase qui disent qu'il n'arme rien ; et son NOM porte
+    `exploratoire`, sans quoi il se rangerait a cote des tableaux qui, eux,
+    decident.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    document = document_hypothetique()
+    declaration = jeu_de_passe.declaration_de(document)
+    variantes = jeu_de_passe.variantes_declarees(document)
+    identite = Identite(0, 400 * JOUR_MS, jeu_de_passe.empreinte_declaration(document),
+                        exploratoire=True)
+    monkeypatch.setattr(mesurer_signaux, "shutil", _BasesArchivees(tmp_path / "archive"))
+    resultat = executer_la_passe(racine, [fold], variantes, tmp_path / "out", identite,
+                                 declaration)
+
+    assert {(x["signal"], x["variante"]) for x in resultat["lignes"]} == {
+        (signal, v.nom) for signal in document["signaux"] for v in variantes}
+
+    lignes = trades_archives(tmp_path / "archive")
+    assert lignes, "sans un seul trade, le cout facture porterait sur du vide"
+    assert {ligne["fee_bps"] for ligne in lignes} == {7.5}
+    assert {ligne["spread_bps"] for ligne in lignes} == {5.0}
+
+    chemin_md = livrable(tmp_path / "out", "md")
+    assert "exploratoire" in chemin_md.name
+    tableau = chemin_md.read_text()
+    assert "EXPLORATOIRE" in tableau
+    assert PHRASE_D_ARMEMENT in tableau
+    # Le cout imprime est CALCULE du cout facture : 2 x 7,5 + 5,0 = 20 bps.
+    assert "Cout aller-retour = 0.2 %" in tableau
+    donnees = json.loads(livrable(tmp_path / "out", "json").read_text())
+    assert donnees["geometrie"]["fee_bps"] == 7.5
+    assert donnees["geometrie"]["spread_bps"] == 5.0
+    assert donnees["exploratoire"] is True
+
+
+def test_le_livrable_gele_ne_porte_ni_bandeau_ni_marque_exploratoire(tmp_path):
+    """Le miroir du precedent : sans document hypothetique, RIEN ne change. Un
+    bandeau qui apparaitrait sur le tableau de la passe gelee lui ferait dire
+    qu'elle n'arme rien, alors qu'elle designe le signal de la campagne 1."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    chemin_md = livrable(tmp_path / "out", "md")
+    assert "exploratoire" not in chemin_md.name
+    tableau = chemin_md.read_text()
+    assert "EXPLORATOIRE" not in tableau and PHRASE_D_ARMEMENT not in tableau
+    assert "Cout aller-retour = 0.27 %" in tableau
+    assert json.loads(livrable(tmp_path / "out", "json").read_text())["exploratoire"] is False
+
+
+def test_la_colonne_de_censure_est_exacte(tmp_path):
+    """Cas construit : l'horizon (30 j) excede la fenetre de jeu (5 j), donc
+    AUCUNE position ne peut sortir autrement qu'a la cloture du fold.
+
+    A 7 j dans une fenetre de 29 j, la censure structurelle vaut ~un quart des
+    entrees : elle ne se contourne pas, elle S'AFFICHE. Le chiffre est recompte
+    ICI depuis le ledger, en SQL, sans passer par le code mesure — sinon le test
+    ne verifierait que l'accord d'une fonction avec elle-meme.
+    """
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    pseudo = pseudo_fold(fold)
+    univers, _ecartees = mesurer_signaux._univers_par_fold(racine, [fold])
+    longue = Variante("30j-tp99-1c1", 30 * JOUR_MS, Barrieres(99.0, 99.0), SPREAD_BPS_PASSE)
+    bases = tmp_path / "bases" / "censure"
+    fabrique = armement_signaux.fabrique_du_fold(
+        racine, pseudo, univers[pseudo.index], "faible_5",
+        mesurer_signaux.FENETRE_RECORD_PASSE_JOURS, frozenset({longue.horizon_ms}),
+        mesurer_signaux.K_MAX_PASSE)
+    resultats = mesurer_signaux.campagne.executer(
+        racine, [pseudo], [longue], fabrique, bases, k_max=mesurer_signaux.K_MAX_PASSE,
+        univers_par_fold={pseudo.index: univers[pseudo.index]}, prefixe_run="censure-")
+    mesure_du_couple = mesurer_signaux.mesurer_couple(
+        bases, "censure-", pseudo, longue, resultats[longue.nom][pseudo.index])
+
+    conn = sqlite3.connect(bases / "ledger.sqlite")
+    total, censures = conn.execute(
+        "SELECT COUNT(*), SUM(exit_reason = 'fin_de_fold') FROM trades").fetchone()
+    conn.close()
+    assert total == mesure_du_couple["n_trades"] > 0
+    assert censures == mesure_du_couple["n_fin_de_fold"]
+    assert mesure_du_couple["censure"] == censures / total == 1.0
+
+
+def test_la_censure_agregee_se_compte_en_TRADES_et_pas_en_moyenne_de_parts(tmp_path):
+    """Deux folds inegaux : la part censuree de la CELLULE est le rapport des
+    comptes, jamais la moyenne des deux parts — qui donnerait le meme poids a un
+    fold de 1 trade qu'a un fold de 100. Une cellule sans trade n'a pas de part :
+    `None`, comme son edge, et le tableau l'imprime « — »."""
+    lignes = agreger({
+        ("s", "v", 0): mesure([1.0], {0: 0.02}, 1, {"P00/USDT": 1}, 1, n_fin_de_fold=1),
+        ("s", "v", 1): mesure([1.0] * 3, {1: 0.04}, 3, {"P01/USDT": 3}, 1, n_fin_de_fold=1),
+        ("muet", "v", 0): mesure([], {}, 0, {}, 0),
+    })
+    active = next(x for x in lignes if x["signal"] == "s")
+    assert active["censure"] == 2 / 4          # et non (1/1 + 1/3) / 2
+    assert next(x for x in lignes if x["signal"] == "muet")["censure"] is None
+
+
+def test_la_censure_est_une_colonne_du_tableau_et_du_json(tmp_path):
+    """Elle S'AFFICHE : une censure structurelle qu'il faudrait deviner ne serait
+    pas une mesure. La colonne est rendue sans arrondi, comme les autres."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    resultat = executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE)
+    tableau = livrable(tmp_path / "out", "md").read_text()
+    assert "| Censure fin_de_fold |" in tableau
+    for ligne in resultat["lignes"]:
+        assert f"| {rapport_signaux.en_texte(ligne['censure'])} |" in tableau
+        if ligne["n_trades_total"] == 0:
+            assert ligne["censure"] is None
+        else:
+            assert 0.0 <= ligne["censure"] <= 1.0
+    donnees = json.loads(livrable(tmp_path / "out", "json").read_text())
+    assert donnees["lignes"] == resultat["lignes"]
+    # La decomposition la porte AUSSI par fold : « d'ou vient la censure » se
+    # relit sans re-executer la passe.
+    assert all("n_fin_de_fold" in f for x in donnees["lignes"] for f in x["par_fold"])
+
+
+def test_la_declaration_du_depot_est_valide_et_epinglee():
+    """LA declaration de la passe n°4, lue par le lecteur REEL, valeurs verbatim.
+
+    C'est l'engagement ex ante : elle est versionnee dans git AVANT la mesure, et
+    c'est ce qui distingue une passe exploratoire d'un balayage. Une retouche du
+    FICHIER — 7,5 -> 10,0, une variante ajoutee, un signal de plus — fait echouer
+    ce test : le tableau reel serait alors produit sous une declaration que
+    personne n'a prise.
+    """
+    document = jeu_de_passe.charger_hypothetique(DECLARATION_DU_DEPOT)
+    assert document["exploratoire"] is True
+    assert document["fee_bps"] == 7.5 and document["spread_bps"] == 5.0
+    # Engagement BNB du §2 : 2 x 7,5 + 5,0 = 20 bps = 0,20 % l'aller-retour.
+    assert 2 * document["fee_bps"] + document["spread_bps"] == 20.0
+    assert document["signaux"] == ["creux_de_marche", "creux_40", "sommet_de_marche"]
+    assert [(v["nom"], v["horizon_ms"], v["tp_pct"], v["sl_pct"])
+            for v in document["variantes"]] == [
+        ("1j-tp8-1c1", 86_400_000, 8.0, 8.0), ("1j-tp25-1c1", 86_400_000, 25.0, 25.0),
+        ("3j-tp8-1c1", 259_200_000, 8.0, 8.0), ("3j-tp25-1c1", 259_200_000, 25.0, 25.0),
+        ("7j-tp8-1c1", 604_800_000, 8.0, 8.0), ("7j-tp25-1c1", 604_800_000, 25.0, 25.0)]
+    # Les horizons sont bien {1, 3, 7} jours, et les six barrieres 1:1.
+    variantes = jeu_de_passe.variantes_declarees(document)
+    assert {v.horizon_ms for v in variantes} == {JOUR_MS, 3 * JOUR_MS, 7 * JOUR_MS}
+    assert all(v.barrieres.tp_pct == v.barrieres.sl_pct for v in variantes)
+    assert {v.spread_bps for v in variantes} == {5.0}
+    # 3 signaux x 6 variantes = 18 cellules, dont le controle `sommet_de_marche`.
+    assert len(document["signaux"]) * len(variantes) == 18
+    assert "sommet_de_marche" in document["signaux"], "le controle n'est pas optionnel"
+
+
+def test_la_geometrie_declaree_est_celle_de_la_passe_gelee():
+    """`geometrie_de` ne recalcule rien : sur la declaration gelee, elle rend
+    EXACTEMENT `GEOMETRIE`. Le mode exploratoire ne change que le cout — la
+    fenetre de seuils, la purge, le record et la capacite restent ceux des trois
+    passes precedentes, sinon les tableaux ne seraient plus comparables."""
+    assert mesurer_signaux.geometrie_de(mesurer_signaux.DECLARATION_GELEE) \
+        == mesurer_signaux.GEOMETRIE
+    exploratoire = jeu_de_passe.declaration_de(document_hypothetique())
+    geometrie = mesurer_signaux.geometrie_de(exploratoire)
+    assert geometrie["fee_bps"] == 7.5 and geometrie["spread_bps"] == 5.0
+    assert {c: geometrie[c] for c in ("seuils_jours", "purge_jours", "fenetre_record_jours",
+                                      "k_max")} == {
+        c: mesurer_signaux.GEOMETRIE[c] for c in ("seuils_jours", "purge_jours",
+                                                  "fenetre_record_jours", "k_max")}
+
+
+def test_la_cli_refuse_les_deux_grilles_a_la_fois(tmp_path):
+    """Une passe mesure UNE declaration. Les deux drapeaux ensemble, ce sont deux
+    jeux, deux couts et deux identites de livrable : argparse refuse avant que
+    quoi que ce soit ne soit lu."""
+    argv = ["--klines", str(tmp_path / "klines"), "--sortie", str(tmp_path / "out"),
+            "--grille", str(tmp_path / "g.json"),
+            "--grille-hypothetique", str(tmp_path / "h.json"),
+            "--debut-ms", "0", "--fin-ms", str(400 * JOUR_MS)]
+    with pytest.raises(SystemExit):
+        mesurer_signaux.main(argv)
+
+
+def test_la_cli_hypothetique_sert_la_declaration_du_document(tmp_path, monkeypatch):
+    """Le cablage de bout en bout : `--grille-hypothetique` charge le document,
+    en tire le jeu, le cout, les variantes et l'identite du livrable — et le
+    bandeau vient du CODE, jamais du document, qui pourrait choisir de ne pas
+    s'annoncer."""
+    recu: dict = {}
+
+    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite, declaration):
+        recu.update(variantes=variantes, identite=identite, declaration=declaration)
+        return {"lignes": [], "gagnant": None, "ts_max_consomme": 0}
+
+    monkeypatch.setattr(mesurer_signaux, "executer_la_passe", fausse_passe)
+    document = document_hypothetique()
+    chemin = ecrire_document(tmp_path, document)
+    argv = ["--klines", str(tmp_path / "klines"), "--sortie", str(tmp_path / "out"),
+            "--grille-hypothetique", str(chemin),
+            "--debut-ms", "0", "--fin-ms", str(400 * JOUR_MS)]
+    assert mesurer_signaux.main(argv) == CODE_ABSTENTION
+    assert recu["declaration"].signaux == ("creux_de_marche", "sommet_de_marche")
+    assert recu["declaration"].fee_bps == 7.5 and recu["declaration"].spread_bps == 5.0
+    assert recu["declaration"].bandeau == jeu_de_passe.BANDEAU_EXPLORATOIRE
+    assert [v.nom for v in recu["variantes"]] == ["1h-tp3-1c1", "4h-tp8-2c1"]
+    assert recu["identite"] == Identite(
+        0, 400 * JOUR_MS, jeu_de_passe.empreinte_declaration(document), exploratoire=True)
+
+
+def test_un_document_hypothetique_absent_est_une_garde_pas_une_abstention(tmp_path):
+    """Le fichier absent sort en 2, comme la grille gelee absente : un appelant
+    automatise ne doit pas lire « aucun signal ne passe le critere »."""
+    argv = ["--klines", str(tmp_path / "klines"), "--sortie", str(tmp_path / "out"),
+            "--grille-hypothetique", str(tmp_path / "absent.json"),
+            "--debut-ms", "0", "--fin-ms", str(400 * JOUR_MS)]
+    assert mesurer_signaux.main(argv) == CODE_GARDE
+
+
+def test_deux_declarations_differentes_ne_partagent_pas_un_nom_de_livrable(tmp_path):
+    """L'empreinte du document NOMME le tableau : deux declarations differentes
+    rendent deux fichiers, et une declaration retouchee ne peut plus se faire
+    passer pour celle qui a produit le tableau deja ecrit."""
+    document = document_hypothetique()
+    autre = document_hypothetique(fee_bps=10.0)
+    assert jeu_de_passe.empreinte_declaration(document) != \
+        jeu_de_passe.empreinte_declaration(autre)
+    identite = Identite(0, 1, jeu_de_passe.empreinte_declaration(document), exploratoire=True)
+    gelee = Identite(0, 1, jeu_de_passe.empreinte_declaration(document))
+    assert identite.base_du_nom() != gelee.base_du_nom()
+    assert "exploratoire" in identite.base_du_nom()

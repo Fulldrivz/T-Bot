@@ -25,6 +25,7 @@ from tbot.core.ledger import Ledger  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante, run_id_de  # noqa: E402
 from tbot.validation.folds import Fold  # noqa: E402
+from tbot.validation.pas_de_campagne import MOTIF_FIN_DE_FOLD  # noqa: E402
 from tbot.validation.verdict import ResultatFold  # noqa: E402
 
 TOLERANCE_CROISEMENT = 1e-9
@@ -62,11 +63,16 @@ def par_fold(couples: list[tuple[int, dict]]) -> list[dict]:
     et « la mediane vient-elle de quels folds » se relisent sans re-executer la
     passe. Publier les 219 a 10 995 edges bruts de chaque cellule ne repondrait a
     rien de plus et rendrait l'artefact illisible.
+
+    `n_fin_de_fold` y figure au meme titre : la censure d'une cellule est un
+    RAPPORT DE COMPTES, et sans son numerateur par fold on ne saurait pas si elle
+    vient d'un fold entier coupe ou d'une queue repartie partout.
     """
     return [{"fold": index,
              "n_trades": m["n_trades"],
              "edge_net_par_trade": sum(m["edges"]) / len(m["edges"]) if m["edges"] else None,
              "jours_avec_trade": m["jours_avec_trade"],
+             "n_fin_de_fold": m["n_fin_de_fold"],
              "trades_par_paire": m["trades_par_paire"]}
             for index, m in sorted(couples, key=lambda x: x[0])]
 
@@ -98,7 +104,7 @@ def _croiser(mesure: dict, moteur: ResultatFold, run_id: str) -> None:
 
 
 def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Variante,
-                   moteur: ResultatFold) -> dict:
+                   moteur: ResultatFold, fee_bps: float = FEE_BPS_DEFAUT) -> dict:
     """Ce qu'un couple (signal, variante, fold) a produit, lu du LEDGER seul.
 
     Aucun PnL n'est recalcule ici : `courbe_strategie` est la meme lecture que celle
@@ -111,14 +117,24 @@ def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Var
     comptes. Elles viennent de ce que la lecture avait deja en main — le ledger
     porte la paire de chaque ligne, `courbe_strategie` range ses edges au jour.
 
+    `censure` est la part des trades fermes par la CLOTURE du fold et non par une
+    barriere — au sens de l'analyse de survie. Elle est lue des MEMES lignes que
+    `ts_max`, sans un seul recalcul, et elle croit avec l'horizon : a 7 jours dans
+    une fenetre de jeu de 29, un quart des entrees en releve. Un couple sans trade
+    n'a rien censure (0.0) ; c'est l'AGREGAT d'une cellule muette qui vaut `None`,
+    parce qu'une part de rien ne se compare a rien.
+
     `moteur` est le `ResultatFold` que `campagne.executer` vient de rendre pour ce
     couple : il est CROISE avec la lecture du ledger avant tout retour. Voir
     `_croiser` pour le mode d'echec que ce croisement ferme.
+
+    `fee_bps` est le taux sous lequel le ledger a ete ECRIT — la lecture le rend a
+    `courbe_strategie`, qui refuse un ledger facture a un autre taux.
     """
     chemin_ledger = Path(racine_bases) / "ledger.sqlite"
     run_id = run_id_de(pseudo.index, variante, prefixe)
-    rejeu = courbe_strategie(chemin_ledger, run_id, pseudo)
-    ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT)
+    rejeu = courbe_strategie(chemin_ledger, run_id, pseudo, fee_bps)
+    ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, fee_bps)
     try:
         lignes = ledger.raw_rows()
     finally:
@@ -129,6 +145,7 @@ def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Var
     for jour in sorted(equity):
         pnl_par_jour[jour] = equity[jour] - precedent
         precedent = equity[jour]
+    censures = sum(1 for ligne in lignes if ligne["exit_reason"] == MOTIF_FIN_DE_FOLD)
     mesure = {
         "edges": [e for jour in sorted(rejeu.edges_par_jour) for e in rejeu.edges_par_jour[jour]],
         "pnl_par_jour": pnl_par_jour,
@@ -137,6 +154,8 @@ def mesurer_couple(racine_bases: Path, prefixe: str, pseudo: Fold, variante: Var
         "ts_max": max((int(ligne["exit_ts_ms"]) for ligne in lignes), default=None),
         "trades_par_paire": trades_par_paire(lignes),
         "jours_avec_trade": sum(1 for jour in rejeu.edges_par_jour if rejeu.edges_par_jour[jour]),
+        "n_fin_de_fold": censures,
+        "censure": censures / rejeu.n_trades if rejeu.n_trades else 0.0,
     }
     _croiser(mesure, moteur, run_id)
     return mesure

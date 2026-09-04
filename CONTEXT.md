@@ -1,7 +1,7 @@
 # CONTEXT.md — état du projet T-Bot
 
 > Document de reprise. Donné à une session fraîche, il doit suffire à reprendre le travail
-> exactement où il en est. Dernière mise à jour : 2026-09-03, master à `cbce0b3` (SP6 mergé).
+> exactement où il en est. Dernière mise à jour : 2026-09-04, master à `c702bbd` (SP7 mergé).
 > Complément : le journal intégral des décisions est dans `docs/decisions/`.
 
 ## 1. Le projet en trois phrases
@@ -122,6 +122,21 @@ fonctionnement ne satisfait edge ≥ 0,5 ET médiane ≥ 30. **Attendre des donn
 pas un zéro et ne change pas la fréquence intrinsèque : cette famille est ÉPUISÉE.**
 Acquis méthodologiques : fenêtre d'estimation des seuils = 60 derniers jours du train
 partout (mesurable = déployable) ; livrables versionnés `signaux_candidats_<fenetre>_<hash>_pNN`.
+
+## 4quinquies. SP7 — la sélection transversale (mergé le 2026-09-04, 688 tests) : le mur
+
+Six signaux transversaux (faible/fort × fenêtres 5/10/20 j, B = k_max transmis, miroirs
+par construction, allocation par le mérite PROUVÉE : 357/357 trades sur paires élues).
+**ABSTENTION n°3 — les 30 cellules NÉGATIVES** (faible −0,26 à −0,39 ; fort −0,13 à
+−0,26). Motif profond : les cellules haute fréquence convergent vers ≈ −0,25/−0,28 % =
+LE PLANCHER DE COÛT — l'edge brut transversal est ≈ zéro, le signal ne porte pas
+d'information à ces horizons. **Bilan des trois passes : à 0,27 % l'aller-retour,
+long-only spot, horizons 1 h-12 h, ce marché ne laisse rien aux règles simples.**
+Le timing d'indice (SP4/6) avait une cellule positive-mais-illisible ; la sélection
+n'a même pas ça. α toujours intact (registre 1 ligne, 0,0125 disponible).
+Acquis : ClassementTransversal borné, SIGNAUX_PASSE = jeu de la passe courante.
+Dette notée : lancer_campagne.py à 399/400 et poste_visuel.py à 398/400 lignes —
+la prochaine branche qui les touche DOIT extraire d'abord.
 
 ## 5bis. La décision du propriétaire (2026-09-03) et la suite
 

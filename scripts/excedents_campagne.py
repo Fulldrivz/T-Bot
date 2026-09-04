@@ -203,19 +203,41 @@ class Rejeu:
     et le jour est le bloc indivisible du S7.3."""
 
 
-def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> Rejeu:
+def _refuser_un_autre_cout(lignes: list[dict], fee_bps: float, run_id: str) -> None:
+    """Le taux relu doit etre celui ECRIT. Divergence => on s'arrete.
+
+    Un run ne porte qu'un modele de cout (P7, `Ledger._refuser_si_config_a_change`),
+    mais rien n'obligeait la LECTURE a annoncer le meme. Relire a 10,0 des trades
+    factures a 7,5, c'est prendre le cote strategie d'une comparaison dont l'autre
+    cote paie autre chose : les deux cotes paient le meme cout, ou la comparaison
+    ment. Le seul symptome aurait ete un excedent faux.
+    """
+    ecrits = {float(ligne["fee_bps"]) for ligne in lignes}
+    if ecrits - {fee_bps}:
+        raise ValueError(
+            f"ledger de {run_id!r} ecrit a fee_bps={sorted(ecrits)} et relu a {fee_bps} : "
+            "la strategie serait comparee a des baselines qui ne paient pas le meme cout")
+
+
+def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold,
+                     fee_bps: float = FEE_BPS_DEFAUT) -> Rejeu:
     """Equity journaliere de la strategie, ses trades, ses paires, ses edges.
 
     Batie sur les trades FERMES, attribues a leur jour de sortie : une position
     encore ouverte ne se valorise pas au prix d'une autre minute. La cloture de
     fold les ferme toutes, donc le dernier point porte le resultat complet.
     Rendue en multiple du capital de depart, comme les quatre baselines.
+
+    `fee_bps` est le taux sous lequel le ledger a ete ECRIT : il est oppose aux
+    lignes relues (voir `_refuser_un_autre_cout`), et c'est ce qui empeche le
+    cote strategie d'une comparaison de payer autre chose que ses baselines.
     """
-    ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, FEE_BPS_DEFAUT)
+    ledger = Ledger(chemin_ledger, run_id, campagne.CAPITAL_BASE, fee_bps)
     try:
         lignes = ledger.raw_rows()      # la seule lecture : rien ne suit sur la connexion
     finally:
         ledger.close()
+    _refuser_un_autre_cout(lignes, fee_bps, run_id)
     jours = list(range(fold.test_debut_ms, fold.test_fin_ms, JOUR_MS))
     pnl_par_jour = dict.fromkeys(jours, 0.0)
     edges: dict[int, list[float]] = {j: [] for j in jours}
@@ -244,9 +266,16 @@ def courbe_strategie(chemin_ledger: Path, run_id: str, fold: Fold) -> Rejeu:
 
 
 def excedents_du_fold(
-    courbe, prix: dict, minutes: dict, fold: Fold, variante, n_trades: int, graine: int
+    courbe, prix: dict, minutes: dict, fold: Fold, variante, n_trades: int, graine: int,
+    fee_bps: float = FEE_BPS_DEFAUT,
 ) -> dict[str, dict[int, float]]:
     """Les quatre baselines du fold, et l'excedent journalier contre chacune.
+
+    `fee_bps` est le MEME taux que celui facture au moteur : les deux cotes de
+    toute comparaison paient le meme cout, ou la comparaison ment. Un forfait
+    fige ici pendant que le moteur baisse (engagement BNB de SP8 : 7,5 bps par
+    cote) offrirait la difference a la strategie, jambe par jambe. `cash` ne le
+    recoit pas : elle ne trade rien, donc elle ne paie rien.
 
     UN FOLD SANS TRADE EST UN RESULTAT. Une variante inactive sur un fold est une
     condition de marche parfaitement ordinaire — filtre selectif, horizon long sature
@@ -264,13 +293,14 @@ def excedents_du_fold(
         )
     return {c.nom: baselines.excedent(courbe, c) for c in [
         baselines.cash(fold),
-        baselines.buy_and_hold(prix, fold, FEE_BPS_DEFAUT, variante.spread_bps),
-        baselines.buy_and_hold_btc(prix[PAIRE_BTC], fold, FEE_BPS_DEFAUT, variante.spread_bps),
-        _singe_du_fold(minutes, fold, variante, n_trades, graine),
+        baselines.buy_and_hold(prix, fold, fee_bps, variante.spread_bps),
+        baselines.buy_and_hold_btc(prix[PAIRE_BTC], fold, fee_bps, variante.spread_bps),
+        _singe_du_fold(minutes, fold, variante, n_trades, graine, fee_bps),
     ]}
 
 
-def _singe_du_fold(minutes: dict, fold: Fold, variante, n_trades: int, graine: int):
+def _singe_du_fold(minutes: dict, fold: Fold, variante, n_trades: int, graine: int,
+                   fee_bps: float):
     """La baseline aleatoire du fold — ou le cash quand la strategie n'a rien fait.
 
     `long_aleatoire` se compare A NOMBRE D'OPERATIONS EGAL : son `n_trades` vient de la
@@ -285,15 +315,20 @@ def _singe_du_fold(minutes: dict, fold: Fold, variante, n_trades: int, graine: i
     """
     if n_trades > 0:
         return baselines.long_aleatoire(minutes, fold, variante.barrieres, variante.horizon_ms,
-                                        n_trades, FEE_BPS_DEFAUT, variante.spread_bps, graine)
+                                        n_trades, fee_bps, variante.spread_bps, graine)
     print(f"      fold {fold.index} : {variante.nom!r} n'a ouvert aucun trade — la baseline "
           "aleatoire vaut le cash (0 operation contre 0 operation)")
     return baselines.Courbe("long_aleatoire", baselines.cash(fold).equity_par_jour)
 
 
 def excedents_de_variante(marches, racine_bases, folds, variante, resultats, graine,
-                          prefixe_run=""):
+                          prefixe_run="", fee_bps=FEE_BPS_DEFAUT):
     """Excedents journaliers, rendement S6.3, et edges par trade, sur tous les folds.
+
+    `fee_bps` descend d'un seul point aux DEUX cotes de la barre : la lecture du
+    ledger de la strategie (qui refuse un ledger ecrit a un autre taux) et les
+    trois baselines qui paient. C'est le seul endroit ou l'egalite des couts est
+    garantie par construction plutot que par relecture.
 
     Le rendement rendu est celui sur NOTIONNEL deploye, moyenne des folds :
     rapporte au capital de depart, il vaudrait 56x le chiffre qui autorise
@@ -309,7 +344,7 @@ def excedents_de_variante(marches, racine_bases, folds, variante, resultats, gra
         univers, prix, minutes = marches[fold.index]
         rejeu = courbe_strategie(
             Path(racine_bases) / "ledger.sqlite",
-            campagne.run_id_de(fold.index, variante, prefixe_run), fold
+            campagne.run_id_de(fold.index, variante, prefixe_run), fold, fee_bps
         )
         hors_univers = sorted(rejeu.paires - set(univers))
         if hors_univers:
@@ -319,7 +354,7 @@ def excedents_de_variante(marches, racine_bases, folds, variante, resultats, gra
                 "fold, servi aux deux cotes de la barre (S4/S5.6), ou aucun verdict"
             )
         for nom, d in excedents_du_fold(rejeu.courbe, prix, minutes, fold, variante,
-                                        rejeu.n_trades, graine + fold.index).items():
+                                        rejeu.n_trades, graine + fold.index, fee_bps).items():
             excedents[nom].update(d)
         edges.update(rejeu.edges_par_jour)
     rendement = sum(r.rendement_sur_notionnel for r in resultats.values()) / len(resultats)

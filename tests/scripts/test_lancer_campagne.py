@@ -16,6 +16,7 @@ import pytest
 
 from scripts import lancer_campagne
 from scripts.excedents_campagne import (
+    courbe_strategie,
     excedents_de_variante,
     excedents_du_fold,
     series_journalieres,
@@ -46,6 +47,7 @@ from tbot.core.types import Candle
 from tbot.data.klines import KlineStore
 from tbot.engine.barrieres import Barrieres
 from tbot.engine.replay import Intent
+from tbot.validation import baselines as baselines_module
 from tbot.validation import campagne as campagne_mod
 from tbot.validation.baselines import Courbe
 from tbot.validation.bootstrap import PuissanceInsuffisante
@@ -1103,3 +1105,91 @@ def test_le_rapport_d_une_campagne_n_ecrase_pas_celui_de_la_precedente(tmp_path)
     rapports = sorted(chemin.name for chemin in sortie.glob("*.md"))
     assert rapports == [f"campagne_{grille['hash_gel']}_c01.md",
                         f"campagne_{grille['hash_gel']}_c02.md"]
+
+
+def _cotes_du_fold(tmp_path):
+    """Le decor commun des tests de cout : un marche, un fold, une courbe plate.
+
+    La courbe de strategie est CONSTANTE : tout ecart mesure ensuite entre deux
+    excedents vient donc des baselines seules, jamais du cote strategie."""
+    racine = preparer_marche(tmp_path, paires=3, n_jours=220)
+    fold = folds_de_test(1)[0]
+    _, prix, minutes = univers_commun(racine, fold)
+    courbe = Courbe("strategie", dict.fromkeys(sorted(prix["BTC/USDT"]), 1.0))
+    return racine, fold, prix, minutes, courbe
+
+
+def test_fee_bps_traverse_les_baselines_du_meme_montant(tmp_path, monkeypatch):
+    """Les DEUX cotes de la barre paient le meme cout, ou la comparaison ment.
+
+    Le moteur facture desormais le taux qu'on lui donne (SP8, engagement BNB a
+    7,5 bps/cote). Si les baselines restaient a 10,0 pendant que la strategie
+    paie 7,5, l'excedent porterait 2,5 bps par jambe offerts a la strategie —
+    un edge fabrique par le cablage, exactement le defaut que le S7.1 interdit
+    en exigeant « le meme moteur » des deux cotes.
+
+    Les trois baselines QUI PAIENT sont espionnees a la valeur exacte ; `cash`
+    n'est pas dans la liste parce qu'elle ne paie rien : le verifier reviendrait
+    a exiger un cout d'une ligne qui ne trade pas.
+    """
+    _racine, fold, prix, minutes, courbe = _cotes_du_fold(tmp_path)
+    variante = campagne_mod.Variante("v", 12 * 3600_000, BARRIERES, 5.0)
+    recus: dict[str, list[float]] = {}
+
+    def espion(nom: str, vrai, position: int):
+        def enveloppe(*args, **kwargs):
+            recus.setdefault(nom, []).append(args[position])
+            return vrai(*args, **kwargs)
+        return enveloppe
+
+    for nom, position in (("buy_and_hold", 2), ("buy_and_hold_btc", 2), ("long_aleatoire", 5)):
+        monkeypatch.setattr(baselines_module, nom,
+                            espion(nom, getattr(baselines_module, nom), position))
+
+    excedents_du_fold(courbe, prix, minutes, fold, variante, 5, graine=0, fee_bps=7.5)
+    # `buy_and_hold` est vue DEUX fois : `buy_and_hold_btc` la rappelle sur la
+    # seule ancre. Les deux passages doivent porter le meme taux, comme les autres.
+    assert recus == {"buy_and_hold": [7.5, 7.5], "buy_and_hold_btc": [7.5],
+                     "long_aleatoire": [7.5]}
+
+
+def test_le_cout_des_baselines_change_reellement_avec_le_fee_bps(tmp_path):
+    """L'espion dit ou le nombre va ; ceci dit qu'il COMPTE.
+
+    Le meme fold, la meme graine, la meme courbe de strategie : seul le taux
+    change. Les trois baselines qui paient DOIVENT rendre d'autres excedents, et
+    `cash` — qui ne trade pas — doit rendre exactement les memes. Un parametre
+    qui traverse sans rien changer serait un cablage decoratif.
+    """
+    _racine, fold, prix, minutes, courbe = _cotes_du_fold(tmp_path)
+    variante = campagne_mod.Variante("v", 12 * 3600_000, BARRIERES, 5.0)
+    bnb = excedents_du_fold(courbe, prix, minutes, fold, variante, 5, graine=0, fee_bps=7.5)
+    vip0 = excedents_du_fold(courbe, prix, minutes, fold, variante, 5, graine=0,
+                             fee_bps=FEE_BPS_DEFAUT)
+    assert bnb["cash"] == vip0["cash"]
+    for nom in ("buy_and_hold", "buy_and_hold_btc", "long_aleatoire"):
+        assert bnb[nom] != vip0[nom], f"{nom} ne paie pas le cout qu'on lui donne"
+    # Le defaut est intact : ne rien passer, c'est payer VIP0.
+    assert excedents_du_fold(courbe, prix, minutes, fold, variante, 5, graine=0) == vip0
+
+
+def test_courbe_strategie_refuse_un_ledger_ecrit_a_un_autre_cout(tmp_path):
+    """La lecture annonce le cout qu'elle croit lire : il doit etre CELUI ecrit.
+
+    Le ledger porte `fee_bps` par ligne, et un run n'en porte qu'un (P7). Relire
+    a 10,0 des trades factures a 7,5, c'est prendre le cote strategie d'une
+    comparaison dont l'autre cote paierait autre chose — et le seul symptome
+    serait un excedent faux. La garde tombe a la lecture, en nommant les deux
+    taux.
+    """
+    racine = preparer_marche(tmp_path, paires=3, n_jours=220)
+    fold = folds_de_test(1)[0]
+    variante = campagne_mod.Variante("v", 12 * 3600_000, BARRIERES, 5.0)
+    campagne_mod.executer(racine, [fold], [variante], strategie_fabrique=StrategieRythmee,
+                          racine_bases=tmp_path / "bases", k_max=3, fee_bps=7.5)
+    ledger = tmp_path / "bases" / "ledger.sqlite"
+    run_id = campagne_mod.run_id_de(fold.index, variante)
+    rejeu = courbe_strategie(ledger, run_id, fold, fee_bps=7.5)
+    assert rejeu.n_trades > 0, "sans trade, la garde porterait sur du vide"
+    with pytest.raises(ValueError, match="7.5"):
+        courbe_strategie(ledger, run_id, fold)

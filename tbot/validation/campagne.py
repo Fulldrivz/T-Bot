@@ -20,6 +20,16 @@ Trois consequences structurelles :
 Le pas de temps lui-meme — l'ordre impose fill / barrieres / decision — vit
 dans `pas_de_campagne`, avec le detail de ce qui le rend non negociable.
 
+LE COUT TRAVERSE : `executer` recoit `fee_bps` et le donne au `Ledger` de chaque
+couple, qui le facture aux deux jambes et l'ecrit ligne a ligne. Il n'est plus un
+forfait du module parce que les deux cotes de toute comparaison paient le meme
+cout, ou la comparaison ment : `excedents_campagne` sert le MEME nombre aux
+baselines, et un moteur restant a son forfait pendant qu'elles baissent (BNB :
+7,5 bps/cote au lieu de 10) offrirait la difference a la strategie. Le defaut ne
+bouge pas — `FEE_BPS_DEFAUT` — et `_executer_un_fold` l'exige SANS defaut, sans
+quoi un appelant qui cesserait de le transmettre facturerait un taux jamais
+declare. Un taux negatif leve a l'entree : une subvention, pas un cout.
+
 LA VARIANTE GELEE LIE LA CAMPAGNE : `strategie_fabrique` RECOIT la variante,
 et le moteur refuse toute intention dont les barrieres ne sont pas les siennes.
 Sans cette laisse, trois des quatre variantes gelees etaient le meme
@@ -102,7 +112,7 @@ def run_id_de(fold_index: int, variante: Variante, prefixe: str = "") -> str:
 def _executer_un_fold(
     marche: MarcheAligne, ordre: list[str], fold: Fold, variante: Variante,
     strategie: StrategiePortefeuille, racine_bases: Path, k_max: int,
-    plafond_journal_octets: int, prefixe_run: str = "",
+    plafond_journal_octets: int, fee_bps: float, prefixe_run: str = "",
 ) -> ResultatFold:
     """Rejoue un couple (fold, variante) et rend son verdict.
 
@@ -114,7 +124,7 @@ def _executer_un_fold(
     chemin_journal = racine_bases / "journal.sqlite"
     ctx = {
         "marche": marche, "variante": variante, "k_max": k_max, "strategie": strategie,
-        "ledger": Ledger(racine_bases / "ledger.sqlite", run_id, CAPITAL_BASE, FEE_BPS_DEFAUT),
+        "ledger": Ledger(racine_bases / "ledger.sqlite", run_id, CAPITAL_BASE, fee_bps),
         "journal": Journal(chemin_journal, run_id, batch=True),
         "chemin_journal": chemin_journal, "plafond_journal_octets": plafond_journal_octets,
         "ouvertes": {}, "en_attente": {}, "indice": 0, "dernier_vivant": {},
@@ -166,6 +176,7 @@ def executer(
     strategie_fabrique: Callable[[Variante], StrategiePortefeuille], racine_bases: Path,
     k_max: int = 3, plafond_journal_octets: int = PLAFOND_JOURNAL_OCTETS_DEFAUT,
     univers_par_fold: dict[int, list[str]] | None = None, prefixe_run: str = "",
+    fee_bps: float = FEE_BPS_DEFAUT,
 ) -> dict[str, dict[int, ResultatFold]]:
     """Rejoue toutes les variantes sur tous les folds, au niveau portefeuille.
 
@@ -183,11 +194,18 @@ def executer(
     mesure : 13 trades sur une paire que le benchmark avait ecartee.
 
     `prefixe_run` entre dans l'identite de chaque run : c'est ce qui cloisonne deux
-    campagnes qui partagent un repertoire de bases."""
+    campagnes qui partagent un repertoire de bases.
+
+    `fee_bps` est le taux facture a chaque jambe, ecrit ligne a ligne au ledger —
+    doctrine du cout traversant en tete de module. Defaut inchange."""
     racine_klines, racine_bases = Path(racine_klines), Path(racine_bases)
     variantes = list(variantes)
     if k_max <= 0:
         raise ValueError(f"k_max doit etre strictement positif, recu {k_max}")
+    if fee_bps < 0:
+        # A l'ENTREE : un cout negatif est une subvention, et le decouvrir au
+        # premier `record_exit` aurait deja consomme le rejeu.
+        raise ValueError(f"fee_bps ne peut pas etre negatif, recu {fee_bps}")
     if not variantes:
         raise ValueError("aucune variante a executer")
     resultats: dict[str, dict[int, ResultatFold]] = {v.nom: {} for v in variantes}
@@ -207,6 +225,6 @@ def executer(
         for variante in variantes:
             resultats[variante.nom][fold.index] = _executer_un_fold(
                 marche, paires, fold, variante, strategie_fabrique(variante), racine_bases,
-                k_max, plafond_journal_octets, prefixe_run,
+                k_max, plafond_journal_octets, fee_bps, prefixe_run,
             )
     return resultats

@@ -556,3 +556,44 @@ def test_le_fill_du_moteur_de_campagne_est_a_l_ouverture_de_la_barre_suivante(tm
     # Les deux prix de la barre de DECISION, explicitement exclus.
     assert entree["entry_px"] != pytest.approx(100.0 + barre_de_decision)
     assert entree["entry_px"] != pytest.approx(100.0 + barre_de_decision + 0.5)
+
+
+def test_fee_bps_traverse_le_moteur_jusqu_au_ledger(tmp_path):
+    """Le cout n'est plus un forfait du module : il TRAVERSE jusqu'au ledger.
+
+    Les deux cotes de toute comparaison paient le meme cout, ou la comparaison
+    ment — et le premier cote, c'est le moteur. La colonne `fee_bps` de chaque
+    trade est ce qui le prouve : le `Ledger` du couple est construit avec le taux
+    RECU, `pnl_net` le facture aux deux jambes, et `_refuser_si_config_a_change`
+    interdit ensuite qu'un run porte deux modeles de cout.
+
+    L'engagement BNB de SP8 (7,5 bps/cote) n'etait mesurable d'aucune facon
+    tant que le taux etait code au point de construction.
+    """
+    preparer_marche(tmp_path, paires=3, n_bougies=2000)
+    executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bnb", k_max=3, fee_bps=7.5)
+    assert {t["fee_bps"] for t in _trades(tmp_path / "bnb")} == {7.5}
+
+
+def test_le_defaut_de_fee_bps_du_moteur_est_intact(tmp_path):
+    """Elargissement d'API, jamais changement de defaut : sans l'argument, le
+    moteur facture exactement `FEE_BPS_DEFAUT`, et tout ce qui a ete mesure
+    avant SP8 reste comparable a ce qui le sera apres."""
+    preparer_marche(tmp_path, paires=3, n_bougies=2000)
+    executer(tmp_path / "klines", folds_de_test(1), variantes_de_test(1),
+             strategie_fabrique=fabrique_conforme(StrategieToujours),
+             racine_bases=tmp_path / "bases", k_max=3)
+    assert {t["fee_bps"] for t in _trades(tmp_path / "bases")} == {FEE_BPS_DEFAUT}
+
+
+def test_un_fee_bps_negatif_leve_avant_toute_lecture_de_marche(tmp_path):
+    """Un cout negatif est une subvention : il rendrait toute strategie
+    rentable a l'usure. La garde tombe A L'ENTREE — aucun fold n'est ici
+    fourni, et le magasin nomme n'existe meme pas : c'est la preuve que rien
+    n'est rejoue avant que le taux ne soit valide."""
+    with pytest.raises(ValueError, match="fee_bps"):
+        executer(tmp_path / "magasin_absent", [], variantes_de_test(1),
+                 strategie_fabrique=fabrique_conforme(StrategieToujours),
+                 racine_bases=tmp_path / "bases", fee_bps=-0.1)

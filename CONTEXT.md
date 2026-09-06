@@ -1,8 +1,9 @@
 # CONTEXT.md — état du projet T-Bot
 
 > Document de reprise. Donné à une session fraîche, il doit suffire à reprendre le travail
-> exactement où il en est. Dernière mise à jour : 2026-09-04, master à `c702bbd` (SP7 mergé).
-> Complément : le journal intégral des décisions est dans `docs/decisions/`.
+> exactement où il en est. Dernière mise à jour : 2026-09-06, master à `f9c2da6` (SP9 mergé,
+> campagne 1 rendue : 0/6). Complément : le journal intégral des décisions est dans
+> `docs/decisions/`.
 
 ## 1. Le projet en trois phrases
 
@@ -137,6 +138,49 @@ n'a même pas ça. α toujours intact (registre 1 ligne, 0,0125 disponible).
 Acquis : ClassementTransversal borné, SIGNAUX_PASSE = jeu de la passe courante.
 Dette notée : lancer_campagne.py à 399/400 et poste_visuel.py à 398/400 lignes —
 la prochaine branche qui les touche DOIT extraire d'abord.
+
+## 4sexies. SP8 — la passe exploratoire n°4 (mergé le 2026-09-05, 729 tests) : le gradient
+
+Suivant le gradient mesuré (les meilleures cellules des passes 1-3 étaient toutes au
+plafond de 12 h), passe exploratoire aux horizons longs {1 j, 3 j, 7 j} × TP {8, 25},
+au coût BNB (fee 7,5 bps/jambe — **engagement du propriétaire, 2026-09-05** : BNB activé,
+~0,20 % l'aller-retour). Acquis : `fee_bps` traversant (`executer`, excédents, baselines),
+garde de relecture du ledger au taux annoncé, bases éphémères par (fold, signal).
+**Résultat (train-only, gratuit en α)** : les 12 cellules `creux` POSITIVES (+0,93 à
++3,27 %/trade net), le miroir discrimine, la vedette `creux_40 × 3j-tp25-1c1` robuste
+(+2,76 sans son meilleur fold, 9/14 folds joués, concentration 0,0997). SEULE la barre de
+fréquence bloquait (médiane 3-8 contre 30 — structurellement inaccessible aux événements
+rares). Livrable : `data/signaux_candidats_exploratoire_*_p01.md`.
+
+## 4septies. SP9 — l'amendement, le re-gel, la campagne 1 (mergé le 2026-09-06, 742 tests)
+
+**L'amendement pré-enregistré** (première retouche d'un critère gelé, §2 de la spec dans
+le docstring de la porte ET dans la note du registre) : la barre « médiane ≥ 30 » remplacée
+par sa raison d'être — `effet_minimal_detectable(stdev(edges du couple), n, α_registre)
+≤ edge`. Les deux autres barres intactes ; toutes les barres de la CAMPAGNE intactes.
+**Re-gel v2** (geste tracé, ordre mesurer-puis-geler) : `data/grille_gelee_v2.json` — les
+6 variantes déclarées de l'exploratoire (aucune retirée), mesures σ/n scellées, hash
+`bb85fe3790ef720d` ; v1 INTACTE. Registre : 2 lignes, note §2 verbatim.
+**Campagne 1** (`creux_40`, fee 7,5, 14 folds, univers 60) : tentative 1 arrêtée par la
+garde `JournalSature` (projection ~46 Go > disque) — correctif : rotation du journal par
+fold, compressée en flux (10,8×), chaque ligne préservée, harnais intouché. Tentative 2 :
+les 9 étapes au bout.
+
+**VERDICT : 0/6 — RÉSULTAT FINAL, consigné (registre 3 lignes).** Les 6 variantes
+sous-puissantes à α=0,00625 (EMD 0,52-3,87 > edge économique 0,5) ; aucune ne passe
+Romano-Wolf/Bonferroni ; échecs : borne basse, edge moyen net, excédents vs baselines.
+`creux_40` muet (0 trade) sur les folds de test 4, 5, 7, 8. Excédents vs BTC positifs
+(+0,35 à +0,42) mais NON TESTÉS (sous-puissance marque, ne retire pas). Rendement sur
+notionnel : +0,14 à +0,67 %/fold en moyenne — positif, loin des barres. **L'edge de
++3,27 vu sur le TRAIN ne s'est pas retrouvé sur le TEST.** L'amendement n'a excusé aucun
+verdict. Rapport : `data/campagne_bb85fe3790ef720d_c02.md` ; journal :
+`docs/decisions/2026-09-06-journal-sdd-sp9.md`.
+
+**α restant : 0,003125 — UNE campagne au plus tient au-dessus du plancher.** Conduite
+écrite (registre faisant foi), trois continuations seulement : (1) plus de données, MÊME
+grille v2 ; (2) nouvelle classe d'hypothèses sur la réserve scellée — exige un re-gel,
+un cran, après quoi budget épuisé ; (3) arrêt sans argent réel — l'issue par défaut.
+**La décision revient au propriétaire ; rien n'est engagé.**
 
 ## 5bis. La décision du propriétaire (2026-09-03) et la suite
 

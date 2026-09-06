@@ -180,7 +180,28 @@ verdict. Rapport : `data/campagne_bb85fe3790ef720d_c02.md` ; journal :
 écrite (registre faisant foi), trois continuations seulement : (1) plus de données, MÊME
 grille v2 ; (2) nouvelle classe d'hypothèses sur la réserve scellée — exige un re-gel,
 un cran, après quoi budget épuisé ; (3) arrêt sans argent réel — l'issue par défaut.
-**La décision revient au propriétaire ; rien n'est engagé.**
+
+### La décision du propriétaire (2026-09-06) : continuation 1 — attendre, même grille
+
+**Choix consigné : plus de données, MÊME grille v2, même signal déclaré (`creux_40`).**
+Ce que cela implique, écrit avant d'attendre :
+
+- **L'attente est AVEUGLE — aucun coup d'œil aux données nouvelles.** Les mois qui
+  arrivent seront les fenêtres de TEST de la campagne 2 : toute passe, toute mesure,
+  toute visualisation qui les toucherait avant serait une contamination (étanchéité).
+  Les seules opérations licites d'ici là : `python scripts/telecharger_univers.py`
+  (prolonger le magasin de bougies) et rien d'autre.
+- **La campagne 2 sera le DERNIER verdict** (α = 0,003125). Elle se lance à l'identique
+  avec la fenêtre étendue : `python scripts/lancer_campagne.py --grille
+  data/grille_gelee_v2.json --signal creux_40 --fee-bps 7.5 --debut-ms 1725931920000
+  --fin-ms <nouvelle borne>`. Grille, signal, coût : rien ne bouge.
+- **Ce que l'attente peut et ne peut pas acheter** : ~1 fold de test par mois (données
+  jusqu'au 2026-08-31 aujourd'hui). +3 mois ≈ +21 % de jours de test ≈ ~10 % de
+  précision bootstrap en plus — modeste. L'attente répare une estimation bruitée d'un
+  edge réel ; elle ne répare pas un edge faible. Le verdict ne basculera que si les
+  mois nouveaux montrent un excédent nettement plus fort que les +0,35-0,42 non testés
+  de la campagne 1. Attendre plus longtemps (6-12 mois) achète plus de puissance pour
+  ce dernier tir — le moment du tir reste une décision du propriétaire, séparée.
 
 ## 5bis. La décision du propriétaire (2026-09-03) et la suite
 

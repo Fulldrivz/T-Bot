@@ -20,7 +20,6 @@ SP4 sur le train de chaque fold. Sans l'un ni l'autre, le defaut leve.
 """
 
 import argparse
-import json
 import sys
 import traceback
 from collections.abc import Callable
@@ -51,6 +50,15 @@ from scripts.gardes_campagne import (  # noqa: E402, F401
     verifier_avant_run,
     verifier_la_reserve,
 )
+from scripts.grille_de_campagne import (  # noqa: E402, F401
+    FENETRE_RECORD_JOURS,
+    GRILLE_GELEE,
+    SPREAD_BPS_DEFAUT,
+    charger_grille,
+    declaration_ex_ante,
+    mesures_de_grille,
+    variantes_de_grille,
+)
 from scripts.porte_campagne import (  # noqa: E402, F401
     EDGE_BORNE_BASSE_PCT,
     EDGE_ECONOMIQUE_PCT,
@@ -63,113 +71,15 @@ from scripts.rapport_campagne import (  # noqa: E402, F401
     _rendre_declaration,
     _rendre_rapport,
 )
-from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation import campagne, jackknife, romano_wolf  # noqa: E402
 from tbot.validation.folds import Fold, decouper  # noqa: E402
 from tbot.validation.journal_campagne import JournalSature  # noqa: E402
-from tbot.validation.registre import Registre, hash_gel, hash_grille  # noqa: E402
+from tbot.validation.registre import Registre  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
-GRILLE_GELEE = RACINE / "data" / "grille_gelee.json"
 REGISTRE = RACINE / "data" / "registre_campagnes.jsonl"
 KLINES = RACINE / "data" / "klines"
-
-SPREAD_BPS_DEFAUT = 7.0
-"""Spread facture par la campagne, en bps. Avec FEE_BPS_DEFAUT = 10, l'aller-retour vaut
-2 x 10 + 7 = 27 bps = 0,27 %, soit exactement PLANCHER_COUT_PCT — le plancher du S1.3.
-
-Le plancher MESURE vaut 0,2504 % (0,20 % de frais + 0,0504 % de spread median) ; la spec
-l'arrondit vers le haut a 0,27 % « pour couvrir un slippage jamais mesure ». A 5,0 bps la
-campagne facturait 0,2500 % l'aller-retour, c'est-a-dire le spread median NU : la marge de
-slippage que la spec avait ajoutee pour proteger la barre etait perdue entre la passe de gel
-(qui facture bien 0,27 %) et la campagne qui juge la grille gelee — 0,02 point de % par
-aller-retour, 8,0 % du cout facture.
-
-Le sous-facturage n'est pas symetrique : une strategie sous barrieres tourne bien plus vite
-qu'un buy-and-hold, donc facturer moins abaisse la barre d'autant plus que la strategie trade —
-exactement le cote que la marge existe pour proteger. Et les paires reellement tradees ont un
-spread plus large que la mediane, jamais plus etroit."""
-
-
-FENETRE_RECORD_JOURS = 60
-"""Fenetre de record des signaux d'indice en campagne, en jours. ECART ASSUME A LA SPEC §4.
-
-La spec fait autorite sur 90 : « R = longueur du train (90 j) » pour `creux_de_marche`, « R =
-90 j, miroir exact » pour `sommet_de_marche`. La passe qui DEPARTAGE les signaux ne peut pas
-mesurer R = 90 — son pseudo-fold joue les jours 61 a 90 du train, donc `IndiceDeMarche._fenetre`
-leve des la premiere decision (folds reels 0, 1, 2 : « fenetre de 90 j demandee, 61 jour(s)
-clos »). Le signal MESURABLE doit etre le signal DEPLOYABLE, ou la passe ne mesure rien.
-
-L'ecart n'est pas formel. `record_bas(R=90)` implique `record_bas(R=60)` — un plus-bas sur 90 j
-est un plus-bas sur 60 j, jamais l'inverse — donc le deploye serait STRICTEMENT plus rare que
-le mesure. Mesure de la vague finale sur les fenetres de TEST des 15 folds reels : R = 60 ouvre
-37 jours sur 450, R = 90 en ouvre 30, soit -19 %, et deux folds sur quinze (1 et 6) ne
-tireraient jamais a R = 90 alors qu'ils tirent a R = 60. Un GO decerne a 60 aurait donc ete
-execute a 90 : une frequence plus basse que celle qui a franchi la barre des 30 trades/fold, et
-des evenements plus profonds dont l'edge n'a jamais ete mesure.
-
-R = 60 laisse en outre 30 jours de marge a la premiere decision du test (90 jours clos, fenetre
-de 60) la ou R = 90 tenait a ZERO — la campagne mourait a sa premiere decision si train_jours,
-l'embargo ou R bougeaient d'un jour. Plus courte encore, la fenetre jugerait « record » un
-plus-bas de quinze jours. Epinglee par test, et egale a
-`mesurer_signaux.FENETRE_RECORD_PASSE_JOURS`."""
-
-
-def charger_grille(chemin: Path = GRILLE_GELEE) -> dict:
-    """Le document gele : variantes, mesures, et les DEUX empreintes. `hash_grille` couvre les
-    variantes (interface close de la tache 13) ; `hash_gel` couvre le document entier — sans lui,
-    truquer un `n` ne ferait diverger aucune empreinte, alors qu'il decide du marquage."""
-    chemin = Path(chemin)
-    if not chemin.exists():
-        raise FileNotFoundError(
-            f"{chemin} absent : la grille n'est pas gelee. Le gel est un geste humain "
-            "(`parametriser_grille.py --geler`), et aucun verdict ne le precede")
-    contenu = json.loads(chemin.read_text())
-    for cle, recalcule in (("hash_grille", hash_grille(contenu["variantes"])),
-                           ("hash_gel", hash_gel(contenu))):
-        if contenu[cle] != recalcule:
-            raise ValueError(
-                f"{cle} incoherent dans {chemin} : {contenu[cle]} annonce, {recalcule} "
-                "recalcule — le fichier a ete retouche apres le gel")
-    return contenu
-
-
-def variantes_de_grille(grille: dict, spread_bps: float = SPREAD_BPS_DEFAUT) -> list:
-    """Les variantes gelees, telles quelles. Aucune ajoutee, aucune retiree."""
-    return [campagne.Variante(v["nom"], v["horizon_ms"],
-                              Barrieres(v["tp_pct"], v["sl_pct"]), spread_bps)
-            for v in grille["variantes"]]
-
-
-def mesures_de_grille(grille: dict) -> list[dict]:
-    """`sigma` et `n` scelles au gel, une entree par variante. Absents, la declaration ex ante
-    ne s'imprime pas — et c'est elle qui dit AVANT le run laquelle des variantes est
-    sous-puissante ; un sigma de repli ferait passer une variante non mesuree pour mesuree."""
-    mesures = grille.get("mesures")
-    if not mesures:
-        raise ValueError("aucune mesure (sigma, n) scellee au gel : sans elle la sous-puissance "
-                         "ne serait connue qu'apres coup, trop tard pour etre une declaration")
-    attendus = {v["nom"] for v in grille["variantes"]}
-    manquantes = attendus - {m["nom"] for m in mesures}
-    if manquantes:
-        raise ValueError(f"mesures manquantes pour {sorted(manquantes)}")
-    return [m for m in mesures if m["nom"] in attendus]
-
-
-def declaration_ex_ante(variantes: list[dict], alpha: float, edge_economique: float) -> list[dict]:
-    """Effet minimal detectable de chaque variante, en regard de l'edge requis. Une variante
-    dont la porte STATISTIQUE depasse la porte ECONOMIQUE est marquee sous-puissante : son echec
-    ulterieur ne dira rien de son edge, il dira que la campagne n'a pas pu le voir."""
-    if not variantes:
-        raise ValueError("aucune variante a declarer : une grille vide ne se lance pas")
-    if edge_economique <= 0.0:
-        raise ValueError(f"edge_economique doit etre strictement positif, recu {edge_economique}")
-    emds = {v["nom"]: campagne.effet_minimal_detectable(v["sigma"], v["n"], alpha)
-            for v in variantes}
-    return [{"nom": v["nom"], "sigma": v["sigma"], "n": v["n"],
-             "edge_minimal_detectable": emds[v["nom"]], "edge_economique": edge_economique,
-             "sous_puissante": emds[v["nom"]] > edge_economique} for v in variantes]
 
 
 def consigner_verdict(

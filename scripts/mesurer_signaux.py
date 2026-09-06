@@ -31,25 +31,26 @@ de chaque couple avant la suppression, sans laquelle re-executer restait le seul
 savoir sur combien de paires et de jours de marche un agregat repose.
 
 `decomposition_signaux` porte la lecture d'un couple au ledger, `jeu_de_passe` ce qui est
-declare AVANT elle (jeu, geometrie, cout, document exploratoire) ; ce module garde la
-DECISION — agregation, critere gele, representants, gagnant, gardes.
+declare AVANT elle (jeu, geometrie, cout, document exploratoire), `agregats_de_passe` ce
+qu'on COMPTE des mesures (univers mesurable, agregation) ; ce module garde la DECISION —
+critere gele, representants, gagnant, gardes, codes.
 """
 
 import argparse
 import shutil
-import statistics
 import sys
 import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.armement_signaux import fabrique_du_fold, univers_mesurable  # noqa: E402
-from scripts.decomposition_signaux import (  # noqa: E402
-    cumul_par_paire,
-    mesurer_couple,
-    par_fold,
-)
+# `_univers_par_fold` garde son nom PRIVE au point d'appel : `executer_la_passe` le lit
+# dans les globales de CE module, et c'est par ce nom que la suite le remplace pour
+# exercer la garde d'aval sans marche synthetique.
+from scripts.agregats_de_passe import agreger  # noqa: E402
+from scripts.agregats_de_passe import univers_par_fold as _univers_par_fold  # noqa: E402
+from scripts.armement_signaux import fabrique_du_fold  # noqa: E402
+from scripts.decomposition_signaux import mesurer_couple  # noqa: E402
 
 # Les cinq constantes marquees F401 sont des RE-EXPORTS : `poste_visuel` et les epinglages
 # lisent le jeu et la geometrie par CE module, inchange depuis que `jeu_de_passe` les declare.
@@ -76,7 +77,6 @@ from scripts.rapport_signaux import Identite, ecrire  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
-from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
 KLINES = RACINE / "data" / "klines"
@@ -103,58 +103,6 @@ CODE_GAGNANT, CODE_ABSTENTION, CODE_GARDE, CODE_PANNE = 0, 1, 2, 3
 L'abstention (1) est un RESULTAT, elle laisse le cran d'alpha au registre ; la garde (2)
 dit qu'une regle a refuse ; la panne (3) dit que le moteur s'est arrete sans mesurer.
 Confondre 1 et 3 ferait relire un crash comme « aucun signal ne passe le critere »."""
-
-
-def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
-    """Une ligne par (signal, variante), tous folds confondus, ET sa decomposition.
-
-    L'edge est la moyenne de TOUS les edges concatenes : la ponderation par trade
-    est acquise par construction, la ou une moyenne de moyennes par fold donnerait
-    le meme poids a un fold de 3 trades qu'a un fold de 300. La concentration porte
-    sur les jours de TOUS les folds, en LISTE et non en dictionnaire fusionne : deux
-    folds peuvent porter la meme cle de jour. Une ligne sans trade n'a pas d'edge —
-    `None`, jamais 0.0, qui se lirait comme une mesure et se comparerait a la barre.
-
-    Les agregats seuls ne suffisaient pas : un artefact de decision doit etre
-    auditable SANS re-calcul, et le tableau precedent n'ecrivait que sept scalaires
-    par ligne. `par_fold`, `trades_par_paire` et `jours_avec_trade` accompagnent
-    donc chaque ligne — ils disent sur combien de paires et de journees de marche
-    reposent reellement les trades comptes, ce qu'un `n_trades_total` de 219 ne dit
-    pas quand ces 219 tirages viennent de 3 paires et de 30 jours.
-
-    La CENSURE dit quelle part de ces trades n'a pas fini sa course, la cloture du
-    fold les ayant fermes : structurelle aux horizons longs, elle ne se contourne
-    pas — elle s'affiche, a cote de l'edge qu'elle explique en partie."""
-    groupes: dict[tuple[str, str], list[tuple[int, dict]]] = {}
-    # Tri par la CLE seule : c'est l'ordre de concatenation des edges, donc
-    # l'ordre de sommation en virgule flottante, donc la reproductibilite.
-    for (signal, variante, fold), mesure in sorted(par_couple.items(), key=lambda kv: kv[0]):
-        groupes.setdefault((signal, variante), []).append((fold, mesure))
-    lignes = []
-    for (signal, variante), couples in sorted(groupes.items()):
-        mesures = [m for _index, m in couples]
-        edges = [e for m in mesures for e in m["edges"]]
-        charges = [abs(v) for m in mesures for v in m["pnl_par_jour"].values()]
-        total = sum(charges)
-        trades = [m["n_trades"] for m in mesures]
-        n_trades = sum(trades)
-        censures = sum(m["n_fin_de_fold"] for m in mesures)
-        lignes.append({
-            "signal": signal,
-            "variante": variante,
-            "edge_net_par_trade": sum(edges) / len(edges) if edges else None,
-            "mediane_trades_par_fold": statistics.median(trades),
-            "concentration": max(charges) / total if total > 0.0 else 0.0,
-            # Rapport de COMPTES, jamais moyenne des parts : celle-ci donnerait le
-            # meme poids a un fold de 3 trades qu'a un fold de 300.
-            "censure": censures / n_trades if n_trades else None,
-            "n_trades_total": n_trades,
-            "n_folds": len(mesures),
-            "jours_avec_trade": sum(m["jours_avec_trade"] for m in mesures),
-            "trades_par_paire": cumul_par_paire(mesures),
-            "par_fold": par_fold(couples),
-        })
-    return lignes
 
 
 def passe_le_critere(ligne: dict) -> bool:
@@ -190,30 +138,6 @@ def gagnant(lignes: list[dict]) -> dict | None:
     if not admissibles:
         return None
     return sorted(admissibles, key=lambda x: (-x["edge_net_par_trade"], x["signal"]))[0]
-
-
-def _univers_par_fold(
-    racine_klines: Path, folds: list[Fold],
-) -> tuple[dict[int, list[str]], list[dict]]:
-    """Un univers filtre par pseudo-fold, et la disclosure qui l'accompagne.
-
-    Un univers VIDE apres filtrage arrete la passe en nommant le fold : il ne porte
-    aucun seuil mesurable, et le taire ferait juger le jeu entier sur rien.
-    """
-    univers: dict[int, list[str]] = {}
-    exclusions: list[dict] = []
-    for fold in folds:
-        pseudo = pseudo_fold(fold)
-        retenues, ecartees = univers_mesurable(
-            racine_klines, pseudo, paires_du_fold(racine_klines, pseudo))
-        if not retenues:
-            raise ValueError(
-                f"univers vide au fold {fold.index} apres le filtre de mesurabilite : "
-                f"{len(ecartees)} paire(s) ecartee(s), aucune ne porte de seuil mesurable "
-                "sur sa fenetre de seuils")
-        univers[pseudo.index] = retenues
-        exclusions.append({"fold": pseudo.index, "ecartees": ecartees})
-    return univers, exclusions
 
 
 def _mesurer_les_signaux(

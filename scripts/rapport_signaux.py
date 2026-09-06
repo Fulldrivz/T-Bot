@@ -21,6 +21,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.excedents_campagne import arbre_git_propre, sha_git_courant  # noqa: E402
+from tbot.core.costs import round_trip_cost  # noqa: E402
+
+NOTIONNEL_UNITAIRE = 100.0
+"""Le notionnel dont `round_trip_cost` rend directement un POURCENTAGE : le cout de
+100 unites de compte EST le cout en % du notionnel. Aucune arithmetique de conversion
+ne s'ajoute donc au calcul, et le seul endroit du systeme qui calcule un cout le reste."""
 
 PASSES_MAX = 99
 """Deux chiffres au nom de fichier. Au-dela, la passe refuse plutot que de
@@ -248,15 +254,21 @@ def _provenance_en_texte(provenance: dict) -> list[str]:
     ]
 
 
-def cout_aller_retour_pct(geometrie: dict) -> float:
-    """Le cout d'un aller-retour, en %, CALCULE des deux nombres factures.
+def cout_aller_retour_pct(fee_bps: float, spread_bps: float) -> float:
+    """Le cout d'un aller-retour, en % du notionnel, CALCULE par `round_trip_cost`.
 
-    Les frais frappent les deux jambes, le spread une seule fois (`round_trip_cost`).
     Le chiffre etait ecrit en dur a « 0.27 % » : juste tant que la passe payait 10
     bps de frais, faux des le premier autre cout — et c'est precisement ce que SP8
     fait varier. Aucun arrondi : 2 x 7,5 + 5,0 rend 0.2, pas « 0,20 % ».
+
+    Il etait ensuite RE-DERIVE ici a la main (« 2 x fee + spread »), constat parque
+    de la revue SP8 : une violation douce du « un seul endroit calcule un cout »,
+    egale aux valeurs reelles et divergente aux exotiques. Le calcul passe desormais
+    par `round_trip_cost` — qui sait, lui, que les frais frappent les deux jambes et
+    le spread une seule fois — et le rapport de CAMPAGNE appelle cette meme fonction :
+    les deux en-tetes ne peuvent plus annoncer deux couts differents.
     """
-    return (2.0 * geometrie["fee_bps"] + geometrie["spread_bps"]) / 100.0
+    return round_trip_cost(NOTIONNEL_UNITAIRE, spread_bps, fee_bps)
 
 
 def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
@@ -280,7 +292,8 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
         f"sur train[{seuils + purge} j; fin du train). Univers : `paires_du_fold` du "
         f"pseudo-train. Record d'indice : {geometrie['fenetre_record_jours']} jours — LA MEME "
         f"fenetre que la campagne armerait. Capacite : k_max = {geometrie['k_max']} positions "
-        f"simultanees toutes paires. Cout aller-retour = {cout_aller_retour_pct(geometrie)} % "
+        "simultanees toutes paires. Cout aller-retour = "
+        f"{cout_aller_retour_pct(geometrie['fee_bps'], geometrie['spread_bps'])} % "
         f"(fee_bps = {geometrie['fee_bps']}, spread_bps = {geometrie['spread_bps']}). "
         f"Folds reels : {len(preuves)}.", "",
         f"**Biais de selection.** {preambule}", "",

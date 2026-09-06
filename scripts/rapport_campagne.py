@@ -5,7 +5,21 @@ Separe du lanceur parce que rendre n'est pas decider. Aucune de ces fonctions ne
 registre, n'ouvre une base, ni ne choisit un code de sortie : elles mettent en forme un etat
 deja arrete. Les valeurs sont ecrites SANS ARRONDI — un rapport qui arrondit ne permet plus
 de rejouer le verdict qu'il presente.
+
+Le cout aller-retour de l'en-tete n'est pas re-derive a la main : il vient de
+`rapport_signaux.cout_aller_retour_pct`, donc de `round_trip_cost`, le seul endroit du
+systeme qui calcule un cout. Un rapport qui reconstruirait « 2 x fee + spread » de son cote
+serait juste tant que le modele de cout ne bouge pas, et faux le jour ou il bougerait —
+sans qu'aucun test ne le dise. Les deux livrables du depot, tableau de passe et rapport de
+campagne, annoncent ainsi le meme cout par la meme fonction.
 """
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts.rapport_signaux import cout_aller_retour_pct  # noqa: E402
 
 CONDUITE_ECRITE = """CONDUITE ECRITE — aucune variante ne passe la porte.
 
@@ -32,11 +46,19 @@ def _rendre_declaration(lignes: list[dict], alpha: float) -> str:
 
 
 def _rendre_rapport(etat: dict) -> str:
-    """Le rapport humain. Les valeurs sont ecrites sans arrondi."""
+    """Le rapport humain. Les valeurs sont ecrites sans arrondi.
+
+    Le cout facture est en TETE : c'est la barre que l'edge doit franchir, et un
+    verdict qu'on relit sans savoir a quel cout il a ete rendu n'est pas relisible.
+    """
     lignes = [
         f"# Campagne {etat['hash_grille']}", "",
         f"- alpha du registre : {etat['alpha']}", f"- SHA git : {etat['sha_git']}",
-        f"- hash des donnees : {etat['hash_donnees']}", f"- verdict : {etat['verdict']}", "",
+        f"- hash des donnees : {etat['hash_donnees']}",
+        f"- cout aller-retour facture : "
+        f"{cout_aller_retour_pct(etat['fee_bps'], etat['spread_bps'])} % "
+        f"(fee_bps = {etat['fee_bps']}, spread_bps = {etat['spread_bps']})",
+        f"- verdict : {etat['verdict']}", "",
         "## Declaration ex ante", "", _rendre_declaration(etat["declaration"], etat["alpha"]),
         "", "## Verdict par variante", "",
         "| Variante | Romano-Wolf | Bonferroni (repli) | jackknife | porte | conditions en "

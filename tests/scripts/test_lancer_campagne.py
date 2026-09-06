@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts import lancer_campagne
+from scripts import lancer_campagne, rapport_campagne, rapport_signaux
 from scripts.excedents_campagne import (
     courbe_strategie,
     excedents_de_variante,
@@ -1193,3 +1193,162 @@ def test_courbe_strategie_refuse_un_ledger_ecrit_a_un_autre_cout(tmp_path):
     assert rejeu.n_trades > 0, "sans trade, la garde porterait sur du vide"
     with pytest.raises(ValueError, match="7.5"):
         courbe_strategie(ledger, run_id, fold)
+
+
+# --------------------------------------------------------------------------
+# SP9 — `--fee-bps` traversant : le lanceur au cout reel (engagement BNB).
+# --------------------------------------------------------------------------
+
+
+FEE_BNB_BPS = 7.5
+"""L'engagement BNB de la spec SP9 : 7,5 bps par jambe au lieu des 10 du VIP0.
+Avec le spread de la grille v2 (5,0), l'aller-retour tombe a 0,20 % — c'est sous
+CE cout que la passe exploratoire a mesure le gradient des horizons longs, donc
+c'est sous celui-la que la campagne doit le juger."""
+
+
+def _lignes_de_ledger(bases: Path) -> list[dict]:
+    """Toutes les lignes de trades ecrites par la campagne, tous folds confondus."""
+    conn = sqlite3.connect(bases / "ledger.sqlite")
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute("SELECT * FROM trades")]
+    finally:
+        conn.close()
+
+
+def _campagne_au_cout(tmp_path, **kwargs) -> tuple[int, Path, list[float]]:
+    """Une campagne complete, et les taux qu'ont VU les baselines qui paient.
+
+    Rend (code de sortie, repertoire de bases, taux recus par les baselines). Le
+    ledger est relu a part : lui porte le taux facture a la STRATEGIE.
+    """
+    racine = preparer_marche(tmp_path, paires=4, n_jours=220)
+    grille = grille_factice()
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer(grille["hash_gel"], 0.0, "grille gelee", "sha0", "d0")
+    code = lancer(
+        racine_klines=racine, racine_bases=tmp_path / "bases", registre=registre,
+        grille=grille, strategie_fabrique=StrategieRythmee, folds=folds_de_test(2),
+        sortie=tmp_path, debut_ms=0, fin_ms=FIN_MS, n_tirages=200, **kwargs,
+    )
+    bases = next((tmp_path / "bases").glob("*/"))
+    return code, bases, grille
+
+
+def test_le_fee_bps_du_lanceur_traverse_le_ledger_ET_les_baselines(tmp_path, monkeypatch):
+    """Les DEUX cotes de la barre paient 7,5, ou la comparaison ment.
+
+    `campagne.executer` et `excedents_*` portent le parametre depuis SP8-T1, mais le
+    lanceur ne le transmettait pas : la campagne facturait 10,0 quoi qu'il arrive,
+    c'est-a-dire jugeait la grille v2 sous un cout que la mesure qui l'a produite
+    n'avait pas paye. Ici on verifie le nombre LA OU IL ATTERRIT : chaque ligne de
+    ledger ecrite par le moteur, et chaque appel aux trois baselines qui paient.
+    """
+    recus: dict[str, list[float]] = {}
+
+    def espion(nom: str, vrai, position: int):
+        def enveloppe(*args, **kwargs):
+            recus.setdefault(nom, []).append(args[position])
+            return vrai(*args, **kwargs)
+        return enveloppe
+
+    for nom, position in (("buy_and_hold", 2), ("buy_and_hold_btc", 2), ("long_aleatoire", 5)):
+        monkeypatch.setattr(baselines_module, nom,
+                            espion(nom, getattr(baselines_module, nom), position))
+
+    _code, bases, _grille = _campagne_au_cout(tmp_path, fee_bps=FEE_BNB_BPS)
+
+    lignes = _lignes_de_ledger(bases)
+    assert lignes, "sans un seul trade, le cout facture porterait sur du vide"
+    assert {float(ligne["fee_bps"]) for ligne in lignes} == {FEE_BNB_BPS}
+    assert recus, "les baselines n'ont pas ete appelees : le test ne mesure rien"
+    assert set(recus) == {"buy_and_hold", "buy_and_hold_btc", "long_aleatoire"}
+    for nom, taux in recus.items():
+        assert set(taux) == {FEE_BNB_BPS}, f"{nom} paie {sorted(set(taux))} et non {FEE_BNB_BPS}"
+
+
+def test_le_defaut_du_lanceur_reste_le_VIP0_de_la_spec(tmp_path):
+    """Ne rien demander, c'est payer 10,0 : l'engagement BNB se DECLARE.
+
+    Un defaut a 7,5 abaisserait la barre de toutes les campagnes a venir sans que
+    personne l'ait decide — exactement le mode d'echec que le sous-facturage du
+    spread avait deja produit entre la passe de gel et la campagne."""
+    _code, bases, _grille = _campagne_au_cout(tmp_path)
+    lignes = _lignes_de_ledger(bases)
+    assert lignes, "sans un seul trade, le defaut porterait sur du vide"
+    assert {float(ligne["fee_bps"]) for ligne in lignes} == {FEE_BPS_DEFAUT}
+    assert lancer_campagne.FEE_BPS_DEFAUT == 10.0
+
+
+def test_l_en_tete_du_rapport_imprime_le_cout_reellement_facture(tmp_path):
+    """Un verdict qu'on relit sans savoir a quel cout il a ete rendu n'est pas
+    relisible — et le cout n'est pas RE-DERIVE : il vient de `round_trip_cost`,
+    le seul endroit du systeme qui calcule un cout (constat parque de SP8).
+    """
+    _code, _bases, grille = _campagne_au_cout(tmp_path, fee_bps=FEE_BNB_BPS)
+    rapport = (tmp_path / f"campagne_{grille['hash_gel']}_c01.md").read_text()
+    attendu = round_trip_cost(100.0, SPREAD_BPS_DEFAUT, FEE_BNB_BPS)
+    assert f"- cout aller-retour facture : {attendu} % (fee_bps = 7.5, spread_bps = 7.0)" \
+        in rapport
+    # Le chiffre est CALCULE, pas recopie : a 7,5 / 7,0 l'aller-retour vaut 0,22 %,
+    # et non les 0,27 % du VIP0 que l'en-tete aurait imprimes en dur.
+    assert attendu == pytest.approx(0.22)
+    assert attendu != PLANCHER_COUT_PCT
+
+
+def test_les_deux_livrables_annoncent_le_cout_par_LA_MEME_fonction():
+    """Tableau de passe et rapport de campagne appellent la meme fonction, qui
+    appelle `round_trip_cost`. Deux calculs cote a cote finiraient par diverger,
+    et c'est le constat n°1 parque a la revue SP8."""
+    assert rapport_campagne.cout_aller_retour_pct is rapport_signaux.cout_aller_retour_pct
+    assert rapport_signaux.cout_aller_retour_pct(10.0, 7.0) == round_trip_cost(100.0, 7.0, 10.0)
+    assert rapport_signaux.cout_aller_retour_pct(7.5, 5.0) == 0.2
+
+
+def test_le_cout_en_pourcent_n_est_pas_UNE_SECONDE_implementation_du_modele():
+    """Le constat n°1 de SP8, mordu la ou il se voit : aux valeurs EXOTIQUES.
+
+    « (2 x fee + spread) / 100 » et `round_trip_cost` s'accordent a toutes les
+    valeurs que le depot emploie — 0,27 au VIP0, 0,22 a 7,5/7,0, 0,20 en BNB — et
+    c'est ce qui rendait la violation douce et intestable par sa valeur. Elles
+    DIVERGENT au dernier bit ailleurs : 60 943 couples divergents sur les 159 201
+    dixiemes de bps balayes. Deux de ces couples sont epingles ici, un dans chaque
+    sens, pour qu'une reimplementation a la main ne puisse plus passer.
+    """
+    for fee, spread in ((0.1, 0.1), (0.1, 0.5)):
+        a_la_main = (2.0 * fee + spread) / 100.0
+        assert rapport_signaux.cout_aller_retour_pct(fee, spread) != a_la_main
+        assert rapport_signaux.cout_aller_retour_pct(fee, spread) == round_trip_cost(
+            100.0, spread, fee)
+
+
+def _etat_de_rapport(**retouches) -> dict:
+    """L'etat minimal qu'`_rendre_rapport` met en forme : une variante, un verdict."""
+    etat = {
+        "hash_grille": "abcd1234", "alpha": 0.00625, "sha_git": "0" * 40,
+        "hash_donnees": "d0", "verdict": "0/1", "fee_bps": 7.5, "spread_bps": 7.0,
+        "declaration": [{"nom": "v", "sigma": 1.375, "n": 5000,
+                         "edge_minimal_detectable": 0.1, "edge_economique": 0.5,
+                         "sous_puissante": False}],
+        "rw": {"v": False}, "bonferroni": {"v": False}, "robustesse": {},
+        "portes": {"v": {"passe": False, "echecs": ["edge_moyen_net_par_trade"],
+                         "seuil_economique_btc": 0.0}},
+        "retenues": {"v": False}, "sous_puissantes": [],
+    }
+    etat.update(retouches)
+    return etat
+
+
+def test_l_en_tete_ne_RE_DERIVE_pas_le_cout_a_la_main(monkeypatch):
+    """La mutation que rien d'autre ne mord.
+
+    « 2 x fee + spread » rend le MEME float que `round_trip_cost` a toutes les
+    valeurs reellement employees (0,27 au VIP0, 0,22 a 7,5/7,0) : c'est ce qui
+    rendait le constat n°1 de SP8 « doux », et c'est aussi ce qui le rend
+    invisible a un test de valeur. On contraint donc la SOURCE — remplacer la
+    fonction de cout DOIT changer l'en-tete — plutot que le resultat.
+    """
+    monkeypatch.setattr(rapport_campagne, "cout_aller_retour_pct", lambda _f, _s: -1.0)
+    texte = rapport_campagne._rendre_rapport(_etat_de_rapport())
+    assert "- cout aller-retour facture : -1.0 % (fee_bps = 7.5, spread_bps = 7.0)" in texte

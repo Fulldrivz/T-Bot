@@ -71,6 +71,7 @@ from scripts.rapport_campagne import (  # noqa: E402, F401
     _rendre_declaration,
     _rendre_rapport,
 )
+from tbot.core.costs import FEE_BPS_DEFAUT  # noqa: E402
 from tbot.strategie.signaux import NOMS_SIGNAUX  # noqa: E402
 from tbot.validation import campagne, jackknife, romano_wolf  # noqa: E402
 from tbot.validation.folds import Fold, decouper  # noqa: E402
@@ -179,12 +180,29 @@ def _fabrique_par_fold(
                                          FENETRE_RECORD_JOURS, horizons, k_max)
 
 
+def _excedents_par_variante(marches, racine_bases, folds, variantes, resultats, graine,
+                            prefixe, fee_bps) -> tuple[dict, dict, dict]:
+    """Etape 4 : les quatre baselines et les excedents journaliers, variante par variante.
+
+    `fee_bps` descend ici comme il descend au moteur, et c'est le MEME nombre : les deux
+    cotes de la barre paient le meme cout, ou l'excedent mesure un cablage plutot qu'un
+    edge. Rend (excedents, rendements, edges), chacun indexe par nom de variante.
+    """
+    mesures = {v.nom: excedents_de_variante(marches, racine_bases, folds, v, resultats[v.nom],
+                                            graine, prefixe, fee_bps=fee_bps)
+               for v in variantes}
+    return ({nom: m[0] for nom, m in mesures.items()},
+            {nom: m[1] for nom, m in mesures.items()},
+            {nom: m[2] for nom, m in mesures.items()})
+
+
 def lancer(
     racine_klines: Path, racine_bases: Path, registre: Registre, grille: dict,
     strategie_fabrique: Callable[[campagne.Variante], object], folds: list[Fold], sortie: Path,
     debut_ms: int, fin_ms: int, spread_bps: float = SPREAD_BPS_DEFAUT, k_max: int = 3,
     n_tirages: int = N_TIRAGES, graine: int = 0, edge_economique: float = EDGE_ECONOMIQUE_PCT,
     mesures: list[dict] | None = None, nom_signal: str | None = None,
+    fee_bps: float = FEE_BPS_DEFAUT,
 ) -> int:
     """Les neuf etapes, dans l'ordre impose. Rend le code de sortie.
 
@@ -199,7 +217,10 @@ def lancer(
     dure selon la facon dont l'appelant a tape son appel.
 
     `nom_signal` arme un signal SP4 au train de chaque fold ; sans lui, `strategie_fabrique` sert.
-    """
+
+    `fee_bps` traverse jusqu'au verdict par UN seul point : moteur et baselines le recoivent
+    du meme argument (voir `_excedents_par_variante`). Le defaut reste le VIP0 de la spec —
+    payer moins se demande, cela ne s'obtient pas par omission."""
     alpha = _gardes_d_entree(registre, grille, folds, fin_ms)
     hash_donnees, prefixe = empreinte_donnees(racine_klines), grille["hash_gel"][:8]
     bases = bases_de_la_campagne(racine_bases, grille["hash_gel"], hash_donnees)
@@ -219,19 +240,16 @@ def lancer(
     fabrique = _fabrique_par_fold(racine_klines, univers, variantes, nom_signal,
                                   strategie_fabrique, k_max)
     resultats = executer_fold_par_fold(racine_klines, folds, variantes, fabrique, bases, univers,
-                                       prefixe, k_max=k_max)
+                                       prefixe, k_max=k_max, fee_bps=fee_bps)
     print("[4/9] quatre baselines et excedents journaliers")
-    mesures_par_variante = {
-        v.nom: excedents_de_variante(marches, bases, folds, v, resultats[v.nom], graine, prefixe)
-        for v in variantes}
-    excedents = {nom: m[0] for nom, m in mesures_par_variante.items()}
-    rendements = {nom: m[1] for nom, m in mesures_par_variante.items()}
-    edges = {nom: m[2] for nom, m in mesures_par_variante.items()}
+    excedents, rendements, edges = _excedents_par_variante(
+        marches, bases, folds, variantes, resultats, graine, prefixe, fee_bps)
     bloc = max(longueur_bloc_jours(v.horizon_ms) for v in variantes)
     print(f"[5/9] Romano-Wolf a alpha = {alpha}, blocs mobiles de {bloc} jour(s)")
     etat = _analyser(excedents, rendements, edges, declaration, alpha, bloc, n_tirages, graine)
     etat |= {"hash_grille": grille["hash_gel"], "alpha": alpha,
-             "sha_git": sha_git_courant(), "hash_donnees": hash_donnees}
+             "sha_git": sha_git_courant(), "hash_donnees": hash_donnees,
+             "fee_bps": fee_bps, "spread_bps": spread_bps}
     etat["verdict"], numero = consigner_verdict(
         registre, grille["hash_gel"], alpha, etat["retenues"], etat["sha_git"],
         etat["hash_donnees"], etat["sous_puissantes"], (debut_ms, fin_ms))
@@ -280,6 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     # chose que ce que le registre pourra relire. Sans le flag, aucune strategie n'est fabriquee.
     parseur.add_argument("--signal", choices=NOMS_SIGNAUX, default=None,
                          help="signal d'entree a armer, mesure au train de chaque fold")
+    # Le cout facture aux DEUX cotes de la barre. Le defaut est le VIP0 de la spec :
+    # l'engagement BNB (7,5) se declare, il ne s'obtient pas par omission.
+    parseur.add_argument("--fee-bps", type=float, default=FEE_BPS_DEFAUT,
+                         help="frais par jambe, en bps, factures a la strategie ET aux baselines")
     args = parseur.parse_args(argv)
     try:
         grille = charger_grille(args.grille)
@@ -290,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
             folds=decouper(args.debut_ms, args.fin_ms,
                            max(v["horizon_ms"] for v in grille["variantes"])),
             sortie=args.sortie, debut_ms=args.debut_ms, fin_ms=args.fin_ms,
-            k_max=args.k_max, nom_signal=args.signal,
+            k_max=args.k_max, nom_signal=args.signal, fee_bps=args.fee_bps,
         )
     except (ValueError, KeyError, FileNotFoundError, JournalSature) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)

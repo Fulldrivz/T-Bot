@@ -7,9 +7,15 @@ partagent le moteur au bit pres (S7.1).
 
 Critere de lancement, gele par la spec AVANT toute mesure : le gagnant est le SIGNAL dont le
 meilleur couple (signal x variante) a le plus haut edge net par trade agrege, ET ce couple
-satisfait : edge >= 0,5 %/trade, mediane >= 30 trades/fold, concentration <= 20 %. Sinon :
+satisfait : edge >= 0,5 %/trade, PUISSANCE suffisante, concentration <= 20 %. Sinon :
 ABSTENTION, consignee, code 1 — le cran d'alpha reste au registre. La campagne, elle, passera
-le signal gagnant sur LES 5 VARIANTES de la grille gelee entiere.
+le signal gagnant sur LES VARIANTES de la grille gelee entiere.
+
+La barre de puissance est l'AMENDEMENT PRE-ENREGISTRE de SP9 : « mediane >= 30 trades/fold »
+etait une heuristique de detectabilite, elle est remplacee par la detectabilite elle-meme
+(`effet_minimal_detectable(sigma du couple, n, alpha du registre) <= edge`). Le risque
+post-hoc de cette substitution est ecrit en toutes lettres dans le docstring de
+`passe_le_critere`, qui est la porte, et le diff des epinglages est le pre-enregistrement.
 
 Le journal contrefactuel n'est PAS retenu par la passe, et c'est un choix, pas un oubli. Il est
 retenu pour les CAMPAGNES : 48 couples, regime sature, et c'est le verdict qui engage de
@@ -47,7 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # `_univers_par_fold` garde son nom PRIVE au point d'appel : `executer_la_passe` le lit
 # dans les globales de CE module, et c'est par ce nom que la suite le remplace pour
 # exercer la garde d'aval sans marche synthetique.
-from scripts.agregats_de_passe import agreger  # noqa: E402
+from scripts.agregats_de_passe import agreger, effet_detectable  # noqa: E402
 from scripts.agregats_de_passe import univers_par_fold as _univers_par_fold  # noqa: E402
 from scripts.armement_signaux import fabrique_du_fold  # noqa: E402
 from scripts.decomposition_signaux import mesurer_couple  # noqa: E402
@@ -77,22 +83,30 @@ from scripts.rapport_signaux import Identite, ecrire  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
+from tbot.validation.registre import Registre  # noqa: E402
+from tbot.validation.verdict import PUISSANCE_DEFAUT  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
 KLINES = RACINE / "data" / "klines"
 GRILLE_GELEE = RACINE / "data" / "grille_gelee.json"
+REGISTRE = RACINE / "data" / "registre_campagnes.jsonl"
 SORTIE = RACINE / "data"
 
 EDGE_MINIMAL_PCT = 0.5
-TRADES_MINIMUM_MEDIAN = 30
 CONCENTRATION_MAX = 0.20
 
-CRITERE = {"edge_minimal_pct": EDGE_MINIMAL_PCT,
-           "trades_minimum_median": TRADES_MINIMUM_MEDIAN,
-           "concentration_max": CONCENTRATION_MAX}
-"""Le critere que la passe consigne d'elle-meme, mesure et rapport lisant LA MEME
-source : annoncer une autre barre que celle appliquee serait un faux. La GEOMETRIE,
-elle, est declaree AVANT la mesure — elle vit dans `jeu_de_passe`."""
+
+def critere_de(alpha: float) -> dict:
+    """Le critere que la passe consigne d'elle-meme, mesure et rapport lisant LA MEME
+    source : annoncer une autre barre que celle appliquee serait un faux.
+
+    Ce n'est plus une constante depuis l'amendement de SP9 : la porte de puissance
+    depend de l'`alpha` disponible au registre — donc du nombre de crans deja payes —
+    et le livrable doit imprimer CELUI qu'il a oppose. La GEOMETRIE, elle, est
+    declaree AVANT la mesure : elle vit dans `jeu_de_passe`.
+    """
+    return {"edge_minimal_pct": EDGE_MINIMAL_PCT, "alpha": alpha,
+            "puissance": PUISSANCE_DEFAUT, "concentration_max": CONCENTRATION_MAX}
 
 PREFIXE_PASSE = "passe-"
 """Entre dans le `run_id` : passe et campagne partagent un repertoire de bases
@@ -105,11 +119,36 @@ dit qu'une regle a refuse ; la panne (3) dit que le moteur s'est arrete sans mes
 Confondre 1 et 3 ferait relire un crash comme « aucun signal ne passe le critere »."""
 
 
-def passe_le_critere(ligne: dict) -> bool:
-    """Les trois conditions, en conjonction. Aucune moyenne entre elles."""
+def passe_le_critere(ligne: dict, alpha: float) -> bool:
+    """Les trois conditions, en conjonction. Aucune moyenne entre elles.
+
+    La barre de FREQUENCE (« mediane >= 30 trades/fold ») est remplacee par sa
+    raison d'etre : un couple satisfait la porte de puissance si
+    `effet_minimal_detectable(sigma_du_couple, n_mesure, alpha_courant) <= edge`
+    — la puissance directement, au lieu de l'heuristique qui l'approximait. Les
+    deux autres barres NE BOUGENT PAS (edge >= 0,5 %/trade ; concentration
+    <= 20 %). `alpha` vient du registre au moment de la passe : c'est le prix
+    qu'une campagne paierait AUJOURD'HUI, pas celui d'avant le dernier cran.
+
+    **Le risque post-hoc, écrit noir sur blanc** : ceci est
+    la première retouche d'un critère gelé du projet, décidée APRÈS avoir vu des données
+    qui échouaient à l'ancienne barre. La défense est triple — l'amendement substitue à une
+    règle son objectif exact ; il est pré-enregistré avant la seule mesure qui compte (la
+    campagne, sur données vierges) ; et la campagne garde TOUTES ses barres intactes
+    (4 baselines en conjonction, edge ≥ 0,5, borne basse > 0,3, n_eff ≥ 30,
+    PuissanceInsuffisante). Si la campagne rend 0/N, l'amendement
+    n'aura excusé aucun verdict — il n'aura ouvert qu'une porte de tentative. Ce paragraphe
+    est reproduit dans le code (docstring de la porte amendée) et dans le registre au moment
+    du re-gel.
+
+    Une puissance INCALCULABLE (moins de deux edges, ou un sigma nul) recale :
+    voir `effet_detectable`. Elle ne se contourne pas par un sigma de repli.
+    """
+    emd = effet_detectable(ligne, alpha)
     return (ligne["edge_net_par_trade"] is not None
             and ligne["edge_net_par_trade"] >= EDGE_MINIMAL_PCT
-            and ligne["mediane_trades_par_fold"] >= TRADES_MINIMUM_MEDIAN
+            and emd is not None
+            and emd <= ligne["edge_net_par_trade"]
             and ligne["concentration"] <= CONCENTRATION_MAX)
 
 
@@ -125,7 +164,7 @@ def meilleur_couple(lignes: list[dict], signal: str) -> dict | None:
     return sorted(couples, key=lambda x: (-x["edge_net_par_trade"], x["variante"]))[0]
 
 
-def gagnant(lignes: list[dict]) -> dict | None:
+def gagnant(lignes: list[dict], alpha: float) -> dict | None:
     """Le signal au meilleur « meilleur couple » PARMI ceux qui passent les trois.
 
     L'ordre compte : on choisit d'abord le representant de chaque signal, on
@@ -134,7 +173,7 @@ def gagnant(lignes: list[dict]) -> dict | None:
     la variante APRES avoir vu laquelle passe la barre.
     """
     representants = [meilleur_couple(lignes, s) for s in sorted({x["signal"] for x in lignes})]
-    admissibles = [x for x in representants if x is not None and passe_le_critere(x)]
+    admissibles = [x for x in representants if x is not None and passe_le_critere(x, alpha)]
     if not admissibles:
         return None
     return sorted(admissibles, key=lambda x: (-x["edge_net_par_trade"], x["signal"]))[0]
@@ -217,6 +256,7 @@ def etancheite_par_fold(par_couple: dict[tuple, dict], folds: list[Fold]) -> lis
 def executer_la_passe(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante], racine_sortie: Path,
     identite: Identite, declaration: Declaration = DECLARATION_GELEE,
+    registre: Registre | None = None,
 ) -> dict:
     """La passe entiere : mesure, agregation, garde d'etancheite, tableau.
 
@@ -228,7 +268,14 @@ def executer_la_passe(
     optionnelle : c'est elle qui nomme le livrable et qui le rend re-identifiable.
     Un tableau anonyme ne peut etre ni rejoue ni oppose a un autre. `declaration`
     porte le jeu, le cout et le bandeau ; son defaut est la passe GELEE — le mode
-    exploratoire se demande, il ne s'obtient pas par omission."""
+    exploratoire se demande, il ne s'obtient pas par omission.
+
+    `registre` donne l'ALPHA de la porte de puissance, LU AU MOMENT DE LA PASSE :
+    chaque ligne du journal divise le budget par deux, gels compris, donc la barre
+    de detectabilite se durcit a chaque cran paye. Son defaut est le registre REEL
+    du depot — c'est le prix qu'une campagne paierait aujourd'hui, et c'est vrai
+    aussi en mode exploratoire, ou le tableau n'arme rien mais chiffre ce qu'il
+    faudrait pour armer."""
     folds, variantes = list(folds), list(variantes)
     if not folds:
         raise ValueError("aucun fold : la passe ne departage rien dans le vide")
@@ -239,10 +286,15 @@ def executer_la_passe(
         raise ValueError(f"index de fold repete dans {indices} : le `run_id` ne porte que "
                          "l'index, deux folds homonymes partageraient leur ledger")
     racine_sortie = Path(racine_sortie)
+    alpha = (Registre(REGISTRE) if registre is None else registre).alpha_disponible()
     univers, exclusions = _univers_par_fold(racine_klines, folds)
     par_couple = _mesurer_les_signaux(racine_klines, folds, variantes,
                                       racine_sortie / "bases", univers, declaration)
-    lignes = agreger(par_couple)
+    # L'EMD est ECRIT dans chaque ligne, et c'est le meme que la porte oppose :
+    # un tableau qui imprimerait un autre chiffre que celui qui a recale serait
+    # aussi faux qu'un tableau qui annoncerait une autre barre.
+    lignes = [{**x, "edge_minimal_detectable": effet_detectable(x, alpha)}
+              for x in agreger(par_couple)]
     absents = set(declaration.signaux) - {x["signal"] for x in lignes}
     if absents:
         raise ValueError(f"signaux absents du tableau : {sorted(absents)} — les "
@@ -250,11 +302,11 @@ def executer_la_passe(
                          "controle miroir n'est pas optionnel")
     preuves = etancheite_par_fold(par_couple, folds)
     ts_max = max((p["ts_max"] for p in preuves if p["ts_max"] is not None), default=None)
-    resultat = {"lignes": lignes, "gagnant": gagnant(lignes), "ts_max_consomme": ts_max,
+    resultat = {"lignes": lignes, "gagnant": gagnant(lignes, alpha), "ts_max_consomme": ts_max,
                 "etancheite_par_fold": preuves, "paires_ecartees_par_fold": exclusions}
     representants = {s: meilleur_couple(lignes, s) for s in sorted({x["signal"] for x in lignes})}
-    ecrire(resultat, racine_sortie, geometrie_de(declaration), CRITERE, representants, identite,
-           preambule_de_selection(len(declaration.signaux) * len(variantes)),
+    ecrire(resultat, racine_sortie, geometrie_de(declaration), critere_de(alpha), representants,
+           identite, preambule_de_selection(len(declaration.signaux) * len(variantes)),
            declaration.bandeau)
     return resultat
 
@@ -291,6 +343,10 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--grille-hypothetique", type=Path, default=None)
     parseur.add_argument("--debut-ms", type=int, required=True)
     parseur.add_argument("--fin-ms", type=int, required=True)
+    # L'alpha de la porte de puissance se LIT, il ne se choisit pas : c'est le
+    # budget restant au registre, gels compris. Le drapeau route le journal, jamais
+    # la valeur — un `--alpha` laisserait choisir sa propre barre.
+    parseur.add_argument("--registre", type=Path, default=REGISTRE)
     args = parseur.parse_args(argv)
     try:
         declaration, variantes, identite = _source_de_la_passe(args)
@@ -299,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
         # chevaucher le debut du test des folds reels.
         folds = decouper(args.debut_ms, args.fin_ms, max(v.horizon_ms for v in variantes))
         resultat = executer_la_passe(args.klines, folds, variantes, args.sortie, identite,
-                                     declaration)
+                                     declaration, Registre(args.registre))
     except (ValueError, KeyError, FileNotFoundError) as garde:
         print(f"GARDE : {garde}", file=sys.stderr)
         return CODE_GARDE

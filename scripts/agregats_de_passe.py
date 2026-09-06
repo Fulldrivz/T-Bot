@@ -26,6 +26,7 @@ from scripts.decomposition_signaux import cumul_par_paire, par_fold  # noqa: E40
 from scripts.jeu_de_passe import pseudo_fold  # noqa: E402
 from tbot.validation.folds import Fold  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
+from tbot.validation.verdict import effet_minimal_detectable  # noqa: E402
 
 
 def univers_par_fold(
@@ -71,7 +72,12 @@ def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
 
     La CENSURE dit quelle part de ces trades n'a pas fini sa course, la cloture du
     fold les ayant fermes : structurelle aux horizons longs, elle ne se contourne
-    pas — elle s'affiche, a cote de l'edge qu'elle explique en partie."""
+    pas — elle s'affiche, a cote de l'edge qu'elle explique en partie.
+
+    `sigma_edges` est l'ecart-type D'ECHANTILLON (n-1) des edges du couple, celui
+    dont `effet_detectable` tire la puissance de la cellule. Sous deux edges il
+    n'existe pas : `None`, jamais un zero ni un sigma emprunte a une autre
+    cellule — voir `effet_detectable`."""
     groupes: dict[tuple[str, str], list[tuple[int, dict]]] = {}
     # Tri par la CLE seule : c'est l'ordre de concatenation des edges, donc
     # l'ordre de sommation en virgule flottante, donc la reproductibilite.
@@ -90,6 +96,7 @@ def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
             "signal": signal,
             "variante": variante,
             "edge_net_par_trade": sum(edges) / len(edges) if edges else None,
+            "sigma_edges": statistics.stdev(edges) if len(edges) >= 2 else None,
             "mediane_trades_par_fold": statistics.median(trades),
             "concentration": max(charges) / total if total > 0.0 else 0.0,
             # Rapport de COMPTES, jamais moyenne des parts : celle-ci donnerait le
@@ -104,4 +111,24 @@ def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
     return lignes
 
 
-__all__ = ["agreger", "univers_par_fold"]
+def effet_detectable(ligne: dict, alpha: float) -> float | None:
+    """L'edge le plus PETIT que ce couple aurait pu distinguer du bruit, ou None.
+
+    `effet_minimal_detectable(sigma, n, alpha)` a puissance 0,80, avec le sigma
+    du COUPLE et ses trades a lui — pas le sigma de variante scelle au gel, qui
+    melange toutes les entrees mecaniques d'un balayage et ne dit rien de la
+    dispersion des trades qu'un signal a reellement pris.
+
+    `None` veut dire « incalculable », jamais « nul » : sous deux edges il n'y a
+    pas d'ecart-type d'echantillon, et un sigma egal a zero (tous les edges
+    identiques) n'est pas une dispersion mesuree mais un echantillon qui n'en
+    porte pas. Dans les deux cas la porte RECALE — un sigma de repli ferait
+    passer pour mesuree une puissance que personne n'a mesuree.
+    """
+    sigma, n = ligne["sigma_edges"], ligne["n_trades_total"]
+    if sigma is None or sigma <= 0.0 or n < 2:
+        return None
+    return effet_minimal_detectable(sigma, n, alpha)
+
+
+__all__ = ["agreger", "effet_detectable", "univers_par_fold"]

@@ -15,6 +15,7 @@ structurellement invivable a violer sur cette fixture.
 import json
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -34,10 +35,10 @@ from scripts.mesurer_signaux import (  # noqa: E402
     CODE_GAGNANT,
     CODE_GARDE,
     CODE_PANNE,
-    CRITERE,
     SIGNAUX_PASSE,  # noqa: E402
     SPREAD_BPS_PASSE,
     agreger,
+    critere_de,
     executer_la_passe,
     gagnant,
     pseudo_fold,
@@ -51,7 +52,12 @@ from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.validation.campagne import CAPITAL_BASE, Variante, run_id_de  # noqa: E402
 from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
-from tbot.validation.verdict import ResultatFold, rendement_sur_notionnel  # noqa: E402
+from tbot.validation.registre import Registre  # noqa: E402
+from tbot.validation.verdict import (  # noqa: E402
+    ResultatFold,
+    effet_minimal_detectable,
+    rendement_sur_notionnel,
+)
 from tests.validation.test_campagne import bougies_de_marche, preparer_marche  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent.parent
@@ -92,6 +98,16 @@ VARIANTES = [
 IDENTITE = Identite(0, 400 * JOUR_MS, "c184ee9ac8ac792e")
 """La fenetre declaree et le hash de gel de la grille : ce qui NOMME le livrable.
 Le hash est celui de la grille gelee reelle — le nom du fichier doit le porter."""
+
+ALPHA_CAMPAGNE_1 = 0.00625
+"""L'alpha que la campagne 1 paiera apres le re-gel v2 : DEUX lignes au registre
+(le gel v1, le re-gel v2), donc ALPHA_TOTAL x 2^-3. C'est celui-la que la porte de
+puissance amendee oppose aux couples — la barre la plus dure du projet a ce jour."""
+
+CRITERE = critere_de(ALPHA_CAMPAGNE_1)
+"""Le critere tel que la passe le publierait a cet alpha. Il n'est plus une
+CONSTANTE depuis l'amendement de SP9 : la porte de puissance depend de l'alpha
+disponible au registre, donc du nombre de crans deja payes."""
 
 
 def livrables(sortie: Path, extension: str) -> list[Path]:
@@ -206,45 +222,202 @@ def test_une_ligne_sans_trade_reste_au_tableau_mais_jamais_au_choix():
     assert lignes[0]["signal"] == "muet" and lignes[0]["n_trades_total"] == 0
     assert lignes[0]["edge_net_par_trade"] is None
     assert lignes[0]["concentration"] == 0.0
-    assert gagnant(lignes) is None
+    assert gagnant(lignes, ALPHA_CAMPAGNE_1) is None
+
+
+def couple_mesure(signal: str, edge: float | None, sigma: float | None = 1.0, n: int = 63,
+                  concentration: float = 0.10, variante: str = "v1",
+                  mediane: float = 40.0) -> dict:
+    """Une ligne d'agregat reduite a ce que la porte LIT.
+
+    `mediane_trades_par_fold` y figure toujours — la passe la MESURE encore et
+    l'imprime — mais l'amendement de SP9 l'a retiree du critere : elle vaut 40 par
+    defaut ici precisement pour qu'aucun test de la porte ne puisse dependre d'elle
+    sans le dire. Ce qui decide desormais, c'est `sigma_edges` et `n_trades_total`,
+    d'ou sort l'effet minimal detectable oppose a l'edge.
+    """
+    return {"signal": signal, "variante": variante, "edge_net_par_trade": edge,
+            "sigma_edges": sigma, "n_trades_total": n,
+            "mediane_trades_par_fold": mediane, "concentration": concentration}
 
 
 def test_le_gagnant_respecte_les_trois_criteres_ou_n_existe_pas():
-    base = {"mediane_trades_par_fold": 40.0, "concentration": 0.10}
     lignes = [
-        {"signal": "a", "variante": "v1", "edge_net_par_trade": 0.9, **base},
-        {"signal": "b", "variante": "v1", "edge_net_par_trade": 1.5,
-         "mediane_trades_par_fold": 10.0, "concentration": 0.10},   # trop peu de trades
-        {"signal": "c", "variante": "v1", "edge_net_par_trade": 1.2,
-         "mediane_trades_par_fold": 40.0, "concentration": 0.35},   # trop concentre
+        couple_mesure("a", 0.9),
+        # edge plus haut, mais l'effet detectable a ce sigma vaut 2,88 : la
+        # campagne ne pourrait pas voir cet edge-la. Sous l'ancienne barre, ce
+        # couple etait RECALE pour une raison differente (« trop peu de trades »).
+        couple_mesure("b", 1.5, sigma=6.4),
+        couple_mesure("c", 1.2, concentration=0.35),      # trop concentre
     ]
-    g = gagnant(lignes)
+    g = gagnant(lignes, ALPHA_CAMPAGNE_1)
     assert g["signal"] == "a"                    # le seul dont le meilleur couple passe TOUT
-    assert gagnant([{"signal": "a", "variante": "v", "edge_net_par_trade": 0.3, **base}]) is None
+    assert gagnant([couple_mesure("a", 0.3)], ALPHA_CAMPAGNE_1) is None
 
 
 def test_le_meilleur_couple_d_un_signal_est_celui_qui_le_represente():
     """Le critere porte sur le SIGNAL par son MEILLEUR couple : un couple faible
     du meme signal ne le disqualifie pas, et un couple fort d'un signal recale
     ne le repeche pas."""
-    base = {"mediane_trades_par_fold": 40.0, "concentration": 0.10}
     lignes = [
-        {"signal": "a", "variante": "faible", "edge_net_par_trade": 0.1, **base},
-        {"signal": "a", "variante": "forte", "edge_net_par_trade": 0.8, **base},
-        {"signal": "b", "variante": "forte", "edge_net_par_trade": 2.0,
-         "mediane_trades_par_fold": 40.0, "concentration": 0.90},
+        couple_mesure("a", 0.1, variante="faible"),
+        couple_mesure("a", 0.8, variante="forte"),
+        couple_mesure("b", 2.0, variante="forte", concentration=0.90),
     ]
-    g = gagnant(lignes)
+    g = gagnant(lignes, ALPHA_CAMPAGNE_1)
     assert (g["signal"], g["variante"]) == ("a", "forte")
 
 
 def test_le_gagnant_est_deterministe_en_cas_d_egalite():
     """Aucun depart au hasard ni a l'ordre d'insertion : a edge egal, le nom
     tranche, et deux passes identiques rendent le meme verdict."""
-    base = {"mediane_trades_par_fold": 40.0, "concentration": 0.10, "edge_net_par_trade": 1.0}
-    lignes = [{"signal": "z", "variante": "v", **base}, {"signal": "a", "variante": "v", **base}]
-    assert gagnant(lignes)["signal"] == "a"
-    assert gagnant(list(reversed(lignes)))["signal"] == "a"
+    lignes = [couple_mesure("z", 1.0, variante="v"), couple_mesure("a", 1.0, variante="v")]
+    assert gagnant(lignes, ALPHA_CAMPAGNE_1)["signal"] == "a"
+    assert gagnant(list(reversed(lignes)), ALPHA_CAMPAGNE_1)["signal"] == "a"
+
+
+# --------------------------------------------------------------------------
+# SP9 — L'AMENDEMENT PRE-ENREGISTRE. La barre de frequence (« mediane >= 30
+# trades/fold ») est REMPLACEE par sa raison d'etre : la puissance. Le diff de
+# ces tests EST le pre-enregistrement — les epinglages de la barre 30 ont ete
+# retires ici et remplaces, avant la seule mesure qui compte (la campagne).
+# --------------------------------------------------------------------------
+
+
+def test_l_amendement_remplace_la_barre_de_frequence_par_la_puissance():
+    """La porte amendee : `EMD(stdev(edges du couple), n, alpha) <= edge`.
+
+    L'ancienne constante n'existe PLUS. La laisser vivre a cote de la porte
+    amendee laisserait croire qu'une des deux barres s'applique encore, et un
+    lecteur du tableau ne saurait pas laquelle a recale quoi.
+
+    Le cas construit est celui de la cellule vedette de l'exploratoire, aux
+    ordres de grandeur mesures : sigma 6,4 %/trade, n = 63, alpha de campagne
+    0,00625 — l'effet detectable vaut 2,88 %/trade. Un edge de 3,0 le franchit
+    (la campagne PEUT voir cet edge-la) ; un edge de 0,6 ne le franchit pas, et
+    ce n'est pas une absence d'edge, c'est une absence de puissance.
+    """
+    assert not hasattr(mesurer_signaux, "TRADES_MINIMUM_MEDIAN")
+    emd = effet_minimal_detectable(6.4, 63, ALPHA_CAMPAGNE_1)
+    assert 2.88 < emd < 2.89, emd
+    assert mesurer_signaux.passe_le_critere(
+        couple_mesure("s", 3.0, sigma=6.4), ALPHA_CAMPAGNE_1)
+    assert not mesurer_signaux.passe_le_critere(
+        couple_mesure("s", 0.6, sigma=6.4), ALPHA_CAMPAGNE_1)
+    # La mediane de trades ne decide PLUS rien : a 1 trade par fold de mediane,
+    # un couple assez puissant passe. C'est exactement l'amendement, et c'est
+    # exactement ce que l'ancienne barre interdisait.
+    assert mesurer_signaux.passe_le_critere(
+        couple_mesure("s", 3.0, sigma=6.4, mediane=1.0), ALPHA_CAMPAGNE_1)
+    # Les deux AUTRES barres ne bougent pas : edge >= 0,5 et concentration <= 0,20.
+    assert not mesurer_signaux.passe_le_critere(couple_mesure("s", 0.49), ALPHA_CAMPAGNE_1)
+    assert not mesurer_signaux.passe_le_critere(
+        couple_mesure("s", 3.0, concentration=0.21), ALPHA_CAMPAGNE_1)
+
+
+PHRASES_DU_PRE_ENREGISTREMENT = (
+    "première retouche d'un critère gelé",
+    "pré-enregistré",
+    "la campagne garde TOUTES ses barres intactes",
+)
+"""Le §2 de la spec SP9, verbatim. Il vit dans le docstring de la porte amendee
+parce qu'un amendement qui ne dit pas qu'il en est un se relit, six mois plus
+tard, comme un reglage."""
+
+
+def test_l_amendement_porte_son_pre_enregistrement():
+    """Le risque post-hoc est ECRIT dans le code qui le prend.
+
+    La spec l'exige au mot pres : « Ce paragraphe est reproduit dans le code
+    (docstring de la porte amendée) ». Retirer l'aveu ne casserait rien
+    d'observable — la porte calculerait le meme EMD, la passe rendrait le meme
+    tableau — et c'est precisement la mutation que ce test existe pour mordre.
+    """
+    doc = mesurer_signaux.passe_le_critere.__doc__
+    assert doc is not None
+    for phrase in PHRASES_DU_PRE_ENREGISTREMENT:
+        assert phrase in doc, f"le pre-enregistrement a perdu : {phrase!r}"
+    # L'aveu porte aussi sur ce qu'il ne fait PAS : les barres de la campagne.
+    assert "0/N" in doc and "n'aura excusé aucun verdict" in doc
+
+
+def test_alpha_vient_du_registre_au_moment_de_la_passe(tmp_path):
+    """Alpha n'est pas un litteral : c'est le prix courant d'un verdict.
+
+    Chaque ligne du registre — gels compris — divise le budget par deux. Une
+    porte qui coderait 0,0125 en dur continuerait de juger au prix d'AVANT le
+    re-gel, c'est-a-dire declarerait mesurable un edge que la campagne ne pourra
+    plus voir. Le couple construit ici bascule EXACTEMENT entre les deux alphas :
+    EMD 2,945 a 1 ligne de registre, 3,154 a 2 lignes, pour un edge de 3,0.
+    """
+    chemin = tmp_path / "registre.jsonl"
+    registre = Registre(chemin)
+    registre.enregistrer("h0", 0.025, "gel", "sha", "donnees")
+    assert registre.alpha_disponible() == 0.0125
+    couple = couple_mesure("s", 3.0, sigma=7.0)
+    assert mesurer_signaux.passe_le_critere(couple, registre.alpha_disponible())
+
+    registre.enregistrer("h1", 0.0125, "gel", "sha", "donnees")
+    assert registre.alpha_disponible() == ALPHA_CAMPAGNE_1
+    assert not mesurer_signaux.passe_le_critere(couple, registre.alpha_disponible())
+
+
+def test_la_passe_lit_l_alpha_du_registre_qu_on_lui_donne(tmp_path):
+    """Le cablage, de bout en bout : l'alpha imprime au livrable est celui du
+    registre passe a la passe, et le critere publie le porte."""
+    racine, fold, _paires = marche_et_fold(tmp_path)
+    registre = Registre(tmp_path / "registre.jsonl")
+    registre.enregistrer("h0", 0.025, "gel", "sha", "donnees")
+    registre.enregistrer("h1", 0.0125, "gel", "sha", "donnees")
+    executer_la_passe(racine, [fold], VARIANTES, tmp_path / "out", IDENTITE,
+                      registre=registre)
+    document = json.loads(livrable(tmp_path / "out", "json").read_text())
+    assert document["critere"] == critere_de(ALPHA_CAMPAGNE_1)
+    assert document["critere"]["alpha"] == ALPHA_CAMPAGNE_1
+    assert f"alpha = {ALPHA_CAMPAGNE_1}" in livrable(tmp_path / "out", "md").read_text()
+
+
+def test_moins_de_deux_edges_rend_la_puissance_incalculable_et_recale():
+    """`stdev` exige deux observations : sous ce seuil, il n'y a pas de sigma.
+
+    Un sigma de repli — 0, ou celui d'un autre couple, ou celui du gel — ferait
+    passer pour mesuree une puissance que personne n'a mesuree. Le couple est
+    RECALE, et le tableau dit pourquoi. Un sigma nul (tous les edges egaux)
+    tombe sous la meme regle : ce n'est pas une variance de zero, c'est un
+    echantillon qui n'en porte pas.
+    """
+    for sigma, n in ((None, 1), (None, 0), (0.0, 63)):
+        couple = couple_mesure("s", 3.0, sigma=sigma, n=n)
+        assert mesurer_signaux.effet_detectable(couple, ALPHA_CAMPAGNE_1) is None
+        assert not mesurer_signaux.passe_le_critere(couple, ALPHA_CAMPAGNE_1)
+    assert gagnant([couple_mesure("s", 3.0, sigma=None, n=1)], ALPHA_CAMPAGNE_1) is None
+
+
+def test_le_sigma_du_couple_est_l_ecart_type_D_ECHANTILLON_de_ses_edges():
+    """n-1, jamais n. La difference n'est pas cosmetique a petit n : sur les 63
+    trades de la cellule vedette, l'ecart-type de population sous-estime celui
+    d'echantillon de 0,8 %, donc sous-estime l'EMD — du cote qui fait PASSER.
+
+    Le sigma est celui du COUPLE, mesure par la passe elle-meme, et non le sigma
+    de variante scelle au gel : celui-la melange toutes les entrees mecaniques
+    d'un balayage, pas les trades qu'un signal a reellement pris.
+    """
+    edges = [1.0, 2.0, 4.0, 8.0]
+    lignes = agreger({("s", "v", 0): mesure(edges, {0: 0.02}, len(edges),
+                                            {"P00/USDT": len(edges)}, 1)})
+    assert lignes[0]["sigma_edges"] == statistics.stdev(edges)
+    assert lignes[0]["sigma_edges"] != statistics.pstdev(edges)
+    assert lignes[0]["sigma_edges"] != statistics.variance(edges)
+
+
+def test_un_couple_sans_deux_edges_n_a_pas_de_sigma_au_tableau():
+    """L'absence est ECRITE `None`, jamais comblee : une cellule muette et une
+    cellule d'un seul trade n'ont pas d'ecart-type, et le tableau l'imprime."""
+    lignes = agreger({
+        ("muet", "v", 0): mesure([], {}, 0, {}, 0),
+        ("unique", "v", 0): mesure([3.0], {0: 0.03}, 1, {"P00/USDT": 1}, 1),
+    })
+    assert {x["signal"]: x["sigma_edges"] for x in lignes} == {"muet": None, "unique": None}
 
 
 def test_la_passe_de_bout_en_bout_sur_marche_synthetique(tmp_path):
@@ -388,6 +561,13 @@ def test_l_abstention_est_consignee_avec_ses_chiffres(tmp_path):
             assert repr(couple["edge_net_par_trade"]) in tableau
 
 
+SIGMA_RECONSTITUE = 2.5
+"""L'ecart-type des edges de la cellule reelle n'a JAMAIS ete publie : la passe qui
+l'a produite ne le mesurait pas — c'est l'amendement de SP9 qui l'introduit. La
+valeur ci-dessous est donc une reconstitution DECLAREE comme telle, du meme ordre
+que les sigma de variante scelles au gel v1 (1,375). Elle sert a exercer
+l'imputation de la porte de puissance, jamais a documenter la cellule."""
+
 CELLULE_REELLE = {
     "signal": "creux_de_marche", "variante": "12h-tp8-1c1",
     "edge_net_par_trade": 0.31103769858419605,
@@ -397,11 +577,16 @@ CELLULE_REELLE = {
     # et non un zero qui se lirait comme « aucun trade coupe en fin de fold ».
     "censure": None,
     "n_trades_total": 219, "n_folds": 15, "jours_avec_trade": 30,
+    "sigma_edges": SIGMA_RECONSTITUE,
+    "edge_minimal_detectable": effet_minimal_detectable(
+        SIGMA_RECONSTITUE, 219, ALPHA_CAMPAGNE_1),
     "trades_par_paire": {}, "par_fold": [],
 }
 """La seule cellule positive de la passe REELLE, avec ses chiffres exacts. Le
 compte rendu de la branche l'a dite « recalee uniquement sur la frequence » : elle
-manque DEUX barres sur trois, et c'est ce que le verdict doit imprimer."""
+manque DEUX barres sur trois, et c'est ce que le verdict doit imprimer. Sous
+l'amendement de SP9 la seconde barre manquee a CHANGE DE NOM sans changer de
+verdict — ce n'est plus la frequence, c'est la puissance qu'elle approximait."""
 
 
 PREAMBULE = mesurer_signaux.preambule_de_selection(
@@ -435,7 +620,11 @@ def test_le_verdict_impute_nommement_chaque_barre_manquee_avec_son_ecart():
                    {"creux_de_marche": CELLULE_REELLE}, PROVENANCE, PREAMBULE)
     assert "echoue sur 2 critere(s)" in texte
     assert "edge 0.31103769858419605 < 0.5 : manque 0.18896230141580395 pt" in texte
-    assert "mediane 14 < 30 : manque 16 trades" in texte
+    # La seconde barre est la PUISSANCE depuis l'amendement de SP9, et l'ecart est
+    # chiffre comme les autres : « EMD x > edge y », sans arrondi.
+    emd = CELLULE_REELLE["edge_minimal_detectable"]
+    assert f"puissance : EMD {emd!r} > edge 0.31103769858419605" in texte
+    assert "mediane" not in texte.split("echoue sur 2 critere(s) :")[1]
     # La concentration est la seule barre TENUE : elle est chiffree, jamais imputee.
     imputation = texte.split("echoue sur 2 critere(s) :")[1]
     assert "concentration" not in imputation
@@ -1008,7 +1197,8 @@ def _grille_factice() -> dict:
 def _cli(tmp_path) -> list[str]:
     return ["--klines", str(tmp_path / "klines"), "--sortie", str(tmp_path / "out"),
             "--grille", str(tmp_path / "g.json"), "--debut-ms", "0",
-            "--fin-ms", str(400 * JOUR_MS)]
+            "--fin-ms", str(400 * JOUR_MS),
+            "--registre", str(tmp_path / "registre.jsonl")]
 
 
 def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch):
@@ -1016,9 +1206,10 @@ def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch
     l'abstention (1) doit rester discernable du lancement (0)."""
     recu: dict = {}
 
-    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite, declaration):
+    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite, declaration,
+                     registre):
         recu.update(folds=folds, variantes=variantes, sortie=racine_sortie,
-                    identite=identite, declaration=declaration)
+                    identite=identite, declaration=declaration, registre=registre)
         return {"lignes": [], "gagnant": recu.get("verdict"), "ts_max_consomme": 0}
 
     monkeypatch.setattr(mesurer_signaux, "charger_grille", lambda _c: _grille_factice())
@@ -1038,6 +1229,9 @@ def test_la_cli_rend_zero_sur_gagnant_et_un_sur_abstention(tmp_path, monkeypatch
     assert recu["identite"].exploratoire is False
     # `--grille` : la passe GELEE garde son jeu, son cout et son absence de bandeau.
     assert recu["declaration"] == mesurer_signaux.DECLARATION_GELEE
+    # L'alpha de la porte de puissance vient du registre DESIGNE, jamais d'un
+    # litteral : `--registre` le route, et son defaut est le registre reel.
+    assert recu["registre"].chemin == tmp_path / "registre.jsonl"
 
 
 def test_la_cli_rend_deux_quand_une_garde_tombe(tmp_path, monkeypatch):
@@ -1478,8 +1672,10 @@ def test_la_cli_hypothetique_sert_la_declaration_du_document(tmp_path, monkeypat
     s'annoncer."""
     recu: dict = {}
 
-    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite, declaration):
-        recu.update(variantes=variantes, identite=identite, declaration=declaration)
+    def fausse_passe(racine_klines, folds, variantes, racine_sortie, identite, declaration,
+                     registre):
+        recu.update(variantes=variantes, identite=identite, declaration=declaration,
+                    registre=registre)
         return {"lignes": [], "gagnant": None, "ts_max_consomme": 0}
 
     monkeypatch.setattr(mesurer_signaux, "executer_la_passe", fausse_passe)

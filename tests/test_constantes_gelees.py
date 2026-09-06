@@ -14,6 +14,14 @@ mutation du defaut `k` de `heures_favorables` 3 -> 24, la saisonnalite tirait
 24 h sur 24, cessant d'etre un signal de seance, et la suite restait verte elle
 aussi. Une derive de constante gelee doit MORDRE, pas passer.
 
+SP9 amende UNE de ces barres et une seule : la barre de frequence
+(`TRADES_MINIMUM_MEDIAN = 30`) est REMPLACEE par sa raison d'etre, la puissance.
+Le diff de ces epinglages EST le pre-enregistrement de l'amendement — c'est
+pour cela qu'on ne le retire pas en silence : l'ancienne constante doit avoir
+DISPARU, et le test l'exige explicitement. Les deux autres barres de la passe
+(edge 0,5 %/trade, concentration 0,20) et TOUTES les barres de la campagne ne
+bougent pas.
+
 L'egalite est verbatim, jamais un encadrement : c'est le point du test. Les
 defauts de signature sont lus par `inspect`, parce que c'est le defaut lui-meme
 qu'une mutation deplace.
@@ -33,6 +41,7 @@ from tbot.strategie.seuils import (
 )
 from tbot.strategie.signaux import NOMS_SIGNAUX
 from tbot.validation import campagne
+from tbot.validation.verdict import PUISSANCE_DEFAUT
 
 
 def defaut(fonction, parametre: str):
@@ -44,24 +53,51 @@ def defaut(fonction, parametre: str):
     return valeur
 
 
-def test_les_trois_barres_du_critere_de_lancement_sont_celles_de_la_spec():
-    """§6 : edge net train >= 0,5 %/trade, mediane >= 30 trades/fold,
-    concentration <= 20 %. La derive qui passait la suite est exactement celle
-    qui transforme l'abstention reelle (+0,311 %/trade, mediane 14) en GAGNANT."""
+def test_les_deux_barres_INCHANGEES_du_critere_de_lancement():
+    """§6 : edge net train >= 0,5 %/trade, concentration <= 20 %. Ces deux-la ne
+    bougent PAS — l'amendement de SP9 ne touche que la troisieme.
+
+    La derive qui passait la suite est exactement celle qui transforme
+    l'abstention reelle (+0,311 %/trade) en GAGNANT : relacher l'edge a 0,31
+    suffirait a lui seul."""
     assert mesurer_signaux.EDGE_MINIMAL_PCT == 0.5
-    assert mesurer_signaux.TRADES_MINIMUM_MEDIAN == 30
     assert mesurer_signaux.CONCENTRATION_MAX == 0.20
+
+
+def test_la_barre_de_frequence_a_DISPARU_au_profit_de_la_puissance():
+    """L'amendement pre-enregistre de SP9, epingle par son ABSENCE.
+
+    « mediane >= 30 trades/fold » etait une heuristique de puissance : elle
+    garantissait assez de tirages pour qu'un PETIT edge soit detectable. Elle est
+    remplacee par la puissance elle-meme — `EMD(sigma du couple, n, alpha) <=
+    edge`. La laisser vivre a cote de la nouvelle porte laisserait deux barres
+    coexister sans qu'on sache laquelle a recale quoi ; ce test exige donc que la
+    constante ait disparu, et il MORD si quelqu'un la remet.
+
+    Ce diff est le pre-enregistrement visible : il est ecrit AVANT la campagne 1,
+    la seule mesure qui compte, sur des donnees jamais vues.
+    """
+    assert not hasattr(mesurer_signaux, "TRADES_MINIMUM_MEDIAN")
+    assert "trades_minimum_median" not in mesurer_signaux.critere_de(0.00625)
 
 
 def test_le_critere_publie_est_exactement_le_critere_applique():
     """Source unique : le dictionnaire imprime au tableau EST celui que
     `passe_le_critere` oppose. Un tableau qui annoncerait une autre barre que
-    celle appliquee serait un faux."""
-    assert mesurer_signaux.CRITERE == {
+    celle appliquee serait un faux.
+
+    Il n'est plus une CONSTANTE : la porte de puissance depend de l'alpha
+    disponible au registre, donc du nombre de crans deja payes. Le critere est
+    donc une FONCTION de cet alpha, et le livrable imprime l'alpha qu'il a
+    reellement oppose."""
+    assert mesurer_signaux.critere_de(0.00625) == {
         "edge_minimal_pct": 0.5,
-        "trades_minimum_median": 30,
+        "alpha": 0.00625,
+        "puissance": PUISSANCE_DEFAUT,
         "concentration_max": 0.20,
     }
+    assert PUISSANCE_DEFAUT == 0.80
+    assert mesurer_signaux.critere_de(0.0125)["alpha"] == 0.0125
 
 
 def test_le_cout_aller_retour_de_la_passe_est_le_plancher_de_la_spec():

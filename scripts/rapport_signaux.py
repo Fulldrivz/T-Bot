@@ -117,7 +117,8 @@ def _lignes_du_tableau(lignes: list[dict]) -> list[str]:
         f"| `{x['signal']}` | `{x['variante']}` | {en_texte(x['edge_net_par_trade'])} "
         f"| {en_texte(x['mediane_trades_par_fold'])} | {en_texte(x['concentration'])} "
         f"| {x['n_trades_total']} | {_folds_avec_trade(x)} / {x['n_folds']} "
-        f"| {en_texte(x['censure'])} |"
+        f"| {en_texte(x['censure'])} | {en_texte(x['sigma_edges'])} "
+        f"| {en_texte(x['edge_minimal_detectable'])} |"
         for x in lignes
     ]
 
@@ -144,9 +145,11 @@ def _exclusions_en_texte(exclusions: list[dict]) -> list[str]:
 
 
 def _chiffres(couple: dict) -> str:
-    return (f"edge {en_texte(couple['edge_net_par_trade'])} %/trade, mediane "
-            f"{en_texte(couple['mediane_trades_par_fold'])} trades/fold, concentration "
-            f"{en_texte(couple['concentration'])}")
+    return (f"edge {en_texte(couple['edge_net_par_trade'])} %/trade, EMD "
+            f"{en_texte(couple['edge_minimal_detectable'])} (sigma "
+            f"{en_texte(couple['sigma_edges'])} sur {couple['n_trades_total']} trades), "
+            f"mediane {en_texte(couple['mediane_trades_par_fold'])} trades/fold, "
+            f"concentration {en_texte(couple['concentration'])}")
 
 
 def _barres_manquees(couple: dict, critere: dict) -> list[str]:
@@ -160,6 +163,13 @@ def _barres_manquees(couple: dict, critere: dict) -> list[str]:
     ecart relatif plus grand que celui de la frequence. Un « non » dont on ne peut
     pas relire SUR QUOI il a manque n'est pas une mesure.
 
+    La barre de PUISSANCE s'impute comme les autres depuis l'amendement de SP9 :
+    « EMD x > edge y », chiffre. Elle remplace l'ancienne barre de frequence, dont
+    l'imputation disait « mediane 14 < 30 » — un compte de trades la ou ce qui
+    manquait etait la capacite a distinguer l'edge du bruit. Une puissance
+    INCALCULABLE (moins de deux edges, ou un sigma nul) se dit telle quelle : elle
+    n'est pas une puissance nulle, et le tableau ne doit pas la faire lire ainsi.
+
     Aucun arrondi ici non plus : l'ecart est rendu par `en_texte`, comme les
     chiffres qu'il commente.
     """
@@ -168,10 +178,15 @@ def _barres_manquees(couple: dict, critere: dict) -> list[str]:
     if edge < barre:
         manquees.append(f"edge {en_texte(edge)} < {en_texte(barre)} : "
                         f"manque {en_texte(barre - edge)} pt")
-    mediane, plancher = couple["mediane_trades_par_fold"], critere["trades_minimum_median"]
-    if mediane < plancher:
-        manquees.append(f"mediane {en_texte(mediane)} < {en_texte(plancher)} : "
-                        f"manque {en_texte(plancher - mediane)} trades")
+    emd = couple["edge_minimal_detectable"]
+    if emd is None:
+        manquees.append(
+            f"puissance incalculable : {couple['n_trades_total']} trade(s) et sigma "
+            f"{en_texte(couple['sigma_edges'])} — l'ecart-type d'echantillon des edges "
+            "n'existe pas, et aucun sigma de repli ne le remplace")
+    elif emd > edge:
+        manquees.append(f"puissance : EMD {en_texte(emd)} > edge {en_texte(edge)} : "
+                        f"manque {en_texte(emd - edge)} pt")
     concentration, plafond = couple["concentration"], critere["concentration_max"]
     if concentration > plafond:
         manquees.append(f"concentration {en_texte(concentration)} > {en_texte(plafond)} : "
@@ -282,9 +297,14 @@ def _entete(geometrie: dict, critere: dict, preuves: list[dict], ts_max,
         "comparaison ment. Exclusion disclosee, jamais substitution silencieuse.", "",
         *_exclusions_en_texte(exclusions), "",
         "## Critere de lancement, gele AVANT toute mesure", "",
-        f"edge >= {critere['edge_minimal_pct']} %/trade ET mediane >= "
-        f"{critere['trades_minimum_median']} trades/fold ET concentration <= "
-        f"{critere['concentration_max']}.", "",
+        f"edge >= {critere['edge_minimal_pct']} %/trade ET puissance suffisante — "
+        f"`effet_minimal_detectable(sigma du couple, n, alpha = {critere['alpha']})` a "
+        f"puissance {critere['puissance']} doit tenir SOUS l'edge mesure — ET concentration "
+        f"<= {critere['concentration_max']}.", "",
+        "La barre de puissance est l'AMENDEMENT PRE-ENREGISTRE de SP9 : elle remplace "
+        "« mediane >= 30 trades/fold », qui l'approximait. L'alpha est celui du registre au "
+        "moment de la passe — chaque cran deja paye durcit la barre. Les deux autres barres "
+        "n'ont pas bouge, et AUCUNE barre de la campagne n'a bouge.", "",
     ]
 
 
@@ -304,8 +324,9 @@ def rendre(resultat: dict, geometrie: dict, critere: dict,
                  resultat["paires_ecartees_par_fold"], preambule, bandeau),
         "## Tableau brut", "",
         "| Signal | Variante | Edge net %/trade | Mediane trades/fold | Concentration "
-        "| Trades totaux | Folds avec trade / mesures | Censure fin_de_fold |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Trades totaux | Folds avec trade / mesures | Censure fin_de_fold "
+        "| Sigma des edges | EMD (edge minimal detectable) |",
+        "|---|---|---|---|---|---|---|---|---|---|",
         *_lignes_du_tableau(resultat["lignes"]), "", "## Verdict", "",
         *_verdict_en_texte(resultat["gagnant"], representants, critere), "",
     ])

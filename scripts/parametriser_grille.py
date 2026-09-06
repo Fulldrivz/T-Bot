@@ -78,23 +78,18 @@ RAPPORTS = {"2:1": 2.0, "1:1": 1.0}
 HORIZONS_LONGS_MS = {"1j": 86_400_000, "3j": 259_200_000, "7j": 604_800_000}
 ECHELLES_TP_LONGUES_PCT = (8.0, 25.0)
 RAPPORT_LONG = "1:1"
-"""L'AJOUT de SP9, et rien de plus : {1 j, 3 j, 7 j} x TP {8, 25} x ratio 1:1.
+"""L'AJOUT de SP9, et rien de plus : {1 j, 3 j, 7 j} x TP {8, 25} x ratio 1:1 — les six
+variantes de la declaration exploratoire du 2026-09-04, celles dont la passe n°4 a mesure
+le gradient (+0,93 a +3,27 %/trade net). Le gel v2 les scelle toutes les six : retenir les
+seules gagnantes serait choisir la grille apres avoir vu les rendements.
 
-Ce sont exactement les six variantes de la declaration exploratoire du 2026-09-04,
-celles dont la passe n°4 a mesure le gradient (+0,93 a +3,27 %/trade net). Le gel v2
-les scelle toutes les six, sans en retirer aucune — retenir les seules gagnantes
-serait choisir la grille apres avoir vu les rendements.
+Le balayage HISTORIQUE ne bouge pas d'une combinaison, ni d'une place, pour que le tableau
+et les artefacts v1 restent comparables. `3j-tp8-1c1` appartient DEJA aux deux jeux (3 j =
+72 h, TP 8 %, 1:1) : elle est mesuree une fois, jamais deux — deux lignes homonymes au
+tableau, et `--geler` ne saurait plus laquelle il scelle.
 
-Le balayage HISTORIQUE ne bouge pas d'une combinaison : ses 32 points restent
-mesures, dans le meme ordre, pour que le tableau et les artefacts v1 restent
-comparables aux nouveaux. `3j-tp8-1c1` appartient DEJA aux deux jeux (3 j = 72 h,
-TP 8 %, 1:1) : la combinaison est mesuree une fois, jamais deux — un doublon
-donnerait deux lignes homonymes au tableau, et `--geler` ne saurait plus laquelle
-il scelle.
-
-Le ratio 2:1 n'est pas balaye aux horizons longs : la declaration ne le porte pas,
-et l'ajouter ici mesurerait six cellules que personne n'a declarees avant de voir
-les donnees."""
+Le ratio 2:1 n'est pas balaye aux horizons longs : la declaration ne le porte pas, et
+l'ajouter mesurerait six cellules que personne n'a declarees avant de voir les donnees."""
 
 RACINE = Path(__file__).resolve().parent.parent / "data" / "klines"
 TABLEAU = RACINE.parent / "grille_candidate.md"
@@ -280,8 +275,14 @@ def sorties_de(racine: Path) -> tuple[Path, Path, Path]:
             base / "grille_mesures.json")
 
 
-def declarer_le_gel(registre: Registre, hash_du_gel: str, provenance: dict) -> float | None:
+def declarer_le_gel(registre: Registre, hash_du_gel: str, provenance: dict,
+                    note: str | None = None) -> float | None:
     """Ecrit la ligne de gel au registre. Rend l'alpha consomme, ou None si deja declaree.
+
+    `note` est le TEXTE que la declaration porte au registre — pour le re-gel v2, le
+    paragraphe post-hoc du §2 de SP9, que la spec exige « dans le code ET dans le
+    registre au moment du re-gel ». Un gel deja declare n'en ecrit aucune : la ligne
+    existe, elle est append-only, et rien ne se recrit par-dessus.
 
     Sans elle, `verifier_avant_run` levait « aucune campagne enregistree : rien a
     verifier » et la chaine documentee — `--geler` puis `lancer_campagne.py` — sortait en
@@ -298,12 +299,13 @@ def declarer_le_gel(registre: Registre, hash_du_gel: str, provenance: dict) -> f
         return None
     alpha = registre.alpha_disponible()
     registre.enregistrer(hash_du_gel, alpha, VERDICT_GEL, provenance["sha_git"],
-                         provenance["hash_donnees"])
+                         provenance["hash_donnees"], note=note)
     return alpha
 
 
 def geler(noms: list[str], chemin: Path = GRILLE_GELEE, tableau: Path = TABLEAU,
-          mesures: Path = MESURES, registre: Path = REGISTRE) -> dict:
+          mesures: Path = MESURES, registre: Path = REGISTRE,
+          note: str | None = None) -> dict:
     """Ecrit la grille gelee, sa provenance, et DECLARE le gel au registre.
 
     Le budget S7.3 tient 4 a 6 variantes : au-dela, Romano-Wolf mange l'effet cherche.
@@ -340,7 +342,7 @@ def geler(noms: list[str], chemin: Path = GRILLE_GELEE, tableau: Path = TABLEAU,
                "provenance": provenance}
     contenu["hash_gel"] = hash_gel(contenu)
     chemin.write_text(json.dumps(contenu, sort_keys=True, indent=2) + "\n")
-    alpha = declarer_le_gel(Registre(registre), contenu["hash_gel"], provenance)
+    alpha = declarer_le_gel(Registre(registre), contenu["hash_gel"], provenance, note)
     print(f"Gel declare au registre {registre} : alpha consomme {alpha}" if alpha is not None
           else f"Gel deja declare au registre {registre} : aucun cran d'alpha consomme")
     return contenu
@@ -360,13 +362,18 @@ def main(argv: list[str] | None = None) -> int:
     # permettrait de le reconstituer. Le defaut reste l'historique, pour compat.
     parseur.add_argument("--sortie-gel", type=Path, default=None, metavar="CHEMIN",
                          help="ou ecrire le document gele (defaut : data/grille_gelee.json)")
+    # Le texte que la declaration porte au registre, append-only : c'est la seule
+    # occasion de l'ecrire. Un re-gel qui amende un critere doit y consigner son
+    # pre-enregistrement, sans quoi l'omission devient definitive.
+    parseur.add_argument("--note", default=None, metavar="TEXTE",
+                         help="texte consigne dans la ligne de declaration du registre")
     args = parseur.parse_args(argv)
     tableau, gelee, mesures = sorties_de(args.racine)
     if args.sortie_gel is not None:
         gelee = args.sortie_gel
     if args.geler is not None:
         contenu = geler(args.geler, chemin=gelee, tableau=tableau, mesures=mesures,
-                        registre=args.registre)
+                        registre=args.registre, note=args.note)
         print(f"Grille gelee dans {gelee} — hash de gel {contenu['hash_gel']}")
         return 0
     lignes, preuves, agregats, provenance = mesurer(args.racine, args.paires)

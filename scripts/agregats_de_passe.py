@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ce qu'une passe COMPTE : l'univers mesurable de chaque fold, puis les agregats.
+"""Ce qu'une passe COMPTE et PROUVE : univers mesurable, agregats, etancheite, puissance.
 
 Range a part de `mesurer_signaux` comme `decomposition_signaux` et `rapport_signaux`
 le sont deja, et pour une raison de meme nature : ici « ce que les mesures donnent »,
@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.armement_signaux import univers_mesurable  # noqa: E402
 from scripts.decomposition_signaux import cumul_par_paire, par_fold  # noqa: E402
 from scripts.jeu_de_passe import pseudo_fold  # noqa: E402
-from tbot.validation.folds import Fold  # noqa: E402
+from tbot.validation.folds import JOUR_MS, Fold  # noqa: E402
 from tbot.validation.marche_du_fold import paires_du_fold  # noqa: E402
 from tbot.validation.verdict import effet_minimal_detectable  # noqa: E402
 
@@ -111,6 +111,33 @@ def agreger(par_couple: dict[tuple, dict]) -> list[dict]:
     return lignes
 
 
+def etancheite_par_fold(par_couple: dict[tuple, dict], folds: list[Fold]) -> list[dict]:
+    """La preuve d'etancheite, FOLD PAR FOLD — parce que l'invariant est par fold.
+
+    Un `min(train_fin)` global serait FAUX sous folds glissants : le train du fold k
+    commence 30k jours plus tard, donc le jeu de son pseudo-fold (jours 61 a 90 de SON
+    train) depasse le `train_fin` du fold 0 des k = 1, et la garde tuait la passe reelle
+    alors qu'aucune mesure ne fuyait. Les trains de folds differents se chevauchent par
+    construction du glissement, et c'est legitime ; ce qui ne l'est pas, c'est qu'une
+    mesure sorte du train de SON PROPRE fold. Leve en nommant le fold fautif.
+    """
+    frontieres = {f.index: f.train_fin_ms for f in folds}
+    preuves = []
+    for index in sorted(frontieres):
+        frontiere = frontieres[index]
+        ts_max = max((m["ts_max"] for (_s, _v, k), m in par_couple.items()
+                      if k == index and m["ts_max"] is not None), default=None)
+        if ts_max is not None and ts_max >= frontiere:
+            raise ValueError(
+                f"etancheite rompue au fold {index} : dernier horodatage consomme {ts_max} "
+                f">= {frontiere}, la frontiere de SON train — la passe aurait vu ce que la "
+                "campagne doit juger sur ce fold")
+        preuves.append({
+            "fold": index, "ts_max": ts_max, "train_fin_ms": frontiere,
+            "marge_jours": None if ts_max is None else (frontiere - ts_max) / JOUR_MS})
+    return preuves
+
+
 def effet_detectable(ligne: dict, alpha: float) -> float | None:
     """L'edge le plus PETIT que ce couple aurait pu distinguer du bruit, ou None.
 
@@ -131,4 +158,4 @@ def effet_detectable(ligne: dict, alpha: float) -> float | None:
     return effet_minimal_detectable(sigma, n, alpha)
 
 
-__all__ = ["agreger", "effet_detectable", "univers_par_fold"]
+__all__ = ["agreger", "effet_detectable", "etancheite_par_fold", "univers_par_fold"]

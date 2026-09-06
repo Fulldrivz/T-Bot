@@ -110,6 +110,28 @@ CONSTANTE depuis l'amendement de SP9 : la porte de puissance depend de l'alpha
 disponible au registre, donc du nombre de crans deja payes."""
 
 
+@pytest.fixture(autouse=True)
+def registre_de_passe(tmp_path, monkeypatch):
+    """AUCUN test de ce fichier ne lit le registre REEL du depot.
+
+    Le defaut d'`executer_la_passe` est le registre du depot — c'est le ruling, et
+    c'est juste en production : l'alpha de la porte de puissance est le prix qu'une
+    campagne paierait aujourd'hui. Mais un test qui l'emprunte fait dependre son
+    verdict d'un fichier hors `git`, que le re-gel v2 va precisement allonger : le
+    meme test rendrait deux resultats avant et apres un geste du controleur, et rien
+    ne le dirait. Le defaut est donc REDIRIGE, ici et pour tout le fichier, vers un
+    journal de `tmp_path` a DEUX lignes — le gel v1 et le re-gel v2 — dont
+    `alpha_disponible` vaut exactement `ALPHA_CAMPAGNE_1`.
+    """
+    chemin = tmp_path / "registre_de_passe.jsonl"
+    registre = Registre(chemin)
+    for numero in range(2):
+        registre.enregistrer(f"h{numero}", 0.0, "gel", "sha", "donnees")
+    assert registre.alpha_disponible() == ALPHA_CAMPAGNE_1
+    monkeypatch.setattr(mesurer_signaux, "REGISTRE", chemin)
+    return registre
+
+
 def livrables(sortie: Path, extension: str) -> list[Path]:
     """Les livrables ecrits sous `sortie`, par ordre de numero de passe."""
     return sorted(Path(sortie).glob(f"signaux_candidats_*.{extension}"))
@@ -391,6 +413,56 @@ def test_moins_de_deux_edges_rend_la_puissance_incalculable_et_recale():
         assert mesurer_signaux.effet_detectable(couple, ALPHA_CAMPAGNE_1) is None
         assert not mesurer_signaux.passe_le_critere(couple, ALPHA_CAMPAGNE_1)
     assert gagnant([couple_mesure("s", 3.0, sigma=None, n=1)], ALPHA_CAMPAGNE_1) is None
+
+
+def test_un_registre_VIDE_ou_ABSENT_arrete_la_porte_de_puissance(tmp_path):
+    """Le sens de l'ecart n'est PAS toujours durcissant : un registre perdu OUVRE.
+
+    `Registre.campagnes()` rend une liste vide quand le fichier manque, sans lever,
+    et `alpha_disponible` rendrait alors 0,025 — la barre la plus lache du projet.
+    Le couple construit ici le montre : sigma 8,0 / n 64 donne un EMD de 3,083 a
+    registre perdu, 3,339 a une ligne, 3,576 a deux. Un edge de 3,2 PASSERAIT sur le
+    journal perdu et manque la porte dans les deux cas reels. Meme esprit que la
+    garde du lanceur : sans declaration prealable, il n'existe pas d'alpha a opposer.
+    """
+    perdu = couple_mesure("s", 3.2, sigma=8.0, n=64)
+    assert mesurer_signaux.passe_le_critere(perdu, 0.025), "le cas n'est pas ouvrant"
+    assert not mesurer_signaux.passe_le_critere(perdu, 0.0125)
+    assert not mesurer_signaux.passe_le_critere(perdu, ALPHA_CAMPAGNE_1)
+
+    absent = Registre(tmp_path / "jamais_ecrit.jsonl")
+    assert absent.campagnes() == [] and absent.alpha_disponible() == 0.025
+    with pytest.raises(ValueError, match="aucune ligne au registre"):
+        mesurer_signaux.alpha_de_la_porte(absent)
+    vide = tmp_path / "vide.jsonl"
+    vide.write_text("")
+    with pytest.raises(ValueError, match="aucune ligne au registre"):
+        mesurer_signaux.alpha_de_la_porte(Registre(vide))
+
+
+def test_la_passe_refuse_de_tourner_sur_un_registre_perdu(tmp_path):
+    """La garde tombe AVANT toute mesure et n'ecrit aucun livrable : un tableau
+    produit sur un alpha de repli se relirait plus tard comme une mesure valide.
+
+    Le marche n'est meme pas prepare : si la garde tombait plus tard, la passe
+    mourrait au chargement des klines — une autre erreur, un autre message."""
+    fold = Fold(0, 0, TRAIN_JOURS * JOUR_MS, TRAIN_JOURS * JOUR_MS + JOUR_MS,
+                TRAIN_JOURS * JOUR_MS + 31 * JOUR_MS)
+    with pytest.raises(ValueError, match="aucune ligne au registre"):
+        executer_la_passe(tmp_path / "klines", [fold], VARIANTES, tmp_path / "out", IDENTITE,
+                          registre=Registre(tmp_path / "jamais_ecrit.jsonl"))
+    assert livrables(tmp_path / "out", "md") == []
+    assert livrables(tmp_path / "out", "json") == []
+
+
+def test_la_cli_rend_une_garde_sur_un_registre_perdu(tmp_path, monkeypatch):
+    """Code 2, jamais 1 : un journal absent n'est pas « aucun signal ne passe »."""
+    monkeypatch.setattr(mesurer_signaux, "charger_grille", lambda _c: _grille_factice())
+    argv = ["--klines", str(tmp_path / "klines"), "--sortie", str(tmp_path / "out"),
+            "--grille", str(tmp_path / "g.json"), "--debut-ms", "0",
+            "--fin-ms", str(400 * JOUR_MS),
+            "--registre", str(tmp_path / "jamais_ecrit.jsonl")]
+    assert mesurer_signaux.main(argv) == CODE_GARDE
 
 
 def test_le_sigma_du_couple_est_l_ecart_type_D_ECHANTILLON_de_ses_edges():

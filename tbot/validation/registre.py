@@ -82,6 +82,7 @@ class Registre:
         sha_git: str,
         hash_donnees: str,
         fenetre: tuple[int, int] | None = None,
+        note: str | None = None,
     ) -> int:
         """Ajoute une ligne et rend son numero de campagne.
 
@@ -96,7 +97,22 @@ class Registre:
 
         Les deux cles sont TOUJOURS ecrites, `null` comprises : une ligne de declaration de
         gel n'a pas de fenetre executee, et un schema stable se relit sans deviner.
+
+        `note` est un TEXTE LIBRE, et la seule cle OPTIONNELLE de la ligne. Le §2 de SP9
+        exige que l'amendement pre-enregistre soit reproduit « dans le code (docstring de la
+        porte amendee) ET dans le registre au moment du re-gel » : le schema n'avait aucun
+        champ pour le porter, et le journal etant append-only, geler sans lui aurait rendu
+        l'omission definitive. La cle est OMISE quand rien n'est dit, plutot qu'ecrite
+        `null` : les lignes deja consignees ne la portent pas, et un lecteur qui les relit
+        ne doit voir aucun changement. Aucune longueur maximale — un plafond arbitraire
+        tronquerait justement le paragraphe qu'on exige d'ecrire. Une note BLANCHE leve :
+        elle annoncerait une declaration la ou il n'y en a aucune, et ne rien declarer
+        s'ecrit en omettant le parametre.
         """
+        if note is not None and not note.strip():
+            raise ValueError(
+                "note blanche au registre : une chaine vide annoncerait une declaration la "
+                "ou il n'y en a aucune — ne rien declarer s'ecrit en omettant `note`")
         numero = len(self.campagnes())
         ligne = {
             "campagne": numero,
@@ -108,6 +124,8 @@ class Registre:
             "debut_ms": None if fenetre is None else int(fenetre[0]),
             "fin_ms": None if fenetre is None else int(fenetre[1]),
         }
+        if note is not None:
+            ligne["note"] = note
         with self.chemin.open("a") as f:
             f.write(json.dumps(ligne, sort_keys=True) + "\n")
         return numero

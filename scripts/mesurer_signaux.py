@@ -53,7 +53,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # `_univers_par_fold` garde son nom PRIVE au point d'appel : `executer_la_passe` le lit
 # dans les globales de CE module, et c'est par ce nom que la suite le remplace pour
 # exercer la garde d'aval sans marche synthetique.
-from scripts.agregats_de_passe import agreger, effet_detectable  # noqa: E402
+from scripts.agregats_de_passe import (  # noqa: E402
+    agreger,
+    effet_detectable,
+    etancheite_par_fold,
+)
 from scripts.agregats_de_passe import univers_par_fold as _univers_par_fold  # noqa: E402
 from scripts.armement_signaux import fabrique_du_fold  # noqa: E402
 from scripts.decomposition_signaux import mesurer_couple  # noqa: E402
@@ -82,7 +86,7 @@ from scripts.lancer_campagne import charger_grille, variantes_de_grille  # noqa:
 from scripts.rapport_signaux import Identite, ecrire  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
 from tbot.validation.campagne import Variante  # noqa: E402
-from tbot.validation.folds import JOUR_MS, Fold, decouper  # noqa: E402
+from tbot.validation.folds import Fold, decouper  # noqa: E402
 from tbot.validation.registre import Registre  # noqa: E402
 from tbot.validation.verdict import PUISSANCE_DEFAUT  # noqa: E402
 
@@ -150,6 +154,25 @@ def passe_le_critere(ligne: dict, alpha: float) -> bool:
             and emd is not None
             and emd <= ligne["edge_net_par_trade"]
             and ligne["concentration"] <= CONCENTRATION_MAX)
+
+
+def alpha_de_la_porte(registre: Registre) -> float:
+    """L'alpha que la porte de puissance oppose. Un registre VIDE OU ABSENT leve.
+
+    `Registre.campagnes()` rend une liste vide quand le fichier manque — sans lever —
+    et `alpha_disponible` rendrait alors 0,025 : la barre la plus LACHE du projet, sur
+    un journal perdu. Le sens de l'ecart n'est donc pas toujours durcissant, il est
+    OUVRANT : mesure sur un couple a sigma 8,0 / n 64, l'EMD vaut 3,083 a registre
+    perdu contre 3,339 a une ligne et 3,576 a deux — un edge de 3,2 passe la porte
+    dans le premier cas et la manque dans les deux autres. Meme esprit que la garde du
+    lanceur : sans declaration prealable, il n'existe pas d'alpha a opposer.
+    """
+    if not registre.campagnes():
+        raise ValueError(
+            f"aucune ligne au registre {registre.chemin} : sans declaration prealable, il "
+            "n'existe pas d'alpha a opposer, et un journal absent rendrait la barre de "
+            "puissance PLUS LACHE au lieu de l'arreter")
+    return registre.alpha_disponible()
 
 
 def meilleur_couple(lignes: list[dict], signal: str) -> dict | None:
@@ -226,33 +249,6 @@ def _mesurer_les_signaux(
     return par_couple
 
 
-def etancheite_par_fold(par_couple: dict[tuple, dict], folds: list[Fold]) -> list[dict]:
-    """La preuve d'etancheite, FOLD PAR FOLD — parce que l'invariant est par fold.
-
-    Un `min(train_fin)` global serait FAUX sous folds glissants : le train du fold k
-    commence 30k jours plus tard, donc le jeu de son pseudo-fold (jours 61 a 90 de SON
-    train) depasse le `train_fin` du fold 0 des k = 1, et la garde tuait la passe reelle
-    alors qu'aucune mesure ne fuyait. Les trains de folds differents se chevauchent par
-    construction du glissement, et c'est legitime ; ce qui ne l'est pas, c'est qu'une
-    mesure sorte du train de SON PROPRE fold. Leve en nommant le fold fautif.
-    """
-    frontieres = {f.index: f.train_fin_ms for f in folds}
-    preuves = []
-    for index in sorted(frontieres):
-        frontiere = frontieres[index]
-        ts_max = max((m["ts_max"] for (_s, _v, k), m in par_couple.items()
-                      if k == index and m["ts_max"] is not None), default=None)
-        if ts_max is not None and ts_max >= frontiere:
-            raise ValueError(
-                f"etancheite rompue au fold {index} : dernier horodatage consomme {ts_max} "
-                f">= {frontiere}, la frontiere de SON train — la passe aurait vu ce que la "
-                "campagne doit juger sur ce fold")
-        preuves.append({
-            "fold": index, "ts_max": ts_max, "train_fin_ms": frontiere,
-            "marge_jours": None if ts_max is None else (frontiere - ts_max) / JOUR_MS})
-    return preuves
-
-
 def executer_la_passe(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante], racine_sortie: Path,
     identite: Identite, declaration: Declaration = DECLARATION_GELEE,
@@ -275,7 +271,8 @@ def executer_la_passe(
     de detectabilite se durcit a chaque cran paye. Son defaut est le registre REEL
     du depot — c'est le prix qu'une campagne paierait aujourd'hui, et c'est vrai
     aussi en mode exploratoire, ou le tableau n'arme rien mais chiffre ce qu'il
-    faudrait pour armer."""
+    faudrait pour armer. Vide ou absent, il ARRETE la passe : voir
+    `alpha_de_la_porte`."""
     folds, variantes = list(folds), list(variantes)
     if not folds:
         raise ValueError("aucun fold : la passe ne departage rien dans le vide")
@@ -286,7 +283,7 @@ def executer_la_passe(
         raise ValueError(f"index de fold repete dans {indices} : le `run_id` ne porte que "
                          "l'index, deux folds homonymes partageraient leur ledger")
     racine_sortie = Path(racine_sortie)
-    alpha = (Registre(REGISTRE) if registre is None else registre).alpha_disponible()
+    alpha = alpha_de_la_porte(Registre(REGISTRE) if registre is None else registre)
     univers, exclusions = _univers_par_fold(racine_klines, folds)
     par_couple = _mesurer_les_signaux(racine_klines, folds, variantes,
                                       racine_sortie / "bases", univers, declaration)

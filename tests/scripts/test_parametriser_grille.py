@@ -438,6 +438,42 @@ def test_le_gel_ecrit_la_declaration_au_registre(tmp_path):
         PROVENANCE["sha_git"], PROVENANCE["hash_donnees"])
 
 
+def test_la_note_du_gel_est_consignee_au_registre_verbatim(tmp_path):
+    """Le §2 de SP9 exige le paragraphe post-hoc « dans le code ET dans le registre au
+    moment du re-gel ». Le registre est append-only : c'est la SEULE occasion de
+    l'ecrire, et `--geler` est la seule commande qui y ajoute une ligne."""
+    tableau, mesures = passe_mesuree(tmp_path)
+    registre = tmp_path / "registre.jsonl"
+    note = ("Amendement pre-enregistre (SP9 §2) : la barre de frequence des passes est "
+            "remplacee par la puissance qu'elle approximait — EMD <= edge.")
+    geler([c.nom for c in grille_a_balayer()[:4]], chemin=tmp_path / "gelee.json",
+          tableau=tableau, mesures=mesures, registre=registre, note=note)
+    assert Registre(registre).campagnes()[-1]["note"] == note
+
+    # Sans note, la ligne n'en porte pas : le comportement v1 est intact.
+    geler([c.nom for c in grille_a_balayer()[4:8]], chemin=tmp_path / "gelee2.json",
+          tableau=tableau, mesures=mesures, registre=registre)
+    assert "note" not in Registre(registre).campagnes()[-1]
+
+
+def test_la_cli_transmet_la_note_telle_quelle(tmp_path):
+    """`--note` va du terminal a la ligne du journal sans retouche : ni troncature,
+    ni normalisation — c'est la declaration elle-meme."""
+    tableau, gelee, mesures = sorties_de(tmp_path / "klines")
+    tableau.write_text("mesure")
+    mesures.write_text(json.dumps({
+        "agregats": {c.nom: {"sigma_pct": 1.375, "n_trades": 5000}
+                     for c in grille_a_balayer()},
+        "provenance": PROVENANCE,
+    }))
+    registre = tmp_path / "registre.jsonl"
+    note = "premiere retouche d'un critere gele — « pre-enregistre », accents compris"
+    assert main(["--racine", str(tmp_path / "klines"), "--registre", str(registre),
+                 "--note", note, "--geler",
+                 *[c.nom for c in grille_a_balayer()[:4]]]) == 0
+    assert Registre(registre).campagnes()[-1]["note"] == note
+
+
 def test_re_geler_le_meme_document_ne_consomme_pas_un_second_cran(tmp_path):
     """Un cran se paie a la LIGNE. Relancer `--geler` sur le meme document
     retirerait une campagne du budget pour rien."""

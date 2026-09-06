@@ -8,6 +8,8 @@ n'est pas touche — `executer([fold], ...)` est semantiquement identique a l'ap
 groupe (le `run_id` porte deja le fold), et un test le prouve.
 """
 
+import gzip
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -254,6 +256,43 @@ def fabrique_du_fold(
     return fabrique
 
 
+def _tourner_le_journal(racine_bases: Path, index_fold: int) -> Path:
+    """Comprime `journal.sqlite` en flux vers `journal.fold{index_fold}.sqlite.gz`,
+    puis supprime le brut : le fold suivant repart d'un journal neuf.
+
+    Chaque ligne est preservee — ni troncature ni echantillonnage, la doctrine de
+    `journal_campagne` est respectee a la lettre : le plafond refuse d'amputer, la
+    rotation n'ampute rien. Le plafond devient ainsi PAR FOLD par construction : le
+    fichier repart de zero a chaque fold, le `Journal` du harnais le recree a
+    l'ouverture suivante. Le verdict ne lit jamais le journal ; seules les
+    relectures d'audit le font, apres decompression (gunzip).
+
+    Un fichier tourne DEJA PRESENT leve (ValueError nommant le chemin) — meme
+    doctrine que la collision de run_id documentee en tete de `campagne.run_id_de` :
+    deux runs dans le meme repertoire de bases se confondraient. Un `journal.sqlite`
+    ABSENT apres le fold leve aussi, sans rien supprimer : un fold qui n'aurait rien
+    journalise est un incident, pas un cas silencieux. `gzip.open` en flux avec
+    `shutil.copyfileobj` : jamais le fichier entier (plusieurs Go au regime sature)
+    en memoire.
+    """
+    brut = Path(racine_bases) / "journal.sqlite"
+    tourne = Path(racine_bases) / f"journal.fold{index_fold}.sqlite.gz"
+    if tourne.exists():
+        raise ValueError(
+            f"journal deja tourne pour le fold {index_fold} : {tourne} existe deja — "
+            "deux runs dans le meme repertoire de bases se confondraient"
+        )
+    if not brut.exists():
+        raise ValueError(
+            f"journal absent apres le fold {index_fold} : {brut} — un fold qui n'aurait "
+            "rien journalise est un incident, pas un cas silencieux"
+        )
+    with brut.open("rb") as source, gzip.open(tourne, "wb") as destination:
+        shutil.copyfileobj(source, destination)
+    brut.unlink()
+    return tourne
+
+
 def executer_fold_par_fold(
     racine_klines: Path, folds: list[Fold], variantes: list[Variante],
     fabrique_de_fold: Callable[[Fold], FabriqueDeVariante],
@@ -268,6 +307,12 @@ def executer_fold_par_fold(
     et la fabrique de ce fold-la. `executer([fold], ...)` est semantiquement identique a l'appel
     groupe — le `run_id` porte deja le fold, et l'orchestrateur ne cumule rien d'un fold a
     l'autre — et un test le prouve : memes rendements, memes sequences de trades au bit pres.
+
+    Le journal partage du repertoire de bases tourne APRES chaque fold (voir
+    `_tourner_le_journal`) : la campagne 1 a ete arretee par la garde de plafond a
+    10,52 Go apres 19/84 couples, faute de quoi elle en aurait projete ~46 Go. Le
+    verdict ne lit jamais le journal — seules les baselines lisent le ledger — donc
+    la rotation ne change aucun rendement, seulement l'empreinte disque.
     """
     resultats: dict[str, dict[int, ResultatFold]] = {v.nom: {} for v in variantes}
     for fold in folds:
@@ -278,4 +323,5 @@ def executer_fold_par_fold(
         )
         for nom, par_fold in partiel.items():
             resultats[nom].update(par_fold)
+        _tourner_le_journal(racine_bases, fold.index)
     return resultats

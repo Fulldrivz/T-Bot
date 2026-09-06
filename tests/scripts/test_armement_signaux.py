@@ -20,6 +20,10 @@ font pas trois.
 """
 
 import dataclasses
+import gzip
+import re
+import shutil
+import sqlite3
 from pathlib import Path
 
 import numpy as np
@@ -563,3 +567,83 @@ def test_les_signaux_transversaux_elisent_reellement_B_paires_par_jour(tmp_path)
     elues_fortes = {p for p, v in vues.items() if fort.tire(v, ts)}
     assert len(elues_faibles) == len(elues_fortes) == BORNES
     assert not (elues_faibles & elues_fortes)
+
+
+def _comptes_run_id(chemin_sqlite: Path) -> dict[str, int]:
+    """{run_id: nombre de lignes} du journal a ce chemin — l'egalite que le test
+    de rotation oppose porte sur ce dictionnaire ENTIER, pas sur sa somme."""
+    conn = sqlite3.connect(chemin_sqlite)
+    lignes = conn.execute("SELECT run_id, COUNT(*) FROM decisions GROUP BY run_id").fetchall()
+    conn.close()
+    return dict(lignes)
+
+
+def test_la_rotation_preserve_chaque_ligne_du_journal(tmp_path):
+    """2 folds x 2 variantes, sur le marche synthetique de
+    `test_executer_fold_par_fold_rend_le_meme_resultat_que_l_appel_groupe`.
+
+    Apres la boucle : un `journal.fold{i}.sqlite.gz` par fold, aucun
+    `journal.sqlite` brut. En decompressant chaque `.gz`, l'union des
+    (run_id, compte de lignes) egale EXACTEMENT ce que l'appel groupe
+    `campagne.executer` (sans rotation) journalise dans son propre repertoire —
+    egalite stricte par run_id, jamais un simple total qu'une ligne perdue ici
+    et gagnee la pourrait satisfaire sans que rien ne l'ait vu.
+    """
+    preparer_marche(tmp_path, paires=4, n_bougies=3000)
+    racine = tmp_path / "klines"
+    folds, variantes = folds_de_test(2), variantes_de_test(2)
+    fabrique = fabrique_conforme(StrategieToujours)
+    univers = {f.index: paires_du_fold(racine, f) for f in folds}
+
+    campagne.executer(racine, folds, variantes, fabrique, tmp_path / "groupe",
+                      univers_par_fold=univers)
+    attendu = _comptes_run_id(tmp_path / "groupe" / "journal.sqlite")
+    assert attendu, "le journal groupe n'a rien journalise : le test ne mesure plus rien"
+
+    bases = tmp_path / "boucle"
+    executer_fold_par_fold(racine, folds, variantes, lambda _fold: fabrique, bases, univers)
+
+    assert not (bases / "journal.sqlite").exists(), "le brut aurait du etre tourne puis supprime"
+    obtenu: dict[str, int] = {}
+    for fold in folds:
+        tourne = bases / f"journal.fold{fold.index}.sqlite.gz"
+        assert tourne.exists(), f"{tourne} manquant : le fold {fold.index} n'a pas tourne"
+        decompresse = tmp_path / f"decompresse_{fold.index}.sqlite"
+        with gzip.open(tourne, "rb") as source, decompresse.open("wb") as destination:
+            shutil.copyfileobj(source, destination)
+        obtenu.update(_comptes_run_id(decompresse))
+    assert obtenu == attendu
+
+
+def test_un_journal_tourne_deja_present_leve(tmp_path):
+    """Un `journal.fold0.sqlite.gz` deja present AVANT la boucle leve une
+    ValueError nommant le chemin — meme doctrine que la collision de run_id
+    documentee en tete de `campagne.run_id_de` : deux runs dans le meme
+    repertoire de bases se confondraient. Le brut du fold n'est PAS supprime :
+    l'audit survit a l'incident, et le fichier tourne factice n'est pas ecrase.
+    """
+    preparer_marche(tmp_path, paires=4, n_bougies=3000)
+    racine = tmp_path / "klines"
+    folds, variantes = folds_de_test(1), variantes_de_test(1)
+    fabrique = fabrique_conforme(StrategieToujours)
+    univers = {f.index: paires_du_fold(racine, f) for f in folds}
+    bases = tmp_path / "bases"
+    bases.mkdir(parents=True)
+    tourne = bases / "journal.fold0.sqlite.gz"
+    tourne.write_bytes(b"factice")
+
+    with pytest.raises(ValueError, match=re.escape(str(tourne))):
+        executer_fold_par_fold(racine, folds, variantes, lambda _fold: fabrique, bases, univers)
+
+    assert (bases / "journal.sqlite").exists(), "le brut doit survivre a l'incident"
+    assert tourne.read_bytes() == b"factice", "le fichier tourne ne doit jamais etre ecrase"
+
+
+def test_le_journal_absent_apres_le_fold_leve(tmp_path):
+    """Donnee absente leve : un fold qui n'aurait rien journalise est un
+    incident, jamais un cas silencieux — meme quand aucun fichier tourne ne
+    fait deja obstacle."""
+    bases = tmp_path / "bases"
+    bases.mkdir(parents=True)
+    with pytest.raises(ValueError, match="absent"):
+        armement_signaux._tourner_le_journal(bases, 0)

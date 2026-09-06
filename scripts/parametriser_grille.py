@@ -7,6 +7,11 @@ l'avait fait : entre 12 h et 3 j, 5 % des trades separent les deux horizons (455
 « deja couverte » — fait passer de 448,0 a 110,5 trades. Ce script ne raisonne pas : il
 balaie {1 h, 4 h, 12 h, 3 j} x {2 %, 3 %, 5 %, 8 %} x {2:1, 1:1} et rend le tableau.
 
+SP9 lui AJOUTE les horizons longs de la declaration exploratoire — {1 j, 3 j, 7 j} x TP
+{8 %, 25 %} x 1:1 — sans retirer ni deplacer une seule combinaison historique : c'est le
+balayage v1 qui rend les artefacts v1 relisibles, et le gel v2 a besoin des sigma et n
+mesures pour les six variantes qu'il scelle. Voir `RAPPORT_LONG`.
+
 Trois regles gelees ici :
 
   - **La reserve n'est jamais vue.** Les `JOURS_RESERVE` derniers jours de CHAQUE paire
@@ -70,6 +75,27 @@ ECHELLES_TP_PCT = (2.0, 3.0, 5.0, 8.0)
 RAPPORTS = {"2:1": 2.0, "1:1": 1.0}
 """TP:SL. `sl_pct = tp_pct / rapport`."""
 
+HORIZONS_LONGS_MS = {"1j": 86_400_000, "3j": 259_200_000, "7j": 604_800_000}
+ECHELLES_TP_LONGUES_PCT = (8.0, 25.0)
+RAPPORT_LONG = "1:1"
+"""L'AJOUT de SP9, et rien de plus : {1 j, 3 j, 7 j} x TP {8, 25} x ratio 1:1.
+
+Ce sont exactement les six variantes de la declaration exploratoire du 2026-09-04,
+celles dont la passe n°4 a mesure le gradient (+0,93 a +3,27 %/trade net). Le gel v2
+les scelle toutes les six, sans en retirer aucune — retenir les seules gagnantes
+serait choisir la grille apres avoir vu les rendements.
+
+Le balayage HISTORIQUE ne bouge pas d'une combinaison : ses 32 points restent
+mesures, dans le meme ordre, pour que le tableau et les artefacts v1 restent
+comparables aux nouveaux. `3j-tp8-1c1` appartient DEJA aux deux jeux (3 j = 72 h,
+TP 8 %, 1:1) : la combinaison est mesuree une fois, jamais deux — un doublon
+donnerait deux lignes homonymes au tableau, et `--geler` ne saurait plus laquelle
+il scelle.
+
+Le ratio 2:1 n'est pas balaye aux horizons longs : la declaration ne le porte pas,
+et l'ajouter ici mesurerait six cellules que personne n'a declarees avant de voir
+les donnees."""
+
 RACINE = Path(__file__).resolve().parent.parent / "data" / "klines"
 TABLEAU = RACINE.parent / "grille_candidate.md"
 GRILLE_GELEE = RACINE.parent / "grille_gelee.json"
@@ -100,18 +126,30 @@ class Combinaison:
                 "tp_pct": self.barrieres.tp_pct, "sl_pct": self.barrieres.sl_pct}
 
 
+def _combinaison(horizon: str, horizon_ms: int, tp: float, rapport: str) -> Combinaison:
+    """Un point de la grille, nomme par ses trois axes. `sl_pct = tp_pct / rapport`."""
+    return Combinaison(
+        nom=f"{horizon}-tp{tp:g}-{rapport.replace(':', 'c')}", horizon=horizon,
+        horizon_ms=horizon_ms, rapport=rapport,
+        barrieres=Barrieres(tp_pct=tp, sl_pct=tp / RAPPORTS[rapport]))
+
+
 def grille_a_balayer() -> list[Combinaison]:
-    """Les 32 combinaisons balayees. Aucune n'est privilegiee a priori."""
-    return [
-        Combinaison(
-            nom=f"{horizon}-tp{tp:g}-{rapport.replace(':', 'c')}", horizon=horizon,
-            horizon_ms=horizon_ms, rapport=rapport,
-            barrieres=Barrieres(tp_pct=tp, sl_pct=tp / valeur),
-        )
-        for horizon, horizon_ms in HORIZONS_MS.items()
-        for tp in ECHELLES_TP_PCT
-        for rapport, valeur in RAPPORTS.items()
-    ]
+    """Le balayage HISTORIQUE (32 points), puis les LONGUES qu'il ne portait pas.
+
+    Aucune n'est privilegiee a priori, et l'ordre est stable : les 32 historiques
+    d'abord, dans l'ordre exact ou les artefacts v1 les ont vues, les ajouts de SP9
+    ensuite. Une combinaison deja balayee n'est pas remesuree — voir `RAPPORT_LONG`.
+    """
+    historiques = [_combinaison(horizon, horizon_ms, tp, rapport)
+                   for horizon, horizon_ms in HORIZONS_MS.items()
+                   for tp in ECHELLES_TP_PCT
+                   for rapport in RAPPORTS]
+    longues = [_combinaison(horizon, horizon_ms, tp, RAPPORT_LONG)
+               for horizon, horizon_ms in HORIZONS_LONGS_MS.items()
+               for tp in ECHELLES_TP_LONGUES_PCT]
+    deja = {c.nom for c in historiques}
+    return historiques + [c for c in longues if c.nom not in deja]
 
 
 def tronquer_hors_reserve(
@@ -316,8 +354,16 @@ def main(argv: list[str] | None = None) -> int:
                          help="geste de l'operateur : gele 4 a 6 variantes deja mesurees")
     parseur.add_argument("--registre", type=Path, default=REGISTRE,
                          help="registre de multiplicite ou la declaration de gel est ecrite")
+    # Le gel se VERSIONNE : un second gel ecrit un NOUVEAU fichier, l'ancien reste.
+    # Sans ce drapeau, re-geler ecrasait le document que les verdicts deja consignes
+    # nomment par son `hash_gel` — et `data/` n'est pas versionne, donc rien ne
+    # permettrait de le reconstituer. Le defaut reste l'historique, pour compat.
+    parseur.add_argument("--sortie-gel", type=Path, default=None, metavar="CHEMIN",
+                         help="ou ecrire le document gele (defaut : data/grille_gelee.json)")
     args = parseur.parse_args(argv)
     tableau, gelee, mesures = sorties_de(args.racine)
+    if args.sortie_gel is not None:
+        gelee = args.sortie_gel
     if args.geler is not None:
         contenu = geler(args.geler, chemin=gelee, tableau=tableau, mesures=mesures,
                         registre=args.registre)

@@ -7,6 +7,7 @@ reserve — testee plus bas, parce qu'une seule bougie de la reserve entree dans
 l'echantillon ferait du gel un mensonge ex-ante.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -19,12 +20,15 @@ from scripts.parametriser_grille import (
     VERDICT_GEL,
     geler,
     grille_a_balayer,
+    main,
+    mesurer,
     mesurer_combinaison,
     sorties_de,
     tronquer_hors_reserve,
 )
 from tbot.core.types import Candle
 from tbot.data.colonnes import PaireColonnes
+from tbot.data.klines import KlineStore
 from tbot.engine.barrieres import Barrieres
 from tbot.validation.registre import Registre, hash_gel, hash_grille
 
@@ -81,6 +85,153 @@ def colonnes_synthetiques(n_jours: int, graine: int = 7) -> PaireColonnes:
         close=np.array([b.close for b in bougies], dtype=np.float64),
         volume=np.array([b.volume for b in bougies], dtype=np.float64),
     )
+
+
+BALAYAGE_HISTORIQUE = (
+    "1h-tp2-2c1", "1h-tp2-1c1", "1h-tp3-2c1", "1h-tp3-1c1",
+    "1h-tp5-2c1", "1h-tp5-1c1", "1h-tp8-2c1", "1h-tp8-1c1",
+    "4h-tp2-2c1", "4h-tp2-1c1", "4h-tp3-2c1", "4h-tp3-1c1",
+    "4h-tp5-2c1", "4h-tp5-1c1", "4h-tp8-2c1", "4h-tp8-1c1",
+    "12h-tp2-2c1", "12h-tp2-1c1", "12h-tp3-2c1", "12h-tp3-1c1",
+    "12h-tp5-2c1", "12h-tp5-1c1", "12h-tp8-2c1", "12h-tp8-1c1",
+    "3j-tp2-2c1", "3j-tp2-1c1", "3j-tp3-2c1", "3j-tp3-1c1",
+    "3j-tp5-2c1", "3j-tp5-1c1", "3j-tp8-2c1", "3j-tp8-1c1",
+)
+"""Le balayage de SP3, epingle VERBATIM et DANS SON ORDRE.
+
+C'est lui qui a produit `grille_candidate.md`, la grille gelee v1 et le hash
+`c184ee9ac8ac792e` consigne au registre. Retirer, deplacer ou renommer une seule de
+ces 32 combinaisons rendrait les artefacts v1 illisibles — et l'ordre compte autant
+que le contenu : plusieurs tests gelent `grille_a_balayer()[:4]`, et le tableau
+publie se relit ligne a ligne contre celui de SP3."""
+
+VARIANTES_LONGUES_DECLAREES = (
+    "1j-tp8-1c1", "1j-tp25-1c1", "3j-tp8-1c1",
+    "3j-tp25-1c1", "7j-tp8-1c1", "7j-tp25-1c1",
+)
+"""Les SIX variantes de `docs/declarations/2026-09-04-passe-exploratoire-longue.json`,
+celles que le gel v2 scelle sans en retirer aucune. `3j-tp8-1c1` etait DEJA balayee
+par v1 : c'est la seule des six a ne pas etre un ajout."""
+
+
+def test_le_balayage_HISTORIQUE_est_intact_a_la_combinaison_pres():
+    """La comparabilite des artefacts v1 tient a ce test.
+
+    SP9 AJOUTE des combinaisons ; il n'en deplace ni n'en retire aucune. Une
+    permutation ne casserait rien d'observable — le tableau sortirait, `--geler`
+    marcherait — mais `grille_a_balayer()[:4]` designerait d'autres variantes et le
+    tableau ne se lirait plus contre celui de SP3.
+    """
+    noms = [c.nom for c in grille_a_balayer()]
+    assert noms[:len(BALAYAGE_HISTORIQUE)] == list(BALAYAGE_HISTORIQUE)
+    assert len(BALAYAGE_HISTORIQUE) == 32
+
+
+def test_le_balayage_gagne_les_horizons_longs_de_la_declaration():
+    """{1 j, 3 j, 7 j} x TP {8, 25} x 1:1, et rien d'autre.
+
+    Les six variantes du gel v2 doivent TOUTES etre mesurables, sinon `--geler`
+    refuserait « variantes hors grille balayee ou non mesurees ». Le compte est
+    37 et non 38 : `3j-tp8-1c1` appartient deja au balayage historique, et deux
+    lignes homonymes au tableau rendraient le gel ambigu.
+    """
+    combinaisons = grille_a_balayer()
+    noms = [c.nom for c in combinaisons]
+    assert len(noms) == len(set(noms)) == 37, "37 combinaisons distinctes, jamais un doublon"
+    for nom in VARIANTES_LONGUES_DECLAREES:
+        assert nom in noms, f"{nom} n'est pas mesurable : le gel v2 la refuserait"
+    assert noms[len(BALAYAGE_HISTORIQUE):] == [
+        "1j-tp8-1c1", "1j-tp25-1c1", "3j-tp25-1c1", "7j-tp8-1c1", "7j-tp25-1c1"]
+    # Les barrieres des longues sont 1:1, et leurs horizons ceux de la declaration.
+    par_nom = {c.nom: c for c in combinaisons}
+    attendus = {"1j": 86_400_000, "3j": 259_200_000, "7j": 604_800_000}
+    for nom in VARIANTES_LONGUES_DECLAREES:
+        combinaison = par_nom[nom]
+        assert combinaison.horizon_ms == attendus[combinaison.horizon]
+        assert combinaison.barrieres.tp_pct == combinaison.barrieres.sl_pct
+        assert combinaison.barrieres.tp_pct in (8.0, 25.0)
+        assert combinaison.rapport == "1:1"
+
+
+def magasin_synthetique(racine: Path, paires: int, n_jours: int) -> Path:
+    """Un magasin parquet de bougies JOURNALIERES : la passe de gel ne suppose
+    aucun pas de temps — elle raisonne en horodatages — et 400 bougies suffisent
+    la ou 400 jours de bougies minute en demanderaient 576 000 par paire."""
+    magasin = Path(racine) / "klines"
+    store = KlineStore(magasin)
+    for k in range(paires):
+        store.ecrire(f"P{k:02d}/USDT", bougies_synthetiques(
+            n=n_jours, derive=0.0, bruit=0.02, graine=k + 1, pas_ms=MS_PAR_JOUR))
+    return magasin
+
+
+def test_les_six_variantes_longues_sont_REELLEMENT_mesurees(tmp_path):
+    """Bout-en-bout de la passe de mesure : les 37 combinaisons rendent un agregat.
+
+    L'epinglage dit que les noms existent ; ceci dit que la MESURE aboutit sur
+    chacun — c'est `sigma` et `n` que le gel v2 scellera, et une combinaison qui
+    leverait (moins de deux trades, dispersion nulle) tuerait la passe entiere
+    plutot que de sceller un sigma de repli.
+    """
+    racine = magasin_synthetique(tmp_path, paires=2, n_jours=400)
+    lignes, preuves, agregats, provenance = mesurer(racine, taille=2)
+    assert len(lignes) == 37 and len(preuves) == 2
+    assert sorted(agregats) == sorted(c.nom for c in grille_a_balayer())
+    for nom in VARIANTES_LONGUES_DECLAREES:
+        assert agregats[nom]["n_trades"] >= 2
+        assert agregats[nom]["sigma_pct"] > 0.0
+        assert agregats[nom]["edge_minimal_detectable"] > 0.0
+        assert f"`{nom}`" in "\n".join(lignes)
+    # La reserve n'a pas ete vue : la fenetre mesuree s'arrete avant la frontiere.
+    assert provenance["fenetre_mesure_fin_ms"] < provenance["frontiere_reserve_ms"]
+
+
+def test_la_sortie_de_gel_se_versionne_SANS_toucher_la_v1(tmp_path):
+    """Le gel v2 est un NOUVEAU fichier : l'histoire ne s'ecrase pas.
+
+    Les verdicts deja consignes nomment leur grille par son `hash_gel`, et `data/`
+    n'est pas versionne : ecraser `grille_gelee.json` rendrait ces verdicts
+    irreproductibles, sans qu'aucune empreinte ne diverge pour le dire. On mesure
+    ici l'octet : le fichier v1 est identique AVANT et APRES le second gel.
+    """
+    tableau, mesures = passe_mesuree(tmp_path)
+    v1 = tmp_path / "grille_gelee.json"
+    noms_v1 = [c.nom for c in grille_a_balayer()[:4]]
+    geler(noms_v1, chemin=v1, tableau=tableau, mesures=mesures,
+          registre=tmp_path / "registre.jsonl")
+    empreinte_v1 = hashlib.sha256(v1.read_bytes()).hexdigest()
+
+    v2 = tmp_path / "grille_gelee_v2.json"
+    geler(list(VARIANTES_LONGUES_DECLAREES), chemin=v2, tableau=tableau, mesures=mesures,
+          registre=tmp_path / "registre.jsonl")
+
+    assert hashlib.sha256(v1.read_bytes()).hexdigest() == empreinte_v1, "la v1 a ete touchee"
+    assert json.loads(v2.read_text())["hash_gel"] != json.loads(v1.read_text())["hash_gel"]
+    assert [v["nom"] for v in json.loads(v2.read_text())["variantes"]] == list(
+        VARIANTES_LONGUES_DECLAREES)
+    # Le cran se paie a la LIGNE : deux gels distincts, deux lignes au registre.
+    assert len(Registre(tmp_path / "registre.jsonl").campagnes()) == 2
+
+
+def test_la_cli_route_le_gel_vers_la_sortie_demandee_et_pas_ailleurs(tmp_path):
+    """`--sortie-gel` route l'ECRITURE ; sans lui, le defaut reste l'historique."""
+    tableau, gelee, mesures = sorties_de(tmp_path / "klines")
+    tableau.write_text("mesure")
+    mesures.write_text(json.dumps({
+        "agregats": {c.nom: {"sigma_pct": 1.375, "n_trades": 5000}
+                     for c in grille_a_balayer()},
+        "provenance": PROVENANCE,
+    }))
+    ailleurs = tmp_path / "ailleurs" / "grille_gelee_v2.json"
+    ailleurs.parent.mkdir()
+    commun = ["--racine", str(tmp_path / "klines"),
+              "--registre", str(tmp_path / "registre.jsonl"), "--geler"]
+    assert main([*commun, *VARIANTES_LONGUES_DECLAREES,
+                 "--sortie-gel", str(ailleurs)]) == 0
+    assert ailleurs.exists() and not gelee.exists(), "le defaut a ete ecrit malgre --sortie-gel"
+
+    assert main([*commun, *[c.nom for c in grille_a_balayer()[:4]]]) == 0
+    assert gelee.exists(), "sans --sortie-gel, le gel va au fichier historique"
 
 
 def test_la_mesure_rend_les_quatre_grandeurs_qui_decident():

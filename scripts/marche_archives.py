@@ -281,7 +281,10 @@ def rendre_rapport(resultat: ResultatMarche, symboles: list[str]) -> str:
             f"(premier ms UTC de {formater_mois(mois_suivant(resultat.mois_arret))})"
         )
     else:
-        lignes.append(f"- Arret NON mecanique : {resultat.motif}")
+        lignes.append(
+            f"- Arret NON mecanique : {resultat.motif} — "
+            "AUCUNE borne n'est etablie par ce run (pas un geste du controleur)"
+        )
     lignes += ["", "## Comptes de paires mesurables par mois", "",
                "| Mois | Paires mesurables |", "|---|---|"]
     lignes += [f"| {mois} | {resultat.comptes[mois]} |" for mois in sorted(resultat.comptes)]

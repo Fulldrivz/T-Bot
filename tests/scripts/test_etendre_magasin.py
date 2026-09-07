@@ -306,6 +306,60 @@ def test_un_trou_d_archives_est_nomme_au_rapport(tmp_path):
     assert "GAPUSDT" in rapport
     assert "2024-07" in rapport
 
+    # C'est --limite-mois=3 qui a termine la marche ici (les 3 mois sont tous
+    # au-dessus du seuil) : ne jamais fabriquer une borne mecanique a partir
+    # d'un plafond de test/chronometrage.
+    assert resultat.arret_mecanique is False
+    assert resultat.mois_arret is None
+    assert resultat.debut_ms is None
+    assert "aucune borne" in rapport.lower()
+
+
+def test_la_limite_de_mois_ne_fabrique_jamais_une_borne_mecanique(tmp_path):
+    """Une regression qui ferait passer `arret_mecanique` a True sur une
+    marche tronquee par --limite-mois fabriquerait une FAUSSE borne
+    mecanique : c'est exactement ce que ce test epingle, independamment du
+    scenario des trous ci-dessus."""
+    autres = [f"FFF{i:02d}USDT" for i in range(59)]
+    symboles = ["BTCUSDT", "ETHUSDT", *autres]
+    reseau = ReseauFactice()
+    for annee, mois in ((2024, 8), (2024, 7), (2024, 6)):
+        _peupler_mois_uniforme(reseau, symboles, annee, mois, n_vivantes=200)
+
+    resultat = executer_marche(
+        racine=tmp_path / "klines", jusqua=(2024, 8),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        limite_mois=3, **SEUIL_TEST,
+    )
+
+    assert resultat.arret_mecanique is False
+    assert resultat.mois_arret is None
+    assert resultat.debut_ms is None
+    assert len(resultat.mois_couverts) == 3
+
+    rapport = (tmp_path / NOM_RAPPORT).read_text(encoding="utf-8")
+    assert "aucune borne" in rapport.lower()
+
+
+def test_debut_ms_franchit_l_annee_a_l_arret_de_decembre(tmp_path):
+    """`debut_ms = premier_ms_utc(mois_suivant(mois_arret))` au bord d'annee :
+    un arret mecanique en decembre doit deriver le 1er janvier SUIVANT, pas
+    un 13eme mois de la meme annee. Valeur litterale, calculee independamment
+    (2020-01-01T00:00:00Z), pas via `premier_ms_utc` (test non tautologique)."""
+    symboles = ["BTCUSDT", "ETHUSDT", "GGGUSDT"]  # 3 << 60 : arret immediat
+    reseau = ReseauFactice()
+    _peupler_mois_uniforme(reseau, symboles, 2019, 12, n_vivantes=200)
+
+    resultat = executer_marche(
+        racine=tmp_path / "klines", jusqua=(2019, 12),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        **SEUIL_TEST,
+    )
+
+    assert resultat.arret_mecanique is True
+    assert resultat.mois_arret == (2019, 12)
+    assert resultat.debut_ms == 1577836800000  # 2020-01-01T00:00:00Z
+
 
 # --- Test 7 : le rapport ne contient aucun rendement -----------------------
 

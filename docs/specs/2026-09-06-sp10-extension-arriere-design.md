@@ -56,6 +56,13 @@ passe sous 60, ou bien où une ancre (BTC/ETH) n'est pas mesurable, arrête la m
 le calcul de la borne : la règle s'arrête, personne ne choisit. La borne obtenue est
 consignée (journal + document de pré-inscription complété d'une ligne factuelle).
 
+**Erratum du 2026-09-07 (ruling C15, le remplissage uniforme)** : la marche part du
+DERNIER mois présent au magasin — dérivé des ancres, plus aucune constante — et repasse
+sur tous les couples (symbole, mois) que le magasin SP1 tient déjà, le manifeste faisant
+seul l'idempotence, sans quoi les 163 symboles-îlots découverts au premier run réel
+n'auraient jamais reçu leur segment 2024-09 → 2026-08 et le bassin de candidats ne serait
+pas uniforme sur la fenêtre ; la règle d'arrêt ci-dessus, elle, est inchangée.
+
 ## 4. L'acquisition
 
 - **Archives d'abord** : zips mensuels 1m + vérification `.CHECKSUM` (SHA-256 publié),

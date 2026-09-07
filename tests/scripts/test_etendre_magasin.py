@@ -21,12 +21,15 @@ from scripts.etendre_magasin import (
     NOM_MANIFESTE,
     NOM_RAPPORT,
     URL_LISTING_S3,
+    _parser,
     _parser_liste_bucket,
     _telecharger_reel,
     executer_marche,
 )
 from scripts.marche_archives import (
     charger_manifeste,
+    dernier_mois_du_magasin,
+    formater_mois,
     jours_du_mois,
     mois_precedent,
     mois_suivant,
@@ -38,6 +41,7 @@ from tbot.core.types import Candle
 from tbot.data.archives import BASE_URL, url_mensuelle
 from tbot.data.binance_client import BACKOFF_INITIAL_S, TENTATIVES_MAX
 from tbot.data.klines import KlineStore
+from tbot.data.universe import ANCRES
 
 MIN_HEURES_SP1 = 8000.0
 MIN_JOURS_SP1 = 540
@@ -605,3 +609,136 @@ def test_le_sleep_du_backoff_ne_bloque_pas_les_autres_workers_qui_reprennent():
     # Marge x2 pour absorber la variance de l'ordonnanceur de threads : trois
     # sleeps SERIALISES depasseraient largement cette borne (~1.5 s).
     assert duree < BACKOFF_INITIAL_S * 2
+
+
+# --- Correction (run reel #3, ruling C15) : le remplissage UNIFORME --------
+#
+# Le premier chrono reel a ecrit 235 couples de 2024-08 : 72 paires d'origine
+# etendues, et 163 symboles-ILOTS qui n'ont QUE ce mois. Partir d'une CONSTANTE
+# 2024-08 a reculons ne remplit JAMAIS leur segment 2024-09 -> 2026-08, et le
+# bassin de candidats de la campagne 2 ne serait pas uniforme sur la fenetre
+# (~675 symboles avant 2024-09, ~105 apres). La marche part donc du DERNIER
+# mois du magasin, et repasse sur tout ce que le magasin SP1 tient deja.
+
+DERNIER_MS_MAGASIN = 1788193080000
+"""2026-08-31T16:18:00Z — la fin REELLE du magasin au moment de ce correctif.
+Valeur litterale (pas un calcul) : c'est un FAIT mesure, pas une derivation."""
+
+
+def _ecrire_ancres(racine, dernier_ms: int, n_bougies: int = 5) -> KlineStore:
+    """Un magasin minuscule dont les DEUX ancres finissent a `dernier_ms`."""
+    store = KlineStore(racine)
+    bougies = [
+        Candle(
+            open_time_ms=dernier_ms - (n_bougies - 1 - i) * INTERVALLE_MS,
+            open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0,
+        )
+        for i in range(n_bougies)
+    ]
+    for paire in ("BTC/USDT", "ETH/USDT"):
+        store.ecrire(paire, bougies)
+    return store
+
+
+def test_jusqua_par_defaut_est_le_dernier_mois_du_magasin(tmp_path):
+    """Le mois de depart est DERIVE du magasin, jamais une constante : sinon la
+    marche repart d'un bord qui a cesse d'etre le bord des le premier run."""
+    racine = tmp_path / "klines"
+    _ecrire_ancres(racine, DERNIER_MS_MAGASIN)
+    assert dernier_mois_du_magasin(racine, ANCRES) == (2026, 8)
+
+    # Donnee absente = ValueError, jamais un repli plausible : sans ancre, il
+    # n'y a pas de bord, et un mois par defaut inventerait une fenetre.
+    with pytest.raises(ValueError, match="BTCUSDT"):
+        dernier_mois_du_magasin(tmp_path / "vide", ANCRES)
+    racine_bancale = tmp_path / "bancale"
+    KlineStore(racine_bancale).ecrire("BTC/USDT", [
+        Candle(open_time_ms=DERNIER_MS_MAGASIN, open=1.0, high=1.0,
+               low=1.0, close=1.0, volume=1.0)])
+    with pytest.raises(ValueError, match="ETHUSDT"):
+        dernier_mois_du_magasin(racine_bancale, ANCRES)
+
+    # Deux ancres desynchronisees : c'est le PLUS RECENT des deux bords qui
+    # decide. Un `min` sauterait a jamais le mois que l'ancre en retard n'a
+    # pas ; le `max` fait repasser la marche dessus et le comble.
+    racine_decalee = tmp_path / "decalee"
+    store_decale = KlineStore(racine_decalee)
+    for paire, ms in (("BTC/USDT", DERNIER_MS_MAGASIN),
+                      ("ETH/USDT", premier_ms_utc((2026, 7)))):
+        store_decale.ecrire(paire, [Candle(open_time_ms=ms, open=1.0, high=1.0,
+                                           low=1.0, close=1.0, volume=1.0)])
+    assert dernier_mois_du_magasin(racine_decalee, ANCRES) == (2026, 8)
+
+
+def test_la_cli_ne_porte_plus_de_mois_de_depart_constant():
+    """`--jusqua` reste disponible (tests, chronometrage), mais son DEFAUT n'est
+    plus un mois grave dans le code : c'est le magasin qui le dit."""
+    assert _parser().parse_args([]).jusqua is None
+    assert _parser().parse_args(["--jusqua", "2024-08"]).jusqua == "2024-08"
+
+
+def test_un_mois_deja_au_magasin_est_fusionne_sans_alterer_les_bougies(tmp_path):
+    """Le magasin SP1 n'est ni special ni protege : la marche repasse dessus.
+
+    Verifie sur donnees IDENTIQUES (archive == API, prouve sur BTCUSDT 2024-10 :
+    44 640 bougies communes, 0 difference o/h/l/c/v) — `KlineStore.ecrire`
+    dedoublonne par `open_time_ms`, donc la fusion est un no-op au BYTE pres.
+    Le manifeste, lui, est la SEULE source d'idempotence : le couple absent du
+    manifeste est retelecharge meme si le parquet a deja le mois.
+    """
+    racine = tmp_path / "klines"
+    reseau = ReseauFactice()
+    reseau.ajouter_mois("BTCUSDT", 2026, 8, n_vivantes=200)
+    debut = premier_ms_utc((2026, 8))
+    identiques = [
+        Candle(open_time_ms=debut + i * INTERVALLE_MS, open=1.0, high=1.0,
+               low=1.0, close=1.0, volume=1.0)
+        for i in range(200)
+    ]
+    store = KlineStore(racine)
+    store.ecrire("BTC/USDT", identiques)
+    parquet = racine / "BTC_USDT.parquet"
+    avant = hashlib.sha256(parquet.read_bytes()).hexdigest()
+
+    executer_marche(
+        racine=racine, jusqua=(2026, 8), telecharger=reseau.telecharger,
+        lister_pages=_lister(["BTCUSDT"]), limite_mois=1, **SEUIL_TEST,
+    )
+
+    assert hashlib.sha256(parquet.read_bytes()).hexdigest() == avant
+    assert len(store.lire("BTC/USDT")) == 200  # fusionne, jamais duplique
+    url_zip, _ = url_mensuelle("BTCUSDT", 2026, 8)
+    assert reseau.appels[url_zip] == 1  # le parquet ne dispense PAS du telechargement
+    assert ("BTCUSDT", "2026-08") in charger_manifeste(tmp_path / NOM_MANIFESTE)
+
+
+def test_un_ilot_est_complete_vers_l_avant(tmp_path):
+    """Un symbole que le magasin SP1 ignore (delistee, ou jamais telechargee)
+    recoit ses mois RECENTS comme les anciens — c'est ce qui rend le bassin de
+    candidats uniforme sur toute la fenetre. Aucun `jusqua` n'est passe ici :
+    c'est le defaut derive du magasin qui doit amener la marche sur 2026-08."""
+    racine = tmp_path / "klines"
+    autres = [f"HHH{i:02d}USDT" for i in range(58)]
+    symboles = ["BTCUSDT", "ETHUSDT", "ACAUSDT", *autres]
+    assert len(symboles) == 61
+    reseau = ReseauFactice()
+    for annee, mois in ((2026, 8), (2026, 7)):
+        _peupler_mois_uniforme(reseau, symboles, annee, mois, n_vivantes=200)
+    _ecrire_ancres(racine, DERNIER_MS_MAGASIN)
+    assert not (racine / "ACA_USDT.parquet").exists()  # l'ilot n'est pas au magasin
+
+    resultat = executer_marche(
+        racine=racine, telecharger=reseau.telecharger,
+        lister_pages=_lister(symboles), limite_mois=2, **SEUIL_TEST,
+    )
+
+    assert resultat.jusqua == (2026, 8)
+    assert [formater_mois(m) for m in resultat.mois_couverts] == ["2026-08", "2026-07"]
+    ilot = KlineStore(racine).lire("ACA/USDT")
+    assert len(ilot) == 2 * 200
+    assert min(c.open_time_ms for c in ilot) == premier_ms_utc((2026, 7))
+    assert max(c.open_time_ms for c in ilot) < premier_ms_utc((2026, 9))
+    manifeste = charger_manifeste(tmp_path / NOM_MANIFESTE)
+    assert ("ACAUSDT", "2026-08") in manifeste and ("ACAUSDT", "2026-07") in manifeste
+    rapport = (tmp_path / NOM_RAPPORT).read_text(encoding="utf-8")
+    assert "| 2026-08 | 61 |" in rapport and "| 2026-07 | 61 |" in rapport

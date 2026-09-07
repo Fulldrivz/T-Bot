@@ -38,6 +38,22 @@ La même densité de plancher que SP1 (8000 h / 540 j ≈ 14,8 h/jour), au prora
 
 De la borne mécanique au plus récent disponible au moment du tir — c'est-à-dire le rafraîchissement avant tir via le flux SP1 existant.
 
+## Erratum du 2026-09-07 — le remplissage uniforme
+
+_Ajout **additif** et **daté**, écrit AVANT toute mesure. Rien au-dessus n'est réécrit : le paragraphe « à reculons depuis 2024-09 » reste en place, l'historique git fait foi de l'antériorité de la règle ; cet erratum le corrige ici, en dessous._
+
+**Le fait mesuré.** Le premier téléchargement réel (chronométrage borné à 2 mois) a écrit 235 couples (symbole, mois) de 2024-08 au manifeste : 72 paires déjà au magasin étendues d'un mois, et **163 symboles-îlots** (ex. ACAUSDT, ALPHAUSDT) qui n'existent au magasin QUE pour 2024-08. Une marche partant de la constante 2024-08 à reculons ne remplit jamais leur segment 2024-09 → 2026-08 : le bassin de candidats ne serait pas uniforme sur la fenêtre (~675 symboles éligibles côté archives, ~105 paires au magasin sur la partie récente), et la sélection top-60-par-volume du harnais verrait un univers artificiellement rétréci sur toute la partie récente — précisément le biais du survivant que SP10 répare.
+
+**Archive == magasin, vérifié.** BTCUSDT 2024-10 : 44 640 bougies communes entre l'archive publique et le magasin constitué par l'API SP1, 0 différence sur o/h/l/c/v, 0 bougie exclusive de part et d'autre. `KlineStore.ecrire` déduplique par `open_time_ms` : repasser un mois déjà présent est un no-op sur des données identiques.
+
+**Règle C15** — ce que la marche fait désormais :
+
+1. Le mois de départ par défaut est le **DERNIER mois présent au magasin**, dérivé du magasin lui-même (le maximum des `open_time_ms` des ancres BTC/ETH, lu en UTC) ; aucune constante de départ ne subsiste dans le code. `--jusqua` reste disponible en explicite pour les tests et le chronométrage.
+2. La marche traite **tous** les couples (symbole, mois) du mois de départ à reculons, **y compris ceux que le magasin SP1 tient déjà** : le magasin SP1 n'est ni spécial ni protégé. Le **manifeste** est la SEULE source d'idempotence — un couple qui y figure n'est jamais retéléchargé ; un couple qui en est absent l'est, même si le parquet porte déjà le mois.
+3. La règle d'arrêt est **inchangée** : le premier mois où le compte de paires mesurables passe sous 60, ou bien où une ancre (BTC/ETH) n'est pas mesurable, arrête la marche ; `debut_ms` = premier milliseconde UTC du mois SUIVANT.
+
+**Portée.** La règle de borne, la grille, le signal, le coût et la fenêtre du tir sont INCHANGÉS ; cet erratum renforce la garantie point-dans-le-temps sur le segment récent, il ne la relâche pas.
+
 ## La borne obtenue (factuel, ajouté après la marche)
 
 _À compléter par le contrôleur à l'issue de T6 — ajout strictement factuel, l'historique git fait foi de l'antériorité de la règle._

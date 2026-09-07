@@ -34,6 +34,7 @@ from scripts.poste_visuel import (  # noqa: E402
     LOOKBACK_AFFICHAGE_MINUTES,
     RESERVE_JOURS,
     _budget_du_journal,
+    fenetre_reelle,
     frontiere_reserve,
     poids,
     rejouer_et_garder,
@@ -52,6 +53,16 @@ ARTEFACTS = ("grille_gelee.json", "registre_campagnes.jsonl",
              "signaux_candidats.json", "signaux_candidats.md")
 """Ce que le poste doit trouver INTACT apres son passage : la grille gelee, le
 registre qui porte le budget de multiplicite, et les livrables de la passe."""
+
+FENETRE_DECLAREE_DEBUT_MS = 1725931920000
+FENETRE_DECLAREE_FIN_MS = 1788198900000
+"""La fenetre DECLAREE de la campagne 1. SP10 etend le magasin vers le PASSE : la
+fenetre auto-derivee du magasin bouge donc a chaque mois telecharge, et le decoupage
+avec elle. Le test reel epingle la fenetre declaree pour porter toujours sur le MEME
+fold — celui que la campagne a mesure —, pas sur un decoupage qui derive."""
+
+FOLD_DECLARE = 14
+"""Le dernier fold de la fenetre declaree, sous l'horizon maximal de la grille gelee."""
 
 
 HEURE_MS = 3_600_000
@@ -280,17 +291,32 @@ def empreintes_du_depot() -> dict[str, str]:
 @pytest.mark.skipif(not RACINE_KLINES.exists(),
                     reason="data/klines absent : integrite reelle uniquement")
 def test_le_poste_reel_produit_sa_page_sans_rien_toucher_ailleurs(tmp_path):
-    """Le couple par DEFAUT, le fold le plus recent, sur les vraies bougies.
+    """Le couple par DEFAUT, sur les vraies bougies, dans la fenetre DECLAREE.
 
-    Trois choses qu'aucune fixture ne peut prouver : que la CLI trouve seule sa
-    fenetre, son decoupage et son fold ; que les marqueurs de la page reelle
-    comptent exactement les trades du ledger reel ; et que l'ecran n'ecrit
-    RIEN hors de sa sortie — grille, registre, klines et artefacts de passe sont
-    compares au hash avant et apres.
+    POURQUOI la fenetre est passee explicitement : SP10 etend le magasin vers le
+    passe, donc la fenetre auto-derivee du magasin — et le decoupage qu'elle produit —
+    changent a chaque mois telecharge ; laisser le poste deriver sa fenetre ferait
+    porter ce test sur un fold different a chaque run (un fold recent sans trade,
+    par exemple), au lieu du fold que la campagne a reellement mesure.
+
+    Trois choses qu'aucune fixture ne peut prouver : que la CLI decoupe la fenetre et
+    y choisit son fold ; que les marqueurs de la page reelle comptent exactement les
+    trades du ledger reel ; et que l'ecran n'ecrit RIEN hors de sa sortie — grille,
+    registre, klines et artefacts de passe sont compares au hash avant et apres.
     """
     avant = empreintes_du_depot()
-    assert poste_visuel.main(["--sortie", str(tmp_path)]) == poste_visuel.CODE_PAGE
+    assert poste_visuel.main([
+        "--sortie", str(tmp_path),
+        "--debut-ms", str(FENETRE_DECLAREE_DEBUT_MS),
+        "--fin-ms", str(FENETRE_DECLAREE_FIN_MS),
+    ]) == poste_visuel.CODE_PAGE
     assert empreintes_du_depot() == avant, "le poste a modifie le depot hors de sa sortie"
+
+    # « la CLI trouve seule sa fenetre » reste verifie — mais plus rien n'en depend :
+    # le magasin doit COUVRIR la fenetre declaree, il n'a plus a lui etre egal.
+    premier, dernier = fenetre_reelle(RACINE_KLINES)
+    assert premier <= FENETRE_DECLAREE_DEBUT_MS
+    assert dernier >= FENETRE_DECLAREE_FIN_MS
 
     pages = sorted(tmp_path.glob("poste_creux_de_marche_12h-tp8-1c1_fold*.html"))
     assert len(pages) == 1, f"une page attendue, trouve {[p.name for p in pages]}"
@@ -298,6 +324,7 @@ def test_le_poste_reel_produit_sa_page_sans_rien_toucher_ailleurs(tmp_path):
     assert len(bases) == 1 and (bases[0] / "ledger.sqlite").exists()   # bases GARDEES
 
     embarque = json_embarque(pages[0].read_text(encoding="utf-8"))
+    assert embarque["identite"]["fold"] == FOLD_DECLARE
     trades = trades_du_ledger(bases[0])
     n_marques = sum(len(p["trades"]) for p in embarque["par_paire"].values())
     assert n_marques == len(trades) > 0

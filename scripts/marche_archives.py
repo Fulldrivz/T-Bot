@@ -23,6 +23,7 @@ from pathlib import Path
 
 from scripts.telecharger_univers import _nom_paire
 from tbot.data.archives import bougies_du_zip, url_mensuelle, verifier_checksum
+from tbot.data.colonnes import charger
 from tbot.data.klines import KlineStore
 
 CONCURRENCE = 5
@@ -77,6 +78,37 @@ def formater_mois(mois: Mois) -> str:
     return f"{mois[0]:04d}-{mois[1]:02d}"
 
 
+def dernier_mois_du_magasin(racine: Path, ancres: tuple[str, ...]) -> Mois:
+    """Le mois calendaire UTC du DERNIER horodatage des ancres au magasin.
+
+    C'est de la que la marche part, a reculons — jamais d'une constante gravee
+    dans le code (ruling C15). Le premier run reel l'a montre : partir de
+    2024-08 en fige, c'est ecrire 163 symboles-ILOTS qui n'ont QUE ce mois-la,
+    dont le segment 2024-09 -> 2026-08 ne sera jamais rempli — un bassin de
+    candidats non uniforme sur la fenetre de la campagne. Le bord du magasin,
+    lui, avance a chaque rafraichissement SP1 : il faut le LIRE.
+
+    Les colonnes (`tbot.data.colonnes.charger`) plutot que `KlineStore.lire` :
+    materialiser 1,1 million de `Candle` par ancre pour n'en garder qu'un
+    horodatage couterait 95 % du chargement pour rien (mesure de S2.2). Une
+    ancre absente LEVE : sans bord il n'y a pas de fenetre, et aucun mois de
+    repli ne serait plausible.
+    """
+    derniers = []
+    for symbole in ancres:
+        try:
+            colonnes = charger(racine, _nom_paire(symbole))
+        except FileNotFoundError as absente:
+            raise ValueError(
+                f"ancre {symbole} absente du magasin ({racine}) : le mois de depart de "
+                "la marche se derive du bord du magasin, et une ancre manquante ne se "
+                "remplace par aucun mois par defaut"
+            ) from absente
+        derniers.append(int(colonnes.open_time_ms.max()))
+    borne = datetime.fromtimestamp(max(derniers) // 1000, UTC)
+    return (borne.year, borne.month)
+
+
 def charger_manifeste(chemin: Path) -> dict[tuple[str, str], dict]:
     """Le manifeste EST la verite de reprise : un couple present ne se
     retelecharge pas (spec §4). Absent du disque = marche jamais lancee ici."""
@@ -109,7 +141,14 @@ def _traiter_symbole_mois(
 ) -> ResultatSymboleMois:
     """Un couple (symbole, mois) : reprise si deja au manifeste, sinon
     telecharge-verifie-parse-ecrit-consigne. Fail-closed : un checksum faux
-    LEVE avant tout ecrit (ni magasin, ni manifeste)."""
+    LEVE avant tout ecrit (ni magasin, ni manifeste).
+
+    Le MANIFESTE est la seule source d'idempotence (ruling C15) : un couple
+    qui en est absent se retelecharge meme si le parquet porte deja le mois.
+    Le magasin SP1 n'est ni special ni protege — `KlineStore.ecrire`
+    dedoublonne par `open_time_ms`, donc la fusion d'un mois deja present est
+    un no-op sur des donnees identiques (verifie : BTCUSDT 2024-10, archive et
+    API, 44 640 bougies communes, 0 difference o/h/l/c/v)."""
     mois_str = formater_mois(mois)
     cle = (symbole, mois_str)
     with verrou:

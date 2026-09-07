@@ -32,6 +32,7 @@ from scripts.marche_archives import (  # noqa: E402
     NOM_MANIFESTE,
     NOM_RAPPORT,
     ResultatMarche,
+    dernier_mois_du_magasin,
     formater_mois,
     marche_a_reculons,
     rendre_rapport,
@@ -49,9 +50,6 @@ from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.data.universe import ANCRES  # noqa: E402
 
 RACINE_DEFAUT = Path(__file__).resolve().parent.parent / "data" / "klines"
-JUSQUA_DEFAUT = "2024-08"
-"""Le mois immediatement anterieur au bord actuel du magasin (2024-09,
-spec §3) : c'est de la que la marche part, a reculons."""
 
 URL_LISTING_S3 = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 """L'endpoint REST S3 du LISTING (verifie par curl, cf. task-3-report.md
@@ -72,10 +70,18 @@ def _parse_mois(texte: str) -> tuple[int, int]:
 
 
 def executer_marche(
-    *, racine: Path, jusqua: tuple[int, int], telecharger, lister_pages,
+    *, racine: Path, telecharger, lister_pages, jusqua: tuple[int, int] | None = None,
     limite_mois: int | None = None, min_heures: float = MIN_HEURES, min_jours: int = MIN_JOURS,
 ) -> ResultatMarche:
-    """Enumere l'univers UNE FOIS (spec §3), puis marche mois par mois."""
+    """Enumere l'univers UNE FOIS (spec §3), puis marche mois par mois.
+
+    `jusqua` omis = le DERNIER mois present au magasin (ruling C15) : la marche
+    repasse alors sur tout ce que le magasin SP1 tient deja, ce qui est
+    precisement le but — les symboles arrives par la marche (les ilots) doivent
+    recevoir le meme segment recent que les paires d'origine, sans quoi le
+    bassin de candidats ne serait pas uniforme sur la fenetre."""
+    if jusqua is None:
+        jusqua = dernier_mois_du_magasin(racine, ANCRES)
     store = KlineStore(racine)
     chemin_manifeste = racine.parent / NOM_MANIFESTE
     chemin_rapport = racine.parent / NOM_RAPPORT
@@ -183,7 +189,11 @@ def _parser() -> argparse.ArgumentParser:
         description="Marche a reculons : etend le magasin de bougies vers le passe."
     )
     p.add_argument("--racine", type=Path, default=RACINE_DEFAUT)
-    p.add_argument("--jusqua", type=str, default=JUSQUA_DEFAUT)
+    p.add_argument(
+        "--jusqua", type=str, default=None,
+        help="mois de depart AAAA-MM (tests, chronometrage). Par defaut : le DERNIER "
+             "mois present au magasin, lu sur les ancres — jamais une constante.",
+    )
     p.add_argument("--limite-mois", type=int, default=None)
     return p
 
@@ -191,10 +201,11 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     resultat = executer_marche(
-        racine=args.racine, jusqua=_parse_mois(args.jusqua),
+        racine=args.racine, jusqua=_parse_mois(args.jusqua) if args.jusqua else None,
         telecharger=_telecharger_reel, lister_pages=_lister_pages_reel,
         limite_mois=args.limite_mois,
     )
+    print(f"Mois de depart : {formater_mois(resultat.jusqua)}")
     if resultat.arret_mecanique:
         print(f"Marche arretee au mois {formater_mois(resultat.mois_arret)} : {resultat.motif}")
         print(f"debut_ms de la campagne suivante : {resultat.debut_ms}")

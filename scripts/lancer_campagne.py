@@ -33,7 +33,7 @@ from scripts.armement_signaux import executer_fold_par_fold, fabrique_du_fold  #
 from scripts.excedents_campagne import (  # noqa: E402
     BASELINES,
     empreinte_donnees,
-    excedents_de_variante,
+    excedents_toutes_variantes,
     longueur_bloc_jours,
     sha_git_courant,
     univers_commun,
@@ -54,6 +54,7 @@ from scripts.grille_de_campagne import (  # noqa: E402, F401
     FENETRE_RECORD_JOURS,
     GRILLE_GELEE,
     SPREAD_BPS_DEFAUT,
+    MarchesParesseux,
     charger_grille,
     declaration_ex_ante,
     mesures_de_grille,
@@ -180,20 +181,17 @@ def _fabrique_par_fold(
                                          FENETRE_RECORD_JOURS, horizons, k_max)
 
 
-def _excedents_par_variante(marches, racine_bases, folds, variantes, resultats, graine,
-                            prefixe, fee_bps) -> tuple[dict, dict, dict]:
-    """Etape 4 : les quatre baselines et les excedents journaliers, variante par variante.
+def _univers_par_fold(racine_klines: Path, folds: list[Fold]) -> dict[int, list[str]]:
+    """La passe univers LEGERE : la liste des paires de chaque fold, seule.
 
-    `fee_bps` descend ici comme il descend au moteur, et c'est le MEME nombre : les deux
-    cotes de la barre paient le meme cout, ou l'excedent mesure un cablage plutot qu'un
-    edge. Rend (excedents, rendements, edges), chacun indexe par nom de variante.
+    `univers_commun` calcule (univers, prix, minutes) ensemble ; seul `[0]` est retenu
+    ICI, et les deux autres sortent de portee a chaque iteration — aucun tableau numpy
+    ne survit a cette passe, quel que soit le nombre de folds. `MarchesParesseux`
+    reprend le chargement complet, fold-major, a l'etape 4 (~100,9 Mo/fold, la dette
+    memoire gelee depuis SP4 : precalculer `marches` pour TOUS les folds a la fois
+    explosait le budget de ~3 Go au-dela d'~19 folds).
     """
-    mesures = {v.nom: excedents_de_variante(marches, racine_bases, folds, v, resultats[v.nom],
-                                            graine, prefixe, fee_bps=fee_bps)
-               for v in variantes}
-    return ({nom: m[0] for nom, m in mesures.items()},
-            {nom: m[1] for nom, m in mesures.items()},
-            {nom: m[2] for nom, m in mesures.items()})
+    return {f.index: univers_commun(racine_klines, f)[0] for f in folds}
 
 
 def lancer(
@@ -219,8 +217,8 @@ def lancer(
     `nom_signal` arme un signal SP4 au train de chaque fold ; sans lui, `strategie_fabrique` sert.
 
     `fee_bps` traverse jusqu'au verdict par UN seul point : moteur et baselines le recoivent
-    du meme argument (voir `_excedents_par_variante`). Le defaut reste le VIP0 de la spec —
-    payer moins se demande, cela ne s'obtient pas par omission."""
+    du meme argument (voir `excedents_toutes_variantes`). Le defaut reste le VIP0 de la
+    spec — payer moins se demande, cela ne s'obtient pas par omission."""
     alpha = _gardes_d_entree(registre, grille, folds, fin_ms)
     hash_donnees, prefixe = empreinte_donnees(racine_klines), grille["hash_gel"][:8]
     bases = bases_de_la_campagne(racine_bases, grille["hash_gel"], hash_donnees)
@@ -232,9 +230,8 @@ def lancer(
     variantes = variantes_de_grille(grille, spread_bps)
     # L'univers commun est arrete AVANT la campagne : la strategie et les
     # quatre baselines portent sur les MEMES paires, ou le S5.6 ne neutralise
-    # plus rien. `excedents_de_variante` refuse ensuite tout trade hors univers.
-    marches = {f.index: univers_commun(racine_klines, f) for f in folds}
-    univers = {index: mesure[0] for index, mesure in marches.items()}
+    # plus rien. `excedents_toutes_variantes` refuse ensuite tout trade hors univers.
+    univers = _univers_par_fold(racine_klines, folds)
     print(f"[3/9] campagne : {len(variantes)} variante(s) x {len(folds)} fold(s), univers commun "
           f"de {min(map(len, univers.values()))} a {max(map(len, univers.values()))} paires")
     fabrique = _fabrique_par_fold(racine_klines, univers, variantes, nom_signal,
@@ -242,7 +239,8 @@ def lancer(
     resultats = executer_fold_par_fold(racine_klines, folds, variantes, fabrique, bases, univers,
                                        prefixe, k_max=k_max, fee_bps=fee_bps)
     print("[4/9] quatre baselines et excedents journaliers")
-    excedents, rendements, edges = _excedents_par_variante(
+    marches = MarchesParesseux(racine_klines, folds)      # cache-de-un : memoire bornee
+    excedents, rendements, edges = excedents_toutes_variantes(
         marches, bases, folds, variantes, resultats, graine, prefixe, fee_bps)
     bloc = max(longueur_bloc_jours(v.horizon_ms) for v in variantes)
     print(f"[5/9] Romano-Wolf a alpha = {alpha}, blocs mobiles de {bloc} jour(s)")

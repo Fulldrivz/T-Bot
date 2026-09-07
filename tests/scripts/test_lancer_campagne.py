@@ -1352,3 +1352,113 @@ def test_l_en_tete_ne_RE_DERIVE_pas_le_cout_a_la_main(monkeypatch):
     monkeypatch.setattr(rapport_campagne, "cout_aller_retour_pct", lambda _f, _s: -1.0)
     texte = rapport_campagne._rendre_rapport(_etat_de_rapport())
     assert "- cout aller-retour facture : -1.0 % (fee_bps = 7.5, spread_bps = 7.0)" in texte
+
+
+# --------------------------------------------------------------------------
+# SP10-T4 : les marches en flux — le lanceur tient ~80 folds en memoire bornee.
+# --------------------------------------------------------------------------
+
+
+def test_le_cache_de_un_ne_garde_qu_un_fold(tmp_path, monkeypatch):
+    """`MarchesParesseux` ne retient que LE DERNIER fold servi : un retour a un
+    fold deja vu RECHARGE, ce n'est pas un defaut mais le prix du flux.
+
+    Le module qui heberge la classe importe `univers_commun` sous son propre
+    nom : c'est CE nom-la qu'il faut espionner, quel que soit le fichier ou la
+    classe a fini par vivre (`lancer_campagne.py` ou l'un de ses compagnons).
+    """
+    import importlib
+
+    racine = preparer_marche(tmp_path, paires=2, n_jours=220)
+    folds = folds_de_test(2)
+    module_hote = importlib.import_module(lancer_campagne.MarchesParesseux.__module__)
+    compte = {"n": 0}
+    vrai = module_hote.univers_commun
+
+    def espion(racine_klines, fold):
+        compte["n"] += 1
+        return vrai(racine_klines, fold)
+
+    monkeypatch.setattr(module_hote, "univers_commun", espion)
+    marches = lancer_campagne.MarchesParesseux(racine, folds)
+    marches[0]
+    marches[1]
+    marches[0]
+    assert compte["n"] == 3
+
+
+def test_l_univers_est_calcule_une_fois_puis_les_tableaux_relaches(tmp_path, monkeypatch):
+    """La passe univers ne retient que les listes de paires, jamais les tableaux
+    prix/minutes : `_univers_par_fold` ne garde `mesure[0]` que d'un appel a
+    `univers_commun`, et les deux autres sortent de portee a chaque iteration.
+
+    Une weakref sur le tableau numpy des bougies minute du fold 0 (`close`, la
+    piece qui porte les ~100,9 Mo/fold de la dette memoire) doit etre morte des
+    la fin de la passe : rien ne la retient plus, meme apres avoir traite le
+    fold 1.
+    """
+    import gc
+    import weakref
+
+    racine = preparer_marche(tmp_path, paires=2, n_jours=220)
+    folds = folds_de_test(2)
+    vrai = lancer_campagne.univers_commun
+    refs: list = []
+
+    def espion(racine_klines, fold):
+        univers, prix, minutes = vrai(racine_klines, fold)
+        if fold.index == 0:
+            refs.append(weakref.ref(minutes["BTC/USDT"].close))
+        return univers, prix, minutes
+
+    monkeypatch.setattr(lancer_campagne, "univers_commun", espion)
+    resultat = lancer_campagne._univers_par_fold(racine, folds)
+    assert set(resultat) == {0, 1}
+    assert all(isinstance(paires, list) for paires in resultat.values())
+    gc.collect()
+    assert refs, "l'espion n'a jamais ete appele au fold 0 : le test ne mesure rien"
+    assert refs[0]() is None, (
+        "le fold 0 garde encore ses tableaux prix/minutes en memoire apres la passe univers"
+    )
+
+
+def test_les_marches_en_flux_rendent_un_etat_bit_identique(tmp_path):
+    """L'ancien chemin (dict precalcule pour tous les folds, variante-majeur,
+    via `excedents_de_variante` CONSERVEE telle quelle) et le nouveau
+    (`MarchesParesseux` + `excedents_toutes_variantes`, fold-majeur) rendent
+    des exports JSON identiques a l'octet — verdicts, excedents, rendements,
+    edges — sur le meme marche synthetique et le meme ledger, tries par cles.
+
+    Meme graine de base des deux cotes : `excedents_du_fold` recoit
+    `graine + fold.index`, une formule INDEPENDANTE de la variante et de
+    l'ordre d'appel — c'est elle, et non ce test, qui garantit que le flux
+    fold-majeur tire exactement les memes `long_aleatoire` que la voie
+    variante-majeure.
+    """
+    racine = preparer_marche(tmp_path, paires=3, n_jours=220)
+    folds = folds_de_test(2)
+    grille = grille_factice(2)
+    variantes = lancer_campagne.variantes_de_grille(grille)
+    univers = {f.index: univers_commun(racine, f)[0] for f in folds}
+    bases = tmp_path / "bases"
+    resultats = campagne_mod.executer(racine, folds, variantes, StrategieRythmee, bases,
+                                      univers_par_fold=univers)
+    assert all(set(resultats[v.nom]) == {f.index for f in folds} for v in variantes), (
+        "la campagne n'a pas produit un resultat par fold : le test ne mesure rien"
+    )
+
+    # Ancien chemin : dict precalcule pour TOUS les folds, variante par variante.
+    marches_precalcules = {f.index: univers_commun(racine, f) for f in folds}
+    mesures = {v.nom: excedents_de_variante(marches_precalcules, bases, folds, v,
+                                            resultats[v.nom], graine=0)
+              for v in variantes}
+    ancien = ({nom: m[0] for nom, m in mesures.items()},
+             {nom: m[1] for nom, m in mesures.items()},
+             {nom: m[2] for nom, m in mesures.items()})
+
+    # Nouveau chemin : cache-de-un, fold-majeur.
+    marches_paresseux = lancer_campagne.MarchesParesseux(racine, folds)
+    nouveau = lancer_campagne.excedents_toutes_variantes(
+        marches_paresseux, bases, folds, variantes, resultats, graine=0)
+
+    assert json.dumps(ancien, sort_keys=True) == json.dumps(nouveau, sort_keys=True)

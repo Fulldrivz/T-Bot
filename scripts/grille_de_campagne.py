@@ -21,8 +21,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from scripts.excedents_campagne import univers_commun  # noqa: E402
 from tbot.engine.barrieres import Barrieres  # noqa: E402
 from tbot.validation import campagne  # noqa: E402
+from tbot.validation.folds import Fold  # noqa: E402
 from tbot.validation.registre import hash_gel, hash_grille  # noqa: E402
 
 RACINE = Path(__file__).resolve().parent.parent
@@ -125,5 +127,34 @@ def declaration_ex_ante(variantes: list[dict], alpha: float, edge_economique: fl
              "sous_puissante": emds[v["nom"]] > edge_economique} for v in variantes]
 
 
-__all__ = ["FENETRE_RECORD_JOURS", "GRILLE_GELEE", "SPREAD_BPS_DEFAUT", "charger_grille",
-           "declaration_ex_ante", "mesures_de_grille", "variantes_de_grille"]
+class MarchesParesseux:
+    """Mapping fold -> (univers, prix, minutes), CACHE-DE-UN, paresseux.
+
+    Range ici plutot que dans `excedents_campagne` (qu'elle importe pour `univers_commun`) :
+    le lanceur avait epuise sa marge de 400 lignes (SP7), et cette classe sert le meme role
+    que `charger_grille` — armer une campagne avant qu'elle tourne — sans en etre le calcul.
+
+    `__getitem__(index)` recharge `univers_commun` des que l'index demande differe du
+    DERNIER servi — y compris un retour a un fold deja vu : ce n'est pas un defaut, c'est
+    le prix du flux. Precalculer `{f.index: univers_commun(...) for f in folds}` retenait
+    les prix/minutes de TOUS les folds a la fois (~100,9 Mo/fold, dette gelee depuis SP4) ;
+    au-dela d'~19 folds le budget de ~3 Go explosait. Un consommateur FOLD-MAJEUR
+    (`excedents_toutes_variantes`) n'accede jamais qu'a UN seul index par fold : le
+    cache-de-un ne recharge donc jamais deux fois le meme dans son usage reel.
+    """
+
+    def __init__(self, racine_klines: Path, folds: list[Fold]) -> None:
+        self._racine_klines = Path(racine_klines)
+        self._folds = {f.index: f for f in folds}
+        self._index: int | None = None
+        self._marche: tuple[list[str], dict, dict] | None = None
+
+    def __getitem__(self, index: int) -> tuple[list[str], dict, dict]:
+        if index != self._index:
+            self._marche = univers_commun(self._racine_klines, self._folds[index])
+            self._index = index
+        return self._marche
+
+
+__all__ = ["FENETRE_RECORD_JOURS", "GRILLE_GELEE", "SPREAD_BPS_DEFAUT", "MarchesParesseux",
+           "charger_grille", "declaration_ex_ante", "mesures_de_grille", "variantes_de_grille"]

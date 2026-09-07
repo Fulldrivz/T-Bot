@@ -359,3 +359,40 @@ def excedents_de_variante(marches, racine_bases, folds, variante, resultats, gra
         edges.update(rejeu.edges_par_jour)
     rendement = sum(r.rendement_sur_notionnel for r in resultats.values()) / len(resultats)
     return excedents, rendement, edges
+
+
+def excedents_toutes_variantes(
+    marches, racine_bases, folds, variantes, resultats, graine,
+    prefixe_run="", fee_bps=FEE_BPS_DEFAUT,
+) -> tuple[dict, dict, dict]:
+    """Etape 4, FOLD-MAJEUR : un seul chargement de marche par fold, pour toutes les variantes.
+
+    `excedents_de_variante` reste la reference (VARIANTE-majeure, `marches` y porte
+    TOUS les folds — la dette memoire gelee depuis SP4). Ici chaque fold est charge
+    UNE fois (`marches`, un `MarchesParesseux` cache-de-un) pour TOUTES les variantes
+    avant le fold suivant ; `hors_univers` reste opposee a l'identique, par (fold,
+    variante). `graine + fold.index` ne depend d'aucune variante ni d'aucun ordre
+    d'appel : les deux voies tirent le meme `long_aleatoire` (arbitre : un test
+    bit-identique). Rend le MEME tuple que `excedents_de_variante`, empile par variante.
+    """
+    excedents = {v.nom: {nom: {} for nom in BASELINES} for v in variantes}
+    edges: dict[str, dict[int, list[float]]] = {v.nom: {} for v in variantes}
+    ledger = Path(racine_bases) / "ledger.sqlite"
+    for fold in folds:
+        univers, prix, minutes = marches[fold.index]
+        for variante in variantes:
+            run_id = campagne.run_id_de(fold.index, variante, prefixe_run)
+            rejeu = courbe_strategie(ledger, run_id, fold, fee_bps)
+            hors_univers = sorted(rejeu.paires - set(univers))
+            if hors_univers:
+                raise ValueError(
+                    f"{variante.nom!r} au fold {fold.index} a trade {hors_univers}, hors de "
+                    "l'univers commun (S4/S5.6) — un seul univers par fold, ou aucun verdict"
+                )
+            for nom, d in excedents_du_fold(rejeu.courbe, prix, minutes, fold, variante,
+                                            rejeu.n_trades, graine + fold.index, fee_bps).items():
+                excedents[variante.nom][nom].update(d)
+            edges[variante.nom].update(rejeu.edges_par_jour)
+    rendements = {v.nom: sum(r.rendement_sur_notionnel for r in resultats[v.nom].values())
+                 / len(resultats[v.nom]) for v in variantes}
+    return excedents, rendements, edges

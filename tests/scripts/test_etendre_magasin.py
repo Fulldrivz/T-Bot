@@ -7,6 +7,7 @@ lit et ecrit uniquement dans ce dossier.
 
 import hashlib
 import io
+import itertools
 import json
 import threading
 import time
@@ -17,9 +18,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from scripts import etendre_magasin
 from scripts.etendre_magasin import (
+    ATTENTE_MAX_S,
     NOM_MANIFESTE,
     NOM_RAPPORT,
+    PAGES_LISTING_MAX,
     URL_LISTING_S3,
     _parser,
     _parser_liste_bucket,
@@ -27,6 +31,7 @@ from scripts.etendre_magasin import (
     executer_marche,
 )
 from scripts.marche_archives import (
+    _ecrire_manifeste,
     charger_manifeste,
     dernier_mois_du_magasin,
     formater_mois,
@@ -173,13 +178,16 @@ def test_la_marche_s_arrete_au_premier_mois_sous_60_et_consigne_la_borne(tmp_pat
 
 
 def test_une_ancre_non_mesurable_arrete_meme_a_60_paires(tmp_path):
+    """Le PREMIER mois franchit la regle — C18 l'exige, sans quoi rien ne serait
+    borne ; c'est le SECOND qui perd son ancre BTC malgre 60 autres mesurables."""
     autres = [f"BBB{i:02d}USDT" for i in range(59)]
     symboles = ["BTCUSDT", "ETHUSDT", *autres]
     reseau = ReseauFactice()
-    reseau.ajouter_mois("BTCUSDT", 2024, 8, n_vivantes=5)  # sous la densite
-    reseau.ajouter_mois("ETHUSDT", 2024, 8, n_vivantes=200)
+    _peupler_mois_uniforme(reseau, symboles, 2024, 8, n_vivantes=200)
+    reseau.ajouter_mois("BTCUSDT", 2024, 7, n_vivantes=5)  # sous la densite
+    reseau.ajouter_mois("ETHUSDT", 2024, 7, n_vivantes=200)
     for symbole in autres:
-        reseau.ajouter_mois(symbole, 2024, 8, n_vivantes=200)
+        reseau.ajouter_mois(symbole, 2024, 7, n_vivantes=200)
 
     resultat = executer_marche(
         racine=tmp_path / "klines", jusqua=(2024, 8),
@@ -188,8 +196,9 @@ def test_une_ancre_non_mesurable_arrete_meme_a_60_paires(tmp_path):
     )
 
     assert resultat.arret_mecanique is True
-    assert resultat.mois_arret == (2024, 8)
-    assert resultat.comptes["2024-08"] == 60  # tout sauf BTCUSDT
+    assert resultat.mois_arret == (2024, 7)
+    assert resultat.comptes["2024-08"] == 61
+    assert resultat.comptes["2024-07"] == 60  # tout sauf BTCUSDT
     assert "ancre" in resultat.motif
     assert "BTCUSDT" in resultat.motif
 
@@ -215,16 +224,16 @@ def test_la_densite_de_mesurabilite_est_celle_de_sp1_au_prorata(tmp_path):
         f"{hashlib.sha256(zip_avec_mortes).hexdigest()}  {nom_attendu}".encode()
     )
 
-    resultat = executer_marche(
-        racine=tmp_path / "klines", jusqua=(2024, 6),
-        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
-        limite_mois=1, min_heures=MIN_HEURES_SP1, min_jours=MIN_JOURS_SP1,
-    )
-
     # BTC, ETH, BBB mesurables ; AAA non mesurable malgre les 200 bougies mortes.
-    # (4 symboles seulement : le compte < 60 declenche legitimement l'arret
-    # mecanique ici, ce test porte sur la DENSITE, pas sur la regle des 60.)
-    assert resultat.comptes["2024-06"] == 3
+    # 4 symboles seulement : le compte tombe sous 60 des le PREMIER mois, donc
+    # C18 leve au lieu de borner. Le motif porte le COMPTE, qui est exactement ce
+    # que ce test mesure : 3 et non 4, les bougies a volume nul ne comptant pas.
+    with pytest.raises(ValueError, match=r"3 < 60"):
+        executer_marche(
+            racine=tmp_path / "klines", jusqua=(2024, 6),
+            telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+            limite_mois=1, min_heures=MIN_HEURES_SP1, min_jours=MIN_JOURS_SP1,
+        )
 
 
 def test_plancher_heures_reproduit_la_formule_sp1_au_prorata():
@@ -243,18 +252,23 @@ def test_la_reprise_saute_les_mois_du_manifeste(tmp_path):
             open_time_ms=premier_ms_utc((2024, 8)) + i * INTERVALLE_MS,
             open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0,
         )
-        for i in range(50)
+        for i in range(200)
     ]
     store.ecrire("BTC/USDT", deja)
     contenu_avant = (racine / "BTC_USDT.parquet").read_bytes()
 
+    # L'entree du manifeste porte un compte MESURABLE : une ancre consignee sous
+    # la densite ferait echouer le premier mois et lever (C18) avant meme que la
+    # reprise ne soit observable.
     manifeste_chemin = tmp_path / NOM_MANIFESTE
     manifeste_chemin.write_text(json.dumps([
         {"symbole": "BTCUSDT", "mois": "2024-08", "sha256": "x" * 64,
-         "bougies": 50, "bougies_vivantes": 50},
+         "bougies": 200, "bougies_vivantes": 200},
     ]))
 
-    autres = [f"CCC{i:02d}USDT" for i in range(3)]
+    # 61 symboles : le mois doit FRANCHIR la regle (C18), sans quoi la marche
+    # leverait avant meme que la reprise ne puisse etre observee.
+    autres = [f"CCC{i:02d}USDT" for i in range(59)]
     symboles = ["BTCUSDT", "ETHUSDT", *autres]
     reseau = ReseauFactice()
     _peupler_mois_uniforme(reseau, symboles, 2024, 8, n_vivantes=200)
@@ -361,12 +375,16 @@ def test_debut_ms_franchit_l_annee_a_l_arret_de_decembre(tmp_path):
     un arret mecanique en decembre doit deriver le 1er janvier SUIVANT, pas
     un 13eme mois de la meme annee. Valeur litterale, calculee independamment
     (2020-01-01T00:00:00Z), pas via `premier_ms_utc` (test non tautologique)."""
-    symboles = ["BTCUSDT", "ETHUSDT", "GGGUSDT"]  # 3 << 60 : arret immediat
+    autres = [f"GGG{i:02d}USDT" for i in range(59)]
+    symboles = ["BTCUSDT", "ETHUSDT", *autres]
     reseau = ReseauFactice()
-    _peupler_mois_uniforme(reseau, symboles, 2019, 12, n_vivantes=200)
+    _peupler_mois_uniforme(reseau, symboles, 2020, 1, n_vivantes=200)  # franchi
+    # Decembre : 3 paires seulement existent (3 << 60) -> arret mecanique la.
+    for symbole in ("BTCUSDT", "ETHUSDT", autres[0]):
+        reseau.ajouter_mois(symbole, 2019, 12, n_vivantes=200)
 
     resultat = executer_marche(
-        racine=tmp_path / "klines", jusqua=(2019, 12),
+        racine=tmp_path / "klines", jusqua=(2020, 1),
         telecharger=reseau.telecharger, lister_pages=_lister(symboles),
         **SEUIL_TEST,
     )
@@ -401,7 +419,7 @@ def test_le_rapport_ne_contient_aucun_rendement(tmp_path):
 
 
 def test_lister_pages_est_appele_une_seule_fois_quel_que_soit_le_nombre_de_mois(tmp_path):
-    symboles = ["BTCUSDT", "ETHUSDT"]
+    symboles = ["BTCUSDT", "ETHUSDT", *[f"JJJ{i:02d}USDT" for i in range(59)]]
     reseau = ReseauFactice()
     for annee, mois in ((2024, 8), (2024, 7), (2024, 6)):
         _peupler_mois_uniforme(reseau, symboles, annee, mois, n_vivantes=200)
@@ -687,8 +705,11 @@ def test_un_mois_deja_au_magasin_est_fusionne_sans_alterer_les_bougies(tmp_path)
     manifeste est retelecharge meme si le parquet a deja le mois.
     """
     racine = tmp_path / "klines"
+    # 61 symboles : le mois doit FRANCHIR la regle (C18) pour que la marche aille
+    # au bout ; seul BTC nous interesse ici, les 60 autres font le compte.
+    symboles = ["BTCUSDT", "ETHUSDT", *[f"III{i:02d}USDT" for i in range(59)]]
     reseau = ReseauFactice()
-    reseau.ajouter_mois("BTCUSDT", 2026, 8, n_vivantes=200)
+    _peupler_mois_uniforme(reseau, symboles, 2026, 8, n_vivantes=200)
     debut = premier_ms_utc((2026, 8))
     identiques = [
         Candle(open_time_ms=debut + i * INTERVALLE_MS, open=1.0, high=1.0,
@@ -702,7 +723,7 @@ def test_un_mois_deja_au_magasin_est_fusionne_sans_alterer_les_bougies(tmp_path)
 
     executer_marche(
         racine=racine, jusqua=(2026, 8), telecharger=reseau.telecharger,
-        lister_pages=_lister(["BTCUSDT"]), limite_mois=1, **SEUIL_TEST,
+        lister_pages=_lister(symboles), limite_mois=1, **SEUIL_TEST,
     )
 
     assert hashlib.sha256(parquet.read_bytes()).hexdigest() == avant
@@ -742,3 +763,171 @@ def test_un_ilot_est_complete_vers_l_avant(tmp_path):
     assert ("ACAUSDT", "2026-08") in manifeste and ("ACAUSDT", "2026-07") in manifeste
     rapport = (tmp_path / NOM_RAPPORT).read_text(encoding="utf-8")
     assert "| 2026-08 | 61 |" in rapport and "| 2026-07 | 61 |" in rapport
+
+
+# --- Ruling C18 : jamais de borne dans le futur ----------------------------
+
+
+JOUR_MS = 86_400_000
+
+
+def test_un_premier_mois_qui_echoue_leve_au_lieu_de_borner_le_futur(tmp_path):
+    """Binance publie l'archive du mois M au debut du mois M+1. Le mois de depart
+    etant desormais LU du magasin (C15), il peut tomber sur un mois dont l'archive
+    n'existe pas encore : tout est 404, zero paire mesurable, et l'ancienne regle
+    en faisait un arret MECANIQUE — une borne posee dans le FUTUR, sortie 0, sans
+    qu'aucun mois n'ait jamais franchi la regle. Un arret mecanique exige au moins
+    un mois franchi ; a defaut la marche LEVE."""
+    racine = tmp_path / "klines"
+    _ecrire_ancres(racine, premier_ms_utc((2026, 9)) + 4 * JOUR_MS)
+    symboles = ["BTCUSDT", "ETHUSDT", *[f"KKK{i:02d}USDT" for i in range(59)]]
+    reseau = ReseauFactice()  # aucune reponse enregistree : tout est 404
+
+    with pytest.raises(ValueError) as leve:
+        executer_marche(
+            racine=racine, telecharger=reseau.telecharger,
+            lister_pages=_lister(symboles), **SEUIL_TEST,
+        )
+
+    message = str(leve.value)
+    assert "2026-09" in message
+    assert "aucun mois franchi" in message
+    assert "archive non publiee" in message
+    # Rien n'est consigne : ni rapport, ni borne.
+    assert not (tmp_path / NOM_RAPPORT).exists()
+
+
+# --- Ruling C19 : le manifeste s'ecrit atomiquement, et trie ---------------
+
+
+def test_le_manifeste_s_ecrit_atomiquement_et_trie(tmp_path):
+    """Le manifeste est la SEULE source de reprise, reecrit en entier apres
+    CHAQUE couple reussi : une ecriture en place interrompue (kill, veille du
+    Mac, disque plein) laisserait un JSON tronque et perdrait des HEURES de
+    marche deja faite. Un `.tmp` frere puis `os.replace` : le fichier final
+    passe d'un contenu complet au suivant, jamais par un etat intermediaire."""
+    chemin = tmp_path / NOM_MANIFESTE
+    manifeste = {
+        ("ZZZUSDT", "2024-08"): {"symbole": "ZZZUSDT", "mois": "2024-08", "bougies": 1},
+        ("AAAUSDT", "2024-09"): {"symbole": "AAAUSDT", "mois": "2024-09", "bougies": 2},
+        ("AAAUSDT", "2024-08"): {"symbole": "AAAUSDT", "mois": "2024-08", "bougies": 3},
+    }
+    _ecrire_manifeste(chemin, manifeste)
+
+    entrees = json.loads(chemin.read_text(encoding="utf-8"))
+    assert [(e["symbole"], e["mois"]) for e in entrees] == [
+        ("AAAUSDT", "2024-08"), ("AAAUSDT", "2024-09"), ("ZZZUSDT", "2024-08"),
+    ]
+    assert list(tmp_path.glob("*.tmp")) == []  # rien ne traine apres l'ecriture
+
+    # Un kill EN PLEINE ecriture laisse le `.tmp` tronque ; le fichier final,
+    # lui, n'a jamais ete ouvert en ecriture : la reprise relit tout.
+    (tmp_path / f"{NOM_MANIFESTE}.tmp").write_text('[{"symbole": "AAA', encoding="utf-8")
+    releve = charger_manifeste(chemin)
+    assert len(releve) == 3
+    assert ("ZZZUSDT", "2024-08") in releve and ("AAAUSDT", "2024-09") in releve
+
+
+# --- Ruling C20 : ce que l'archive change est COMPTE -----------------------
+
+
+def test_les_bougies_changees_par_l_archive_sont_comptees_au_manifeste_et_au_rapport(tmp_path):
+    """C15 fait repasser l'archive sur TOUT le magasin SP1, et `ecrire` garde la
+    derniere version : l'archive GAGNE. L'identite archive/API n'est verifiee que
+    sur deux mois (BTC 2024-10, BTC 2026-06) — trop peu pour ecraser 105 paires
+    x 24 mois en silence. La marche ne leve pas (un COMPTAGE, jamais une mesure),
+    mais rien ne change sans etre dit : manifeste ET rapport."""
+    racine = tmp_path / "klines"
+    symboles = ["BTCUSDT", "ETHUSDT", *[f"LLL{i:02d}USDT" for i in range(59)]]
+    reseau = ReseauFactice()
+    _peupler_mois_uniforme(reseau, symboles, 2026, 8, n_vivantes=200)
+    debut = premier_ms_utc((2026, 8))
+    # Le magasin porte deja le mois — mais UNE bougie y vaut autre chose.
+    deja = [
+        Candle(open_time_ms=debut + i * INTERVALLE_MS,
+               open=2.0 if i == 7 else 1.0, high=2.0 if i == 7 else 1.0,
+               low=2.0 if i == 7 else 1.0, close=2.0 if i == 7 else 1.0, volume=1.0)
+        for i in range(200)
+    ]
+    KlineStore(racine).ecrire("BTC/USDT", deja)
+
+    executer_marche(
+        racine=racine, jusqua=(2026, 8), telecharger=reseau.telecharger,
+        lister_pages=_lister(symboles), limite_mois=1, **SEUIL_TEST,
+    )
+
+    manifeste = charger_manifeste(tmp_path / NOM_MANIFESTE)
+    assert manifeste[("BTCUSDT", "2026-08")]["bougies_divergentes"] == 1
+    assert manifeste[("ETHUSDT", "2026-08")]["bougies_divergentes"] == 0
+    rapport = (tmp_path / NOM_RAPPORT).read_text(encoding="utf-8")
+    assert "Bougies divergentes" in rapport
+    assert "BTCUSDT 2026-08 : 1" in rapport
+    assert "ETHUSDT" not in rapport  # seuls les couples > 0 sont nommes
+
+
+# --- Minors de la vague finale : libelle, plafonds, pagination -------------
+
+
+def test_la_derniere_tentative_ne_s_annonce_pas_comme_une_reprise(monkeypatch, capsys):
+    """« reprise tentative 5/5 » etait un mensonge : a la derniere tentative rien
+    ne reprend, la fonction leve. Le journal d'un run de 6-8 h ne doit pas faire
+    chercher une reprise qui n'a jamais eu lieu."""
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    ouvreur = _OuvreurFactice([TimeoutError("t")] * TENTATIVES_MAX)
+
+    with pytest.raises(ValueError):
+        _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur)
+
+    sortie = capsys.readouterr().out
+    assert f"{TENTATIVES_MAX}/{TENTATIVES_MAX}" not in sortie
+    assert sortie.count("reprise") == TENTATIVES_MAX - 1
+
+
+def test_un_retry_after_delirant_est_plafonne(monkeypatch):
+    """`Retry-After` vient du SERVEUR : honore sans plafond, une valeur absurde
+    (ou une erreur de configuration en face) endormirait un worker des heures."""
+    delais: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: delais.append(s))
+    ouvreur = _OuvreurFactice([_http_error(429, {"Retry-After": "86400"}), b"contenu"])
+
+    assert _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur) == b"contenu"
+    assert delais == [ATTENTE_MAX_S]
+
+
+def _page_s3(symboles: list[str], tronquee: bool, marqueur: str = "") -> bytes:
+    prefixes = "".join(
+        f"<CommonPrefixes><Prefix>data/spot/monthly/klines/{s}/</Prefix></CommonPrefixes>"
+        for s in symboles
+    )
+    suite = f"<NextMarker>{marqueur}</NextMarker>" if marqueur else ""
+    return (
+        f"<ListBucketResult>{prefixes}"
+        f"<IsTruncated>{'true' if tronquee else 'false'}</IsTruncated>{suite}"
+        "</ListBucketResult>"
+    ).encode()
+
+
+def test_un_marqueur_de_pagination_qui_n_avance_pas_leve(monkeypatch):
+    """Un serveur qui rendrait deux fois le meme NextMarker ferait tourner le
+    listing en boucle sur la meme page, sans fin et sans erreur."""
+    pages = iter([_page_s3(["AAAUSDT"], True, "M1"), _page_s3(["BBBUSDT"], True, "M1")])
+    monkeypatch.setattr(etendre_magasin, "_telecharger_reel", lambda url: next(pages))
+
+    with pytest.raises(ValueError, match="marqueur"):
+        list(etendre_magasin._lister_pages_reel())
+
+
+def test_le_listing_est_plafonne_en_nombre_de_pages(monkeypatch):
+    """Meme avec un marqueur qui avance, une pagination sans fin est une panne :
+    le bucket reel rend 4 pages, le plafond est un ordre de grandeur au-dessus."""
+    compteur = itertools.count()
+
+    def _page(url):
+        n = next(compteur)
+        return _page_s3([f"S{n:03d}USDT"], True, f"M{n:04d}")
+
+    monkeypatch.setattr(etendre_magasin, "_telecharger_reel", _page)
+
+    with pytest.raises(ValueError, match="pages"):
+        list(etendre_magasin._lister_pages_reel())
+    assert next(compteur) == PAGES_LISTING_MAX  # jamais une page de plus

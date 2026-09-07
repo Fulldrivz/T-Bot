@@ -30,13 +30,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.marche_archives import (  # noqa: E402
     NOM_MANIFESTE,
-    NOM_RAPPORT,
     ResultatMarche,
     dernier_mois_du_magasin,
     formater_mois,
     marche_a_reculons,
-    rendre_rapport,
 )
+from scripts.rapport_marche import NOM_RAPPORT, rendre_rapport  # noqa: E402
 from scripts.telecharger_univers import MIN_HEURES, MIN_JOURS  # noqa: E402
 from tbot.data.archives import symboles_du_bucket, symboles_eligibles  # noqa: E402
 from tbot.data.binance_client import (  # noqa: E402
@@ -50,6 +49,17 @@ from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.data.universe import ANCRES  # noqa: E402
 
 RACINE_DEFAUT = Path(__file__).resolve().parent.parent / "data" / "klines"
+
+ATTENTE_MAX_S = 120.0
+"""Plafond dur d'une attente entre deux tentatives. `Retry-After` vient du
+SERVEUR : honore sans plafond, une valeur absurde (ou mal configuree en face)
+endormirait un worker des heures au milieu d'une marche de 6-8 h. On attend au
+plus deux minutes, puis on retente — et l'epuisement leve, fail-closed."""
+
+PAGES_LISTING_MAX = 50
+"""Plafond dur du nombre de pages S3 paginees. Le bucket reel en rend 4
+(mesure, cf. task-3-report) : un ordre de grandeur au-dessus du besoin, et une
+pagination qui n'en finirait pas est une panne, jamais un cas normal."""
 
 URL_LISTING_S3 = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 """L'endpoint REST S3 du LISTING (verifie par curl, cf. task-3-report.md
@@ -132,11 +142,16 @@ def _telecharger_reel(url: str, ouvreur=urllib.request.urlopen) -> bytes | None:
         except ERREURS_TRANSITOIRES as erreur:
             dernier_motif = type(erreur).__name__
             attente = None
-        print(f"  reprise ({dernier_motif}) tentative {tentative}/{TENTATIVES_MAX} : {url}")
-        if tentative < TENTATIVES_MAX:
-            if attente is None:
-                attente = BACKOFF_INITIAL_S * (2 ** (tentative - 1))
-            time.sleep(attente)
+        if tentative == TENTATIVES_MAX:
+            break  # plus rien ne reprend apres celle-ci : ne pas l'annoncer
+        if attente is None:
+            attente = BACKOFF_INITIAL_S * (2 ** (tentative - 1))
+        attente = min(attente, ATTENTE_MAX_S)
+        print(
+            f"  reprise ({dernier_motif}) tentative {tentative}/{TENTATIVES_MAX}, "
+            f"attente {attente:g} s : {url}"
+        )
+        time.sleep(attente)
     raise ValueError(f"echec apres {TENTATIVES_MAX} tentatives ({dernier_motif}) : {url}")
 
 
@@ -164,9 +179,14 @@ def _parser_liste_bucket(texte: str, url: str) -> ElementTree.Element:
 
 
 def _lister_pages_reel() -> Iterable[str]:
-    """Pagine le bucket S3 (NextMarker) jusqu'a `IsTruncated=false`."""
+    """Pagine le bucket S3 (NextMarker) jusqu'a `IsTruncated=false`.
+
+    Deux gardes contre une pagination sans fin, qui tournerait en silence avant
+    meme que le premier octet de bougie ne soit telecharge : le marqueur doit
+    croitre STRICTEMENT (un serveur qui rendrait deux fois le meme ferait
+    relire la meme page indefiniment), et le nombre de pages est PLAFONNE."""
     marqueur = ""
-    while True:
+    for _ in range(PAGES_LISTING_MAX):
         params = {"prefix": "data/spot/monthly/klines/", "delimiter": "/"}
         if marqueur:
             params["marker"] = marqueur
@@ -179,9 +199,19 @@ def _lister_pages_reel() -> Iterable[str]:
         yield texte
         if racine_xml.findtext("{*}IsTruncated") != "true":
             return
-        marqueur = racine_xml.findtext("{*}NextMarker") or ""
-        if not marqueur:
+        suivant = racine_xml.findtext("{*}NextMarker") or ""
+        if not suivant:
             return
+        if suivant <= marqueur:
+            raise ValueError(
+                f"marqueur de pagination qui n'avance pas ({suivant!r} <= {marqueur!r}) "
+                f"sur {url} : le listing relirait la meme page sans fin"
+            )
+        marqueur = suivant
+    raise ValueError(
+        f"listing du bucket : plafond de {PAGES_LISTING_MAX} pages atteint sans fin de "
+        "pagination (le bucket reel en rend 4) — c'est une panne, pas un cas normal"
+    )
 
 
 def _parser() -> argparse.ArgumentParser:

@@ -38,9 +38,16 @@ _BORNE_MS_MIN, _BORNE_MS_MAX = 10**12, 10**13
 """Horodatage epoch en millisecondes : 13 chiffres (an ~2001 a ~2286)."""
 _BORNE_US_MIN, _BORNE_US_MAX = 10**15, 10**16
 """Horodatage epoch en microsecondes : 16 chiffres. Binance a bascule les
-archives sur ce format en 2025 ; SP10 ne telecharge que <= 2024 (spec §7),
-donc un fichier en microsecondes est une anomalie qui doit LEVER, jamais
-etre divisee par 1000 en silence."""
+archives sur ce format en 2025, et la marche couvre desormais jusqu'au dernier
+mois du magasin (ruling C15, soit 2026-08 au moment ou ceci s'ecrit) : ce
+format EST celui du segment recent, il n'est plus hors contrat. La conversion
+vers la milliseconde est faite PAR LIGNE et seulement si elle est EXACTE
+(ruling C17) — verifie en reel sur BTCUSDT 2026-06 : 16 chiffres, aucune
+en-tete, toutes les valeurs multiples de 1000, et apres division les 43 200
+bougies sont identiques a celles que l'API SP1 avait deja mises au magasin."""
+
+_MS_PAR_US = 1000
+"""Facteur de conversion microsecondes -> millisecondes."""
 
 
 def symboles_du_bucket(pages: Iterable[str]) -> list[str]:
@@ -119,6 +126,37 @@ def verifier_checksum(zip_octets: bytes, checksum_texte: str, nom_attendu: str) 
         )
 
 
+def _horodatage_ms(brut: int, numero: int) -> int:
+    """Normalise UN horodatage d'archive vers la milliseconde, par MAGNITUDE.
+
+    Les archives Binance sont en millisecondes (13 chiffres) jusqu'en 2024 et
+    en microsecondes (16 chiffres) a partir de 2025 : la magnitude de la valeur
+    dit lequel des deux, ligne par ligne — jamais une heuristique de nom de
+    fichier ni un reglage global, qui se tromperait au mois de bascule.
+
+    La conversion microsecondes -> millisecondes n'a lieu que si elle est
+    EXACTE (`% 1000 == 0`) : un reste non nul porterait une precision que le
+    magasin ne sait pas representer, et l'arrondir en silence serait une
+    substitution de donnee. Toute autre magnitude (secondes, nanosecondes)
+    LEVE : deviner laquelle serait exactement cette meme substitution.
+    """
+    if _BORNE_MS_MIN <= brut < _BORNE_MS_MAX:
+        return brut
+    if _BORNE_US_MIN <= brut < _BORNE_US_MAX:
+        if brut % _MS_PAR_US != 0:
+            raise ValueError(
+                f"ligne {numero} : horodatage en microsecondes non multiple de "
+                f"{_MS_PAR_US} ({brut}) — la conversion vers la milliseconde perdrait "
+                "de l'information, et le depot n'arrondit jamais en silence"
+            )
+        return brut // _MS_PAR_US
+    raise ValueError(
+        f"ligne {numero} : horodatage hors des formats d'archive connus ({brut}) — "
+        f"attendu {_BORNE_MS_MIN} <= t < {_BORNE_MS_MAX} (millisecondes) ou "
+        f"{_BORNE_US_MIN} <= t < {_BORNE_US_MAX} (microsecondes)"
+    )
+
+
 def _candle_depuis_ligne(colonnes: list[str], numero: int) -> Candle:
     """Une ligne CSV (12 colonnes) -> Candle sur les colonnes 0-5."""
     try:
@@ -128,16 +166,7 @@ def _candle_depuis_ligne(colonnes: list[str], numero: int) -> Candle:
             f"ligne {numero} : premiere cellule non entiere ({colonnes[0]!r}) — "
             "entete ou format inattendu, jamais une conversion silencieuse"
         ) from exc
-    if _BORNE_US_MIN <= open_time < _BORNE_US_MAX:
-        raise ValueError(
-            f"ligne {numero} : horodatage en microsecondes ({open_time}) — Binance a "
-            "change le format des archives en 2025 ; SP10 ne telecharge que <= 2024, "
-            "cette ligne est hors contrat et ne doit jamais etre divisee en silence"
-        )
-    if not (_BORNE_MS_MIN <= open_time < _BORNE_MS_MAX):
-        raise ValueError(
-            f"ligne {numero} : horodatage hors du format millisecondes attendu ({open_time})"
-        )
+    open_time = _horodatage_ms(open_time, numero)
     return Candle(
         open_time_ms=open_time,
         open=float(colonnes[1]), high=float(colonnes[2]),

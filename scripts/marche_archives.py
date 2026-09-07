@@ -13,6 +13,7 @@ exactement comme `tbot.data.archives` est un module bibliotheque pur.
 
 import hashlib
 import json
+import os
 import threading
 from calendar import monthrange
 from collections.abc import Callable
@@ -46,7 +47,6 @@ les coupler ferait deriver la marche si l'un des deux changeait un jour pour
 une raison propre a son contexte."""
 
 NOM_MANIFESTE = "klines_archives_manifest.json"
-NOM_RAPPORT = "rapport_extension.md"
 
 Mois = tuple[int, int]
 
@@ -119,9 +119,23 @@ def charger_manifeste(chemin: Path) -> dict[tuple[str, str], dict]:
 
 
 def _ecrire_manifeste(chemin: Path, manifeste: dict[tuple[str, str], dict]) -> None:
-    chemin.write_text(
-        json.dumps(list(manifeste.values()), indent=2, sort_keys=True), encoding="utf-8"
-    )
+    """Ecriture ATOMIQUE et TRIEE du manifeste (ruling C19).
+
+    Reecrit en entier apres CHAQUE couple reussi, et seule source de reprise :
+    une ecriture en place interrompue (kill, veille du Mac, disque plein)
+    laisserait un JSON tronque, et des heures de marche deja faite seraient
+    perdues au rechargement. Le `.tmp` est un FRERE (meme systeme de fichiers,
+    donc `os.replace` est atomique) : le fichier final passe d'un contenu
+    complet au suivant, jamais par un etat intermediaire.
+
+    Les entrees sortent triees par (symbole, mois) — `sort_keys` ne range que
+    les cles DANS chaque entree, pas les entrees entre elles : deux marches
+    equivalentes doivent rendre le meme fichier, octet pour octet.
+    """
+    entrees = sorted(manifeste.values(), key=lambda e: (e["symbole"], e["mois"]))
+    temporaire = chemin.with_name(f"{chemin.name}.tmp")
+    temporaire.write_text(json.dumps(entrees, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(temporaire, chemin)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +143,10 @@ class ResultatSymboleMois:
     symbole: str
     present: bool
     mesurable: bool
+    divergentes: int | None = None
+    """Bougies deja au magasin que CE telechargement change (ruling C20).
+    `None` = couple repris du manifeste, donc non mesure par ce run — jamais
+    zero, qui se lirait comme « verifie, aucun ecart »."""
 
 
 def _est_mesurable(bougies_vivantes: int, plancher_h: float) -> bool:
@@ -171,17 +189,22 @@ def _traiter_symbole_mois(
     verifier_checksum(zip_octets, checksum_octets.decode("utf-8"), nom_attendu)
     bougies = bougies_du_zip(zip_octets)
     bougies_vivantes = sum(1 for c in bougies if c.volume > 0)
+    paire = _nom_paire(symbole)
+    divergentes = store.divergences(paire, bougies)
     if bougies:
-        store.ecrire(_nom_paire(symbole), bougies)
+        store.ecrire(paire, bougies)
     nouvelle_entree = {
         "symbole": symbole, "mois": mois_str,
         "sha256": hashlib.sha256(zip_octets).hexdigest(),
         "bougies": len(bougies), "bougies_vivantes": bougies_vivantes,
+        "bougies_divergentes": divergentes,
     }
     with verrou:
         manifeste[cle] = nouvelle_entree
         _ecrire_manifeste(chemin_manifeste, manifeste)
-    return ResultatSymboleMois(symbole, True, _est_mesurable(bougies_vivantes, plancher_h))
+    return ResultatSymboleMois(
+        symbole, True, _est_mesurable(bougies_vivantes, plancher_h), divergentes
+    )
 
 
 def _traiter_mois(
@@ -249,6 +272,9 @@ class ResultatMarche:
     trous: list[tuple[str, str]]
     n_symboles: int
     arret_mecanique: bool
+    divergences: list[tuple[str, str, int]]
+    """(symbole, mois, compte) des couples dont l'archive a change au moins une
+    bougie deja stockee — comptes par CE run seulement (ruling C20)."""
 
 
 def _motif_arret(mois_str: str, n_mesurables: int, ancres_absentes: list[str], seuil: int) -> str:
@@ -269,6 +295,7 @@ def marche_a_reculons(
     presence: dict[str, dict[str, bool]] = {s: {} for s in symboles}
     comptes: dict[str, int] = {}
     mois_couverts: list[Mois] = []
+    divergences: list[tuple[str, str, int]] = []
     mois = jusqua
     while limite_mois is None or len(mois_couverts) < limite_mois:
         plancher_h = plancher_heures(mois, min_heures, min_jours)
@@ -278,54 +305,36 @@ def marche_a_reculons(
         mois_str = formater_mois(mois)
         for symbole, r in resultats.items():
             presence[symbole][mois_str] = r.present
+            if r.divergentes:
+                divergences.append((symbole, mois_str, r.divergentes))
         mesurables = {s for s, r in resultats.items() if r.mesurable}
         comptes[mois_str] = len(mesurables)
         mois_couverts.append(mois)
         ancres_absentes = [a for a in ancres if a not in mesurables]
         if ancres_absentes or len(mesurables) < taille_min:
             motif = _motif_arret(mois_str, len(mesurables), ancres_absentes, taille_min)
+            if len(mois_couverts) == 1:
+                # Ruling C18 : un arret mecanique EXIGE qu'au moins un mois ait
+                # FRANCHI la regle. Le mois de depart etant lu du magasin (C15), il
+                # peut tomber sur un mois dont l'archive n'est pas encore publiee
+                # (Binance publie le mois M au debut de M+1) : tout serait 404, zero
+                # mesurable, et la regle poserait une borne dans le FUTUR en sortant
+                # 0. Ici on LEVE : pas de borne, pas de rapport, pas de succes.
+                raise ValueError(
+                    f"la marche echoue des son PREMIER mois ({mois_str}) : {motif} — "
+                    "aucun mois franchi, donc aucune borne : archive non publiee "
+                    "(Binance publie le mois M au debut de M+1) ou magasin en avance "
+                    "sur les archives. Relancer avec un --jusqua explicite sur un mois "
+                    "publie ; ne jamais consigner de borne issue de ce run."
+                )
             return ResultatMarche(
                 jusqua, mois, motif, premier_ms_utc(mois_suivant(mois)), comptes,
                 mois_couverts, trous_d_archives(presence), len(symboles), True,
+                divergences,
             )
         mois = mois_precedent(mois)
     return ResultatMarche(
         jusqua, None, "limite de mois atteinte (test/chronometrage, non mecanique)", None,
         comptes, mois_couverts, trous_d_archives(presence), len(symboles), False,
+        divergences,
     )
-
-
-def _section_trous(trous: list[tuple[str, str]]) -> list[str]:
-    if not trous:
-        return []
-    lignes = ["", f"## Trous d'archives ({len(trous)})", ""]
-    return lignes + [f"- {symbole} : {mois}" for symbole, mois in trous]
-
-
-def rendre_rapport(resultat: ResultatMarche, symboles: list[str]) -> str:
-    """Comptes, couvertures, mois — jamais un mot de rendement (doctrine
-    SP10 : la marche calcule une borne, elle ne mesure rien)."""
-    lignes = [
-        "# Rapport d'extension du magasin", "", "## Marche a reculons", "",
-        f"- Univers eligible (bucket d'archives) : {len(symboles)} symboles",
-        f"- Mois de depart (--jusqua) : {formater_mois(resultat.jusqua)}",
-        f"- Mois couverts : {len(resultat.mois_couverts)}",
-    ]
-    if resultat.arret_mecanique:
-        lignes.append(
-            f"- Mois d'arret : {formater_mois(resultat.mois_arret)} — motif : {resultat.motif}"
-        )
-        lignes.append(
-            f"- debut_ms de la campagne suivante : {resultat.debut_ms} "
-            f"(premier ms UTC de {formater_mois(mois_suivant(resultat.mois_arret))})"
-        )
-    else:
-        lignes.append(
-            f"- Arret NON mecanique : {resultat.motif} — "
-            "AUCUNE borne n'est etablie par ce run (pas un geste du controleur)"
-        )
-    lignes += ["", "## Comptes de paires mesurables par mois", "",
-               "| Mois | Paires mesurables |", "|---|---|"]
-    lignes += [f"| {mois} | {resultat.comptes[mois]} |" for mois in sorted(resultat.comptes)]
-    lignes += _section_trous(resultat.trous)
-    return "\n".join(lignes) + "\n"

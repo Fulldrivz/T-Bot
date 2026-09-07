@@ -62,3 +62,31 @@ def test_ecrire_une_liste_vide_est_refuse(tmp_path):
     store = KlineStore(tmp_path)
     with pytest.raises(ValueError):
         store.ecrire("BTC/USDT", [])
+
+
+def test_divergences_compte_les_bougies_qu_une_ecriture_changerait(tmp_path):
+    """Ruling C20. `ecrire` dedoublonne en gardant la DERNIERE version : une
+    source qui repasse sur des bougies deja stockees les ecrase en silence.
+    `divergences` est la trace de ce qui changerait — un COMPTAGE exact (aucune
+    tolerance), jamais une mesure."""
+    store = KlineStore(tmp_path)
+    origine = bougies(50)
+    assert store.divergences("BTC/USDT", origine) == 0  # rien de stocke encore
+    store.ecrire("BTC/USDT", origine)
+
+    assert store.divergences("BTC/USDT", origine) == 0  # a l'identique
+    modifiee = [*origine[:3],
+                Candle(open_time_ms=origine[3].open_time_ms, open=origine[3].open,
+                       high=origine[3].high, low=origine[3].low,
+                       close=origine[3].close + 0.01, volume=origine[3].volume),
+                *origine[4:]]
+    assert store.divergences("BTC/USDT", modifiee) == 1
+    # Un volume different compte aussi, et deux ecarts font deux.
+    autre = [*modifiee[:10],
+             Candle(open_time_ms=origine[10].open_time_ms, open=origine[10].open,
+                    high=origine[10].high, low=origine[10].low,
+                    close=origine[10].close, volume=origine[10].volume + 1.0),
+             *modifiee[11:]]
+    assert store.divergences("BTC/USDT", autre) == 2
+    # Hors de la fenetre stockee : aucune bougie preexistante, donc aucun ecart.
+    assert store.divergences("BTC/USDT", bougies(5, depart=10**12)) == 0

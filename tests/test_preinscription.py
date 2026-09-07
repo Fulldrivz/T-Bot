@@ -15,7 +15,10 @@ def test_la_preinscription_existe_et_porte_ses_engagements():
 
 def test_la_preinscription_n_engage_pas_le_registre():
     texte = DECLARATION.read_text(encoding="utf-8")
-    assert "le registre n'est pas touché" in texte.lower().replace("'", "'")
+    # U+2019 -> U+0027 : la version d'origine remplacait l'apostrophe ASCII par
+    # elle-meme (un no-op), donc un document ecrit avec l'apostrophe typographique
+    # aurait echappe au garde.
+    assert "le registre n'est pas touché" in texte.lower().replace("\u2019", "'")
 
 def test_l_erratum_du_remplissage_uniforme_est_date_additif_et_ne_relache_rien():
     """Le premier run réel a montré 163 symboles-îlots n'ayant QUE 2024-08 : une

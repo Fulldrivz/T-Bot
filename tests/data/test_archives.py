@@ -163,15 +163,42 @@ def test_bougies_du_zip_lit_les_six_premieres_colonnes():
     ]
 
 
-def test_un_horodatage_en_microsecondes_leve():
-    # Binance a change le format des archives en 2025 (us, 16 chiffres) ; SP10 ne
-    # telecharge que <= 2024 - un fichier us est une anomalie qui LEVE, jamais
-    # une division silencieuse.
-    ligne = ("1577836800000000,7195.24,7196.25,7178.64,7179.78,555.98,"
-             "1577836859999000,3997900.9,890,278.1,1999845.0,0")
+def test_un_horodatage_en_microsecondes_est_converti_exactement():
+    """Ruling C17. Binance a bascule les archives sur les MICROSECONDES (16
+    chiffres, toujours sans en-tete) et la marche couvre desormais jusqu'a
+    2026-08 (ruling C15) : ce format EST celui du segment recent, pas une
+    anomalie. Verifie en reel sur BTCUSDT 2026-06 — toutes les valeurs
+    multiples de 1000, et apres `// 1000` les 43 200 bougies sont identiques,
+    champ a champ, a celles que l'API SP1 avait deja mises au magasin."""
+    ligne = ("1785542400000000,7195.24,7196.25,7178.64,7179.78,555.98,"
+             "1785542459999000,3997900.9,890,278.1,1999845.0,0")
     octets = _zip_avec_csv(ligne)
-    with pytest.raises(ValueError, match="microsecondes"):
+    assert bougies_du_zip(octets) == [
+        Candle(open_time_ms=1785542400000, open=7195.24, high=7196.25,
+               low=7178.64, close=7179.78, volume=555.98),
+    ]
+
+
+def test_un_horodatage_en_microsecondes_non_multiple_de_1000_leve():
+    """La conversion est EXACTE ou elle n'a pas lieu : un reste non nul porterait
+    une precision sub-milliseconde que le magasin ne sait pas representer — la
+    ligne et la valeur sont nommees, jamais un arrondi silencieux."""
+    ligne = ("1785542400000001,7195.24,7196.25,7178.64,7179.78,555.98,"
+             "1785542459999000,3997900.9,890,278.1,1999845.0,0")
+    octets = _zip_avec_csv(ligne)
+    with pytest.raises(ValueError, match="1785542400000001"):
         bougies_du_zip(octets)
+
+
+@pytest.mark.parametrize("horodatage", [1577836800, 15778368000000000000])
+def test_un_horodatage_d_une_autre_magnitude_leve(horodatage):
+    """Ni millisecondes (13 chiffres) ni microsecondes (16) : secondes ou
+    nanosecondes ne sont pas des formats d'archive connus, et deviner lequel
+    serait exactement la conversion silencieuse que le depot interdit."""
+    ligne = (f"{horodatage},7195.24,7196.25,7178.64,7179.78,555.98,"
+             "1577836859999,3997900.9,890,278.1,1999845.0,0")
+    with pytest.raises(ValueError, match="horodatage"):
+        bougies_du_zip(_zip_avec_csv(ligne))
 
 
 def test_une_entete_leve_sur_la_premiere_cellule_non_entiere():

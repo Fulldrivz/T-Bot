@@ -16,6 +16,7 @@ mecanique testee) l'exige de son appelant.
 import argparse
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,6 +38,13 @@ from scripts.marche_archives import (  # noqa: E402
 )
 from scripts.telecharger_univers import MIN_HEURES, MIN_JOURS  # noqa: E402
 from tbot.data.archives import symboles_du_bucket, symboles_eligibles  # noqa: E402
+from tbot.data.binance_client import (  # noqa: E402
+    BACKOFF_INITIAL_S,
+    CODES_REJET_DEBIT,
+    ERREURS_TRANSITOIRES,
+    TENTATIVES_MAX,
+    BinanceClient,
+)
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.data.universe import ANCRES  # noqa: E402
 
@@ -81,18 +89,49 @@ def executer_marche(
     return resultat
 
 
-def _telecharger_reel(url: str) -> bytes | None:
-    """Un GET HTTPS, TLS verifie par `certifi` (motif tbot.data.binance_client
-    — jamais desactive). 404 = absence licite du couple pour ce mois."""
+def _telecharger_reel(url: str, ouvreur=urllib.request.urlopen) -> bytes | None:
+    """Un GET HTTPS, TLS verifie par `certifi`, avec retry BORNE — meme motif
+    que `tbot.data.binance_client` (`TENTATIVES_MAX`, backoff double,
+    erreurs transitoires REUTILISEES, jamais recopiees) : une coupure
+    transitoire unique tuait une marche de 6-8 h (ruling C14, run reel
+    #2, `TimeoutError` a 212 s / 235 couples). Ce n'est jamais un
+    `except: pass` : chaque reprise est logguee (url, motif, tentative),
+    et l'epuisement leve fail-closed en nommant l'url et le dernier motif.
+
+    404 = absence licite du couple pour ce mois, jamais retentee. Un HTTP
+    4xx hors 404/429/418 (ex. 403) leve immediatement : ce n'est pas une
+    panne transitoire, la marteler n'y changerait rien. 429/418 et tout
+    5xx sont traites comme transitoires ICI (contrairement au client SP1,
+    qui ne reprend jamais un HTTPError) : ce sont des fichiers statiques
+    servis par un CDN, pas l'API de trading live dont le ban s'aggrave.
+    Le delai `Retry-After`, s'il est communique, prime sur le backoff —
+    meme extraction que le client (`BinanceClient._retry_after`).
+
+    `ouvreur` est injectable (defaut `urllib.request.urlopen`) : c'est le
+    seul seam qui rend cette fonction testable sans reseau."""
     contexte = ssl.create_default_context(cafile=certifi.where())
     requete = urllib.request.Request(url, headers={"User-Agent": "tbot/0.1"})
-    try:
-        with urllib.request.urlopen(requete, context=contexte, timeout=30) as reponse:
-            return reponse.read()
-    except urllib.error.HTTPError as erreur:
-        if erreur.code == 404:
-            return None
-        raise
+    dernier_motif = ""
+    for tentative in range(1, TENTATIVES_MAX + 1):
+        try:
+            with ouvreur(requete, context=contexte, timeout=30) as reponse:
+                return reponse.read()
+        except urllib.error.HTTPError as erreur:
+            if erreur.code == 404:
+                return None
+            if erreur.code not in CODES_REJET_DEBIT and erreur.code < 500:
+                raise
+            dernier_motif = f"HTTP {erreur.code}"
+            attente = BinanceClient._retry_after(erreur.headers)
+        except ERREURS_TRANSITOIRES as erreur:
+            dernier_motif = type(erreur).__name__
+            attente = None
+        print(f"  reprise ({dernier_motif}) tentative {tentative}/{TENTATIVES_MAX} : {url}")
+        if tentative < TENTATIVES_MAX:
+            if attente is None:
+                attente = BACKOFF_INITIAL_S * (2 ** (tentative - 1))
+            time.sleep(attente)
+    raise ValueError(f"echec apres {TENTATIVES_MAX} tentatives ({dernier_motif}) : {url}")
 
 
 def _parser_liste_bucket(texte: str, url: str) -> ElementTree.Element:

@@ -9,8 +9,11 @@ import hashlib
 import io
 import json
 import threading
+import time
+import urllib.error
 import zipfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -19,6 +22,7 @@ from scripts.etendre_magasin import (
     NOM_RAPPORT,
     URL_LISTING_S3,
     _parser_liste_bucket,
+    _telecharger_reel,
     executer_marche,
 )
 from scripts.marche_archives import (
@@ -32,6 +36,7 @@ from scripts.marche_archives import (
 )
 from tbot.core.types import Candle
 from tbot.data.archives import BASE_URL, url_mensuelle
+from tbot.data.binance_client import BACKOFF_INITIAL_S, TENTATIVES_MAX
 from tbot.data.klines import KlineStore
 
 MIN_HEURES_SP1 = 8000.0
@@ -461,3 +466,142 @@ def test_une_page_xml_valide_mais_pas_listbucketresult_leve_aussi():
     page = "<Error><Code>NoSuchBucket</Code></Error>"
     with pytest.raises(ValueError, match="ListBucketResult"):
         _parser_liste_bucket(page, "https://exemple.test/erreur-s3")
+
+
+# --- Correction (run reel #2) : retry borne de _telecharger_reel -----------
+
+
+class _ReponseFactice:
+    """Mime le context-manager rendu par `urllib.request.urlopen`."""
+
+    def __init__(self, contenu: bytes):
+        self._contenu = contenu
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self) -> bytes:
+        return self._contenu
+
+
+class _OuvreurFactice:
+    """Sert une SEQUENCE d'issues (exception ou octets), une par appel.
+
+    Compte les appels : les tests verifient a la fois le RESULTAT et le
+    NOMBRE de tentatives, jamais l'un sans l'autre.
+    """
+
+    def __init__(self, sequence: list):
+        self._sequence = list(sequence)
+        self.appels = 0
+
+    def __call__(self, requete, context, timeout):
+        self.appels += 1
+        issue = self._sequence[self.appels - 1]
+        if isinstance(issue, Exception):
+            raise issue
+        return _ReponseFactice(issue)
+
+
+def _http_error(code: int, headers: dict | None = None) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://exemple.test/x", code, "motif", headers or {}, None)
+
+
+def test_deux_timeouts_puis_succes_rend_les_octets_et_reprend_deux_fois(monkeypatch):
+    delais: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: delais.append(s))
+    ouvreur = _OuvreurFactice([TimeoutError("t1"), TimeoutError("t2"), b"contenu"])
+
+    resultat = _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur)
+
+    assert resultat == b"contenu"
+    assert ouvreur.appels == 3
+    # tentative 1 -> BACKOFF x 2^0, tentative 2 -> BACKOFF x 2^1 (motif client SP1).
+    assert delais == [BACKOFF_INITIAL_S * 1, BACKOFF_INITIAL_S * 2]
+
+
+def test_les_tentatives_max_echecs_transitoires_levent_et_nomment_l_url(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    ouvreur = _OuvreurFactice([TimeoutError("t")] * TENTATIVES_MAX)
+
+    with pytest.raises(ValueError, match="https://exemple.test/x"):
+        _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur)
+
+    assert ouvreur.appels == TENTATIVES_MAX
+
+
+def test_404_rend_none_immediatement_sans_retry():
+    ouvreur = _OuvreurFactice([_http_error(404)])
+
+    assert _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur) is None
+    assert ouvreur.appels == 1
+
+
+def test_403_leve_immediatement_sans_retry():
+    ouvreur = _OuvreurFactice([_http_error(403)])
+
+    with pytest.raises(urllib.error.HTTPError):
+        _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur)
+
+    assert ouvreur.appels == 1
+
+
+def test_429_reprend_et_respecte_le_retry_after_communique(monkeypatch):
+    # Meme conduite que le client SP1 (BinanceClient._retry_after) : le
+    # delai ANNONCE prime sur le backoff par defaut.
+    delais: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: delais.append(s))
+    ouvreur = _OuvreurFactice([_http_error(429, {"Retry-After": "1.5"}), b"contenu"])
+
+    resultat = _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur)
+
+    assert resultat == b"contenu"
+    assert delais == [1.5]
+
+
+def test_502_est_traite_comme_transitoire_et_reprend(monkeypatch):
+    # Contrairement au client SP1 (aucun HTTPError n'y est repris) : ici les
+    # archives sont des fichiers statiques CDN, un 5xx est transitoire.
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    ouvreur = _OuvreurFactice([_http_error(502), b"contenu"])
+
+    assert _telecharger_reel("https://exemple.test/x", ouvreur=ouvreur) == b"contenu"
+    assert ouvreur.appels == 2
+
+
+def test_chaque_reprise_est_loggee_avec_url_motif_et_tentative(monkeypatch, capsys):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    ouvreur = _OuvreurFactice([TimeoutError("panne"), b"contenu"])
+
+    _telecharger_reel("https://exemple.test/log", ouvreur=ouvreur)
+
+    sortie = capsys.readouterr().out
+    assert "https://exemple.test/log" in sortie
+    assert "TimeoutError" in sortie
+    assert "1/" in sortie  # tentative 1 sur TENTATIVES_MAX
+
+
+def test_le_sleep_du_backoff_ne_bloque_pas_les_autres_workers_qui_reprennent():
+    """Concurrence bornee a 5 (motif SP1) : le sleep vit DANS le thread qui
+    reprend, jamais un verrou global. Trois workers reprennent CHACUN une
+    fois EN MEME TEMPS : si le sleep serialisait (verrou global par erreur),
+    la duree totale vaudrait ~3 x BACKOFF_INITIAL_S ; en parallele (attendu),
+    les trois sleeps se recouvrent et la duree reste proche d'UN backoff."""
+    lents = [_OuvreurFactice([TimeoutError("t"), f"ok{i}".encode()]) for i in range(3)]
+
+    debut = time.monotonic()
+    with ThreadPoolExecutor(max_workers=5) as executeur:
+        futures = [
+            executeur.submit(_telecharger_reel, f"https://exemple.test/l{i}", ouvreur=o)
+            for i, o in enumerate(lents)
+        ]
+        resultats = [f.result() for f in futures]
+    duree = time.monotonic() - debut
+
+    assert resultats == [f"ok{i}".encode() for i in range(3)]
+    # Marge x2 pour absorber la variance de l'ordonnanceur de threads : trois
+    # sleeps SERIALISES depasseraient largement cette borne (~1.5 s).
+    assert duree < BACKOFF_INITIAL_S * 2

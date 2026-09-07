@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import urllib.parse
 import zipfile
 
 import pytest
@@ -65,6 +66,35 @@ def test_symboles_du_bucket_refuse_un_prefixe_de_commonprefixes_inattendu():
         symboles_du_bucket([page])
 
 
+def test_symboles_du_bucket_refuse_un_prefixe_a_deux_segments():
+    # Structurel (ruling C13), pas alphabetique : deux segments apres
+    # klines/ (une sous-arborescence inattendue) leve toujours.
+    page = ("<ListBucketResult>"
+            "<CommonPrefixes><Prefix>data/spot/monthly/klines/BTCUSDT/1m/</Prefix>"
+            "</CommonPrefixes></ListBucketResult>")
+    with pytest.raises(ValueError, match="prefixe"):
+        symboles_du_bucket([page])
+
+
+def test_symboles_du_bucket_accepte_un_prefixe_non_ascii_reel():
+    # Vraie paire spot Binance 2025 (prefixe reel du bucket) : le garde vise
+    # la STRUCTURE, pas l'alphabet — un nom non-ASCII est un symbole
+    # legitime, c'est symboles_eligibles qui juge par suffixe (ruling C13).
+    # Espace de noms S3 reel + NextMarker, comme la page 1 capturee en reel.
+    page = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        "<Name>data.binance.vision</Name>"
+        "<Prefix>data/spot/monthly/klines/</Prefix><Marker></Marker>"
+        "<NextMarker>data/spot/monthly/klines/币安人生USDT/</NextMarker>"
+        "<MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>true</IsTruncated>"
+        "<CommonPrefixes><Prefix>data/spot/monthly/klines/BTCUSDT/</Prefix></CommonPrefixes>"
+        "<CommonPrefixes><Prefix>data/spot/monthly/klines/币安人生TRY/</Prefix></CommonPrefixes>"
+        "</ListBucketResult>"
+    )
+    assert symboles_du_bucket([page]) == sorted(["BTCUSDT", "币安人生TRY"])
+
+
 # --- symboles_eligibles ---------------------------------------------------
 
 def test_symboles_eligibles_replique_le_filtre_sp1():
@@ -87,6 +117,21 @@ def test_url_mensuelle_construit_le_zip_et_le_checksum():
 def test_url_mensuelle_pad_le_mois_sur_deux_chiffres():
     url_zip, _ = url_mensuelle("ETHUSDT", 2024, 9)
     assert "ETHUSDT-1m-2024-09.zip" in url_zip
+
+
+def test_url_mensuelle_percent_encode_un_symbole_non_ascii():
+    # Vrai symbole spot Binance 2025. Le CHEMIN encode (le nom de fichier
+    # RENDU par verifier_checksum/bougies_du_zip, lui, reste non encode :
+    # c'est le nom reel du texte CHECKSUM, jamais une URL).
+    symbole = "币安人生USDT"
+    url_zip, url_checksum = url_mensuelle(symbole, 2025, 1)
+    assert symbole not in url_zip  # les octets non-ASCII sont echappes
+    assert "%" in url_zip
+    assert urllib.parse.unquote(url_zip) == (
+        "https://data.binance.vision/data/spot/monthly/klines/"
+        f"{symbole}/1m/{symbole}-1m-2025-01.zip"
+    )
+    assert url_checksum == url_zip + ".CHECKSUM"
 
 
 # --- verifier_checksum -------------------------------------------------

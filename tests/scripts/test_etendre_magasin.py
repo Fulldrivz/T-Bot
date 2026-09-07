@@ -14,7 +14,13 @@ from collections import Counter
 
 import pytest
 
-from scripts.etendre_magasin import NOM_MANIFESTE, NOM_RAPPORT, executer_marche
+from scripts.etendre_magasin import (
+    NOM_MANIFESTE,
+    NOM_RAPPORT,
+    URL_LISTING_S3,
+    _parser_liste_bucket,
+    executer_marche,
+)
 from scripts.marche_archives import (
     charger_manifeste,
     jours_du_mois,
@@ -25,7 +31,7 @@ from scripts.marche_archives import (
     trous_d_archives,
 )
 from tbot.core.types import Candle
-from tbot.data.archives import url_mensuelle
+from tbot.data.archives import BASE_URL, url_mensuelle
 from tbot.data.klines import KlineStore
 
 MIN_HEURES_SP1 = 8000.0
@@ -421,3 +427,37 @@ def test_trous_d_archives_detecte_un_sandwich_et_ignore_les_bords():
         "BORD_FIN": {"2024-06": True, "2024-07": True, "2024-08": False},
     }
     assert trous_d_archives(presence) == [("SANDWICH", "2024-07")]
+
+
+# --- Correction (run reel) : le bon hote S3 pour le LISTING ----------------
+
+
+def test_url_listing_s3_commence_par_l_hote_s3_jamais_la_racine_du_site():
+    # La racine du site (BASE_URL, tbot.data.archives) sert la page HTML du
+    # site vitrine sur ?delimiter=...&prefix=... (ParseError garanti) — pas
+    # le XML ListBucketResult. Vu en reel (run --limite-mois 2).
+    assert URL_LISTING_S3.startswith("https://s3-")
+    assert "amazonaws.com" in URL_LISTING_S3
+    assert not URL_LISTING_S3.startswith(BASE_URL)
+
+
+def test_une_page_html_leve_une_valueerror_nommant_url_et_octets_jamais_un_parseerror():
+    # Motif reel : la racine du site rend une page HTML (balise non fermee),
+    # xml.etree la refuse par ParseError « mismatched tag » — jamais laisse
+    # remonter tel quel, toujours nomme l'URL et le debut du contenu recu.
+    page_html = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>x</body></html>'
+    with pytest.raises(ValueError, match="XML"):
+        _parser_liste_bucket(page_html, "https://exemple.test/mauvais-hote")
+    try:
+        _parser_liste_bucket(page_html, "https://exemple.test/mauvais-hote")
+    except ValueError as erreur:
+        assert "https://exemple.test/mauvais-hote" in str(erreur)
+        assert page_html[:80] in str(erreur)
+
+
+def test_une_page_xml_valide_mais_pas_listbucketresult_leve_aussi():
+    # Bien formee, mais pas la racine attendue (ex. reponse d'erreur S3) :
+    # le meme garde doit refuser, pas seulement le cas ParseError brut.
+    page = "<Error><Code>NoSuchBucket</Code></Error>"
+    with pytest.raises(ValueError, match="ListBucketResult"):
+        _parser_liste_bucket(page, "https://exemple.test/erreur-s3")

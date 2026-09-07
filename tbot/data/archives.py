@@ -10,6 +10,7 @@ toute donnee absente ou inattendue LEVE, jamais une conversion silencieuse
 import hashlib
 import io
 import re
+import urllib.parse
 import zipfile
 from collections.abc import Iterable
 from xml.etree import ElementTree
@@ -26,7 +27,12 @@ open_time, o, h, l, c, volume, close_time, quote_volume, n_trades,
 taker_buy_base, taker_buy_quote, ignore. Seules les colonnes 0-5 sont
 retenues par le magasin (KlineStore.COLONNES)."""
 
-_MOTIF_PREFIXE_SYMBOLE = re.compile(r"^data/spot/monthly/klines/([A-Z0-9]+)/$")
+_MOTIF_PREFIXE_SYMBOLE = re.compile(r"^data/spot/monthly/klines/([^/]+)/$")
+"""STRUCTUREL, pas alphabetique (ruling C13) : exactement un segment non vide
+sans slash apres 'klines/'. Un symbole non-ASCII (ex. le vrai prefixe spot
+Binance 2025 '币安人生TRY') est un symbole legitime — c'est symboles_eligibles
+qui juge par SUFFIXE, jamais ce garde qui juge par alphabet. Une regex
+restreinte a [A-Z0-9] avait fait mourir l'enumeration reelle page 3/4."""
 
 _BORNE_MS_MIN, _BORNE_MS_MAX = 10**12, 10**13
 """Horodatage epoch en millisecondes : 13 chiffres (an ~2001 a ~2286)."""
@@ -76,9 +82,17 @@ def symboles_eligibles(symboles: list[str]) -> list[str]:
 
 
 def url_mensuelle(symbole: str, annee: int, mois: int) -> tuple[str, str]:
-    """(url du zip, url du checksum) pour un symbole et un mois donnes."""
+    """(url du zip, url du checksum) pour un symbole et un mois donnes.
+
+    Le CHEMIN est percent-encode d'un bloc (`quote(..., safe="/")`) : des
+    symboles reels ne sont pas ASCII (ex. 币安人生USDT, spot Binance 2025) et
+    une URL non echappee serait invalide. Les slashes structurels restent
+    litteraux ; `nom` (rendu par l'appelant pour verifier_checksum/le CSV
+    interne du zip) reste lui NON encode — c'est le nom de fichier reel tel
+    qu'il apparait dans le texte du CHECKSUM, jamais une URL."""
     nom = f"{symbole}-1m-{annee:04d}-{mois:02d}.zip"
-    url_zip = f"{BASE_URL}/data/spot/monthly/klines/{symbole}/1m/{nom}"
+    chemin = f"data/spot/monthly/klines/{symbole}/1m/{nom}"
+    url_zip = f"{BASE_URL}/{urllib.parse.quote(chemin, safe='/')}"
     return url_zip, f"{url_zip}.CHECKSUM"
 
 

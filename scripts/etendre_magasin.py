@@ -36,7 +36,7 @@ from scripts.marche_archives import (  # noqa: E402
     rendre_rapport,
 )
 from scripts.telecharger_univers import MIN_HEURES, MIN_JOURS  # noqa: E402
-from tbot.data.archives import BASE_URL, symboles_du_bucket, symboles_eligibles  # noqa: E402
+from tbot.data.archives import symboles_du_bucket, symboles_eligibles  # noqa: E402
 from tbot.data.klines import KlineStore  # noqa: E402
 from tbot.data.universe import ANCRES  # noqa: E402
 
@@ -44,6 +44,15 @@ RACINE_DEFAUT = Path(__file__).resolve().parent.parent / "data" / "klines"
 JUSQUA_DEFAUT = "2024-08"
 """Le mois immediatement anterieur au bord actuel du magasin (2024-09,
 spec §3) : c'est de la que la marche part, a reculons."""
+
+URL_LISTING_S3 = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+"""L'endpoint REST S3 du LISTING (verifie par curl, cf. task-3-report.md
+section VAGUE T6) — distinct de `tbot.data.archives.BASE_URL`
+(https://data.binance.vision) qui sert les ZIPS/CHECKSUMS. La racine du
+site rend la page HTML du site vitrine sur `?delimiter=...&prefix=...`
+(ParseError XML garanti, jamais un ListBucketResult) ; c'est CET hote S3
+qui rend le XML S3 reel avec NextMarker/IsTruncated. Deux hotes, deux
+usages — ne jamais les confondre ni les fusionner."""
 
 
 def _parse_mois(texte: str) -> tuple[int, int]:
@@ -86,6 +95,29 @@ def _telecharger_reel(url: str) -> bytes | None:
         raise
 
 
+def _parser_liste_bucket(texte: str, url: str) -> ElementTree.Element:
+    """Fail-closed : jamais un `ParseError` brut jusqu'a l'appelant.
+
+    Un `ParseError` (« mismatched tag », page HTML du site vitrine servie
+    par erreur sur le mauvais hote) devient une `ValueError` qui NOMME
+    l'URL et les 80 premiers octets recus — de quoi diagnostiquer sans
+    retelecharger. Une page qui PARSE mais n'est pas un `ListBucketResult`
+    (reponse d'erreur S3, autre contenu) leve de la meme facon."""
+    try:
+        racine = ElementTree.fromstring(texte)
+    except ElementTree.ParseError as erreur:
+        raise ValueError(
+            f"page de bucket illisible en XML ({url}) : {erreur} — "
+            f"80 premiers octets recus : {texte[:80]!r}"
+        ) from erreur
+    if not racine.tag.endswith("ListBucketResult"):
+        raise ValueError(
+            f"page de bucket inattendue, pas un ListBucketResult ({url}), "
+            f"racine={racine.tag!r} — 80 premiers octets recus : {texte[:80]!r}"
+        )
+    return racine
+
+
 def _lister_pages_reel() -> Iterable[str]:
     """Pagine le bucket S3 (NextMarker) jusqu'a `IsTruncated=false`."""
     marqueur = ""
@@ -93,13 +125,13 @@ def _lister_pages_reel() -> Iterable[str]:
         params = {"prefix": "data/spot/monthly/klines/", "delimiter": "/"}
         if marqueur:
             params["marker"] = marqueur
-        url = f"{BASE_URL}/?{urllib.parse.urlencode(params)}"
+        url = f"{URL_LISTING_S3}?{urllib.parse.urlencode(params)}"
         page = _telecharger_reel(url)
         if page is None:
             raise ValueError(f"page de bucket introuvable (404) : {url}")
         texte = page.decode("utf-8")
+        racine_xml = _parser_liste_bucket(texte, url)
         yield texte
-        racine_xml = ElementTree.fromstring(texte)
         if racine_xml.findtext("{*}IsTruncated") != "true":
             return
         marqueur = racine_xml.findtext("{*}NextMarker") or ""

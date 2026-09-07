@@ -9,6 +9,7 @@ def test_la_preinscription_existe_et_porte_ses_engagements():
         "bb85fe3790ef720d", "creux_40", "fee 7,5",
         "zéro mesure", "UN SEUL tir", "0,003125",
         "(MIN_HEURES / MIN_JOURS)",  # la règle, pas une paraphrase
+        "premier milliseconde UTC du mois SUIVANT",  # la formule de debut_ms
     ]:
         assert phrase in texte, f"phrase-clé absente de la pré-inscription : {phrase!r}"
 

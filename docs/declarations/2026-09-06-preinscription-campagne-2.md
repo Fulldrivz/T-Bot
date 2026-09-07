@@ -30,7 +30,9 @@ du mois ≥ (MIN_HEURES / MIN_JOURS) × jours(M)
 
 La même densité de plancher que SP1 (8000 h / 540 j ≈ 14,8 h/jour), au prorata du mois ; un comptage de bougies, jamais une performance.
 
-**Règle d'arrêt** : Le premier mois où le compte passe sous 60, ou bien où une ancre (BTC/ETH) n'est pas mesurable, arrête la marche. Le téléchargement EST le calcul de la borne : la règle s'arrête, personne ne choisit. La borne obtenue est consignée et dérive mécaniquement le `debut_ms` de la campagne 2.
+**Règle d'arrêt** : Le premier mois où le compte passe sous 60, ou bien où une ancre (BTC/ETH) n'est pas mesurable, arrête la marche. Le téléchargement EST le calcul de la borne : la règle s'arrête, personne ne choisit.
+
+**Formule de `debut_ms`** : `debut_ms` de la campagne 2 = le premier milliseconde UTC du mois SUIVANT le mois d'arrêt. La borne obtenue est consignée ; ce calcul est mécanique, nul choix humain ne l'intervient.
 
 ## Fenêtre de données
 

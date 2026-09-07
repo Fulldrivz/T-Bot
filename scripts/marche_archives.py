@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""La marche a reculons : mois, manifeste, mesurabilite, trous, rapport.
+
+Range a part de `etendre_magasin.py` comme `gardes_campagne` l'est de
+`lancer_campagne` : ici la MECANIQUE de la marche (un mois a la fois, la
+regle d'arret, la reprise, le rapport) ; la-bas le CLI, le reseau reel et le
+cablage. La separation garde le script principal lisible sans traverser la
+machinerie, et tient les deux fichiers sous les 400 lignes.
+
+Aucun reseau ici : `telecharger` et le magasin sont injectes par l'appelant,
+exactement comme `tbot.data.archives` est un module bibliotheque pur.
+"""
+
+import hashlib
+import json
+import threading
+from calendar import monthrange
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from scripts.telecharger_univers import _nom_paire
+from tbot.data.archives import bougies_du_zip, url_mensuelle, verifier_checksum
+from tbot.data.klines import KlineStore
+
+CONCURRENCE = 5
+"""Symboles telecharges de front, PAR MOIS. Meme plafond et meme raisonnement
+que `scripts.telecharger_univers.CONCURRENCE` (budget Binance tres au-dessus
+du besoin, le goulot mesure est la latence reseau) : les archives sont
+servies par un CDN distinct de l'API klines, mais la prudence contre un
+bannissement est la meme."""
+
+MINUTES_PAR_HEURE = 60.0
+"""Bougies 1 minute : `bougies_vivantes / 60` rend des heures."""
+
+TAILLE_MIN = 60
+"""Seuil d'arret de la marche (spec SP10 §3) : sous ce compte de paires
+mesurables, le mois arrete la marche. C'est la taille cible de l'univers de
+recherche, pas un import de `scripts.telecharger_univers.TAILLE_UNIVERS` —
+les deux valent 60 par le meme choix de conception, mais l'un gouverne un
+telechargement EN DIRECT (univers actuel), l'autre une marche dans le PASSE ;
+les coupler ferait deriver la marche si l'un des deux changeait un jour pour
+une raison propre a son contexte."""
+
+NOM_MANIFESTE = "klines_archives_manifest.json"
+NOM_RAPPORT = "rapport_extension.md"
+
+Mois = tuple[int, int]
+
+
+def jours_du_mois(mois: Mois) -> int:
+    return monthrange(mois[0], mois[1])[1]
+
+
+def plancher_heures(mois: Mois, min_heures: float, min_jours: int) -> float:
+    """La densite de SP1 (`min_heures`/`min_jours` h/jour), au prorata du mois."""
+    return min_heures / min_jours * jours_du_mois(mois)
+
+
+def premier_ms_utc(mois: Mois) -> int:
+    return int(datetime(mois[0], mois[1], 1, tzinfo=UTC).timestamp() * 1000)
+
+
+def mois_suivant(mois: Mois) -> Mois:
+    annee, m = mois
+    return (annee, m + 1) if m < 12 else (annee + 1, 1)
+
+
+def mois_precedent(mois: Mois) -> Mois:
+    annee, m = mois
+    return (annee, m - 1) if m > 1 else (annee - 1, 12)
+
+
+def formater_mois(mois: Mois) -> str:
+    return f"{mois[0]:04d}-{mois[1]:02d}"
+
+
+def charger_manifeste(chemin: Path) -> dict[tuple[str, str], dict]:
+    """Le manifeste EST la verite de reprise : un couple present ne se
+    retelecharge pas (spec §4). Absent du disque = marche jamais lancee ici."""
+    if not chemin.exists():
+        return {}
+    brut = json.loads(chemin.read_text(encoding="utf-8"))
+    return {(e["symbole"], e["mois"]): e for e in brut}
+
+
+def _ecrire_manifeste(chemin: Path, manifeste: dict[tuple[str, str], dict]) -> None:
+    chemin.write_text(
+        json.dumps(list(manifeste.values()), indent=2, sort_keys=True), encoding="utf-8"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ResultatSymboleMois:
+    symbole: str
+    present: bool
+    mesurable: bool
+
+
+def _est_mesurable(bougies_vivantes: int, plancher_h: float) -> bool:
+    return (bougies_vivantes / MINUTES_PAR_HEURE) >= plancher_h
+
+
+def _traiter_symbole_mois(
+    symbole: str, mois: Mois, telecharger: Callable[[str], bytes | None], store: KlineStore,
+    manifeste: dict, verrou: threading.Lock, chemin_manifeste: Path, plancher_h: float,
+) -> ResultatSymboleMois:
+    """Un couple (symbole, mois) : reprise si deja au manifeste, sinon
+    telecharge-verifie-parse-ecrit-consigne. Fail-closed : un checksum faux
+    LEVE avant tout ecrit (ni magasin, ni manifeste)."""
+    mois_str = formater_mois(mois)
+    cle = (symbole, mois_str)
+    with verrou:
+        entree = manifeste.get(cle)
+    if entree is not None:
+        mesurable = _est_mesurable(entree["bougies_vivantes"], plancher_h)
+        return ResultatSymboleMois(symbole, True, mesurable)
+
+    url_zip, url_checksum = url_mensuelle(symbole, mois[0], mois[1])
+    zip_octets = telecharger(url_zip)
+    if zip_octets is None:
+        return ResultatSymboleMois(symbole, False, False)
+    checksum_octets = telecharger(url_checksum)
+    if checksum_octets is None:
+        raise ValueError(
+            f"zip present mais checksum absent (404) pour {symbole} {mois_str} — "
+            "jamais d'ecriture sur des octets dont l'origine n'est pas prouvee"
+        )
+    nom_attendu = f"{symbole}-1m-{mois[0]:04d}-{mois[1]:02d}.zip"
+    verifier_checksum(zip_octets, checksum_octets.decode("utf-8"), nom_attendu)
+    bougies = bougies_du_zip(zip_octets)
+    bougies_vivantes = sum(1 for c in bougies if c.volume > 0)
+    if bougies:
+        store.ecrire(_nom_paire(symbole), bougies)
+    nouvelle_entree = {
+        "symbole": symbole, "mois": mois_str,
+        "sha256": hashlib.sha256(zip_octets).hexdigest(),
+        "bougies": len(bougies), "bougies_vivantes": bougies_vivantes,
+    }
+    with verrou:
+        manifeste[cle] = nouvelle_entree
+        _ecrire_manifeste(chemin_manifeste, manifeste)
+    return ResultatSymboleMois(symbole, True, _est_mesurable(bougies_vivantes, plancher_h))
+
+
+def _traiter_mois(
+    symboles: list[str], mois: Mois, telecharger, store: KlineStore,
+    manifeste: dict, chemin_manifeste: Path, plancher_h: float,
+    max_workers: int = CONCURRENCE,
+) -> dict[str, ResultatSymboleMois]:
+    """Un mois, tous les symboles, CONCURRENCE bornee (motif SP1).
+
+    Un Ctrl-C annule les taches non demarrees au lieu de vider la file : les
+    couples deja consignes avant l'interruption restent acquis (reprise)."""
+    verrou = threading.Lock()
+    resultats: dict[str, ResultatSymboleMois] = {}
+    executeur = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="archives")
+    try:
+        futures = {
+            executeur.submit(
+                _traiter_symbole_mois, symbole, mois, telecharger, store,
+                manifeste, verrou, chemin_manifeste, plancher_h,
+            ): symbole
+            for symbole in symboles
+        }
+        for future, symbole in futures.items():
+            resultats[symbole] = future.result()
+    except BaseException:
+        executeur.shutdown(wait=False, cancel_futures=True)
+        raise
+    executeur.shutdown(wait=True)
+    return resultats
+
+
+def trous_d_archives(presence: dict[str, dict[str, bool]]) -> list[tuple[str, str]]:
+    """Un symbole absent (404) d'un mois SANDWICHE entre deux mois presents
+    (l'un plus recent, l'un plus ancien, tous deux DANS la marche) est un
+    trou de l'archive. Un symbole simplement pas-encore-liste ou delisté aux
+    bords de la fenetre marchee n'en est pas un — voir spec SP10 §4 : le
+    secours API (T6) comble les trous, pas les extremites d'anciennete."""
+    trous: list[tuple[str, str]] = []
+    for symbole in sorted(presence):
+        par_mois = presence[symbole]
+        mois_tries = sorted(par_mois)
+        for i, mois in enumerate(mois_tries):
+            if par_mois[mois]:
+                continue
+            avant = any(par_mois[m] for m in mois_tries[:i])
+            apres = any(par_mois[m] for m in mois_tries[i + 1 :])
+            if avant and apres:
+                trous.append((symbole, mois))
+    return trous
+
+
+@dataclass(frozen=True, slots=True)
+class ResultatMarche:
+    """L'issue d'une marche : soit un arret MECANIQUE (la regle a tranche,
+    `debut_ms` est derive), soit une simple limite de test/chronometrage
+    (`--limite-mois`) qui n'engage AUCUNE borne — ce n'est jamais un geste
+    du controleur, seulement un filet pour les tests et le chronometrage."""
+
+    jusqua: Mois
+    mois_arret: Mois | None
+    motif: str
+    debut_ms: int | None
+    comptes: dict[str, int]
+    mois_couverts: list[Mois]
+    trous: list[tuple[str, str]]
+    n_symboles: int
+    arret_mecanique: bool
+
+
+def _motif_arret(mois_str: str, n_mesurables: int, ancres_absentes: list[str], seuil: int) -> str:
+    if ancres_absentes:
+        return f"ancre non mesurable au mois {mois_str} : {', '.join(ancres_absentes)}"
+    return f"{n_mesurables} < {seuil} paires mesurables au mois {mois_str}"
+
+
+def marche_a_reculons(
+    *, symboles: list[str], jusqua: Mois, telecharger: Callable[[str], bytes | None],
+    store: KlineStore, chemin_manifeste: Path, limite_mois: int | None = None,
+    min_heures: float, min_jours: int, ancres: tuple[str, ...], taille_min: int = TAILLE_MIN,
+) -> ResultatMarche:
+    """Le calcul de la borne EST le telechargement (spec §3) : chaque mois est
+    telecharge, compte, puis juge ; le premier mois qui echoue arrete tout,
+    et personne d'autre que la regle ne choisit ou elle s'arrete."""
+    manifeste = charger_manifeste(chemin_manifeste)
+    presence: dict[str, dict[str, bool]] = {s: {} for s in symboles}
+    comptes: dict[str, int] = {}
+    mois_couverts: list[Mois] = []
+    mois = jusqua
+    while limite_mois is None or len(mois_couverts) < limite_mois:
+        plancher_h = plancher_heures(mois, min_heures, min_jours)
+        resultats = _traiter_mois(
+            symboles, mois, telecharger, store, manifeste, chemin_manifeste, plancher_h
+        )
+        mois_str = formater_mois(mois)
+        for symbole, r in resultats.items():
+            presence[symbole][mois_str] = r.present
+        mesurables = {s for s, r in resultats.items() if r.mesurable}
+        comptes[mois_str] = len(mesurables)
+        mois_couverts.append(mois)
+        ancres_absentes = [a for a in ancres if a not in mesurables]
+        if ancres_absentes or len(mesurables) < taille_min:
+            motif = _motif_arret(mois_str, len(mesurables), ancres_absentes, taille_min)
+            return ResultatMarche(
+                jusqua, mois, motif, premier_ms_utc(mois_suivant(mois)), comptes,
+                mois_couverts, trous_d_archives(presence), len(symboles), True,
+            )
+        mois = mois_precedent(mois)
+    return ResultatMarche(
+        jusqua, None, "limite de mois atteinte (test/chronometrage, non mecanique)", None,
+        comptes, mois_couverts, trous_d_archives(presence), len(symboles), False,
+    )
+
+
+def _section_trous(trous: list[tuple[str, str]]) -> list[str]:
+    if not trous:
+        return []
+    lignes = ["", f"## Trous d'archives ({len(trous)})", ""]
+    return lignes + [f"- {symbole} : {mois}" for symbole, mois in trous]
+
+
+def rendre_rapport(resultat: ResultatMarche, symboles: list[str]) -> str:
+    """Comptes, couvertures, mois — jamais un mot de rendement (doctrine
+    SP10 : la marche calcule une borne, elle ne mesure rien)."""
+    lignes = [
+        "# Rapport d'extension du magasin", "", "## Marche a reculons", "",
+        f"- Univers eligible (bucket d'archives) : {len(symboles)} symboles",
+        f"- Mois de depart (--jusqua) : {formater_mois(resultat.jusqua)}",
+        f"- Mois couverts : {len(resultat.mois_couverts)}",
+    ]
+    if resultat.arret_mecanique:
+        lignes.append(
+            f"- Mois d'arret : {formater_mois(resultat.mois_arret)} — motif : {resultat.motif}"
+        )
+        lignes.append(
+            f"- debut_ms de la campagne suivante : {resultat.debut_ms} "
+            f"(premier ms UTC de {formater_mois(mois_suivant(resultat.mois_arret))})"
+        )
+    else:
+        lignes.append(f"- Arret NON mecanique : {resultat.motif}")
+    lignes += ["", "## Comptes de paires mesurables par mois", "",
+               "| Mois | Paires mesurables |", "|---|---|"]
+    lignes += [f"| {mois} | {resultat.comptes[mois]} |" for mois in sorted(resultat.comptes)]
+    lignes += _section_trous(resultat.trous)
+    return "\n".join(lignes) + "\n"

@@ -1,0 +1,369 @@
+"""Tests hermetiques pour la marche a reculons : AUCUN reseau reel.
+
+Le reseau (zips, checksums, pages du bucket) est un double en memoire, fourni
+par `ReseauFactice` ci-dessous. Tout est construit en `tmp_path` : la marche
+lit et ecrit uniquement dans ce dossier.
+"""
+
+import hashlib
+import io
+import json
+import threading
+import zipfile
+from collections import Counter
+
+import pytest
+
+from scripts.etendre_magasin import NOM_MANIFESTE, NOM_RAPPORT, executer_marche
+from scripts.marche_archives import (
+    charger_manifeste,
+    jours_du_mois,
+    mois_precedent,
+    mois_suivant,
+    plancher_heures,
+    premier_ms_utc,
+    trous_d_archives,
+)
+from tbot.core.types import Candle
+from tbot.data.archives import url_mensuelle
+from tbot.data.klines import KlineStore
+
+MIN_HEURES_SP1 = 8000.0
+MIN_JOURS_SP1 = 540
+INTERVALLE_MS = 60_000
+
+# Seuil minuscule reutilise par la plupart des tests : seule la densite SP1
+# (test dedie) a besoin des vraies constantes MIN_HEURES/MIN_JOURS, qui
+# imposeraient des dizaines de milliers de lignes par zip pour les autres
+# scenarios (arret, reprise, checksum, trous) ou seul le COMPTE de paires
+# mesurables importe, pas la valeur litterale du plancher.
+SEUIL_TEST = {"min_heures": 3.0, "min_jours": 30}  # 0.1 h/jour de plancher
+
+
+def _page_bucket(symboles: list[str]) -> str:
+    prefixes = "".join(
+        f"<CommonPrefixes><Prefix>data/spot/monthly/klines/{s}/</Prefix></CommonPrefixes>"
+        for s in symboles
+    )
+    return f"<ListBucketResult>{prefixes}</ListBucketResult>"
+
+
+def _ligne_candle(t_ms: int, volume: float) -> str:
+    return f"{t_ms},1,1,1,1,{volume},{t_ms + 59999},1,1,1,1,0"
+
+
+def _zip_mois(symbole: str, annee: int, mois: int, n_vivantes: int, n_mortes: int = 0) -> bytes:
+    debut = premier_ms_utc((annee, mois))
+    lignes = [_ligne_candle(debut + i * INTERVALLE_MS, 1.0) for i in range(n_vivantes)]
+    lignes += [
+        _ligne_candle(debut + (n_vivantes + i) * INTERVALLE_MS, 0.0) for i in range(n_mortes)
+    ]
+    nom_csv = f"{symbole}-1m-{annee:04d}-{mois:02d}.csv"
+    tampon = io.BytesIO()
+    with zipfile.ZipFile(tampon, "w") as zf:
+        zf.writestr(nom_csv, "\n".join(lignes))
+    return tampon.getvalue()
+
+
+class ReseauFactice:
+    """Sert des octets pre-enregistres par URL exacte ; None = 404.
+
+    Thread-safe (les appels comptes sont proteges par un verrou) : la marche
+    telecharge jusqu'a 5 symboles de front (concurrence bornee, motif SP1).
+    """
+
+    def __init__(self):
+        self.reponses: dict[str, bytes] = {}
+        self.appels: Counter = Counter()
+        self._verrou = threading.Lock()
+
+    def ajouter_mois(
+        self, symbole: str, annee: int, mois: int, n_vivantes: int,
+        n_mortes: int = 0, absent: bool = False, checksum_corrompu: bool = False,
+    ) -> None:
+        url_zip, url_checksum = url_mensuelle(symbole, annee, mois)
+        if absent:
+            return  # rien enregistre => telecharger() rendra None (404)
+        zip_octets = _zip_mois(symbole, annee, mois, n_vivantes, n_mortes)
+        nom_attendu = f"{symbole}-1m-{annee:04d}-{mois:02d}.zip"
+        hash_reel = hashlib.sha256(
+            b"pas le bon contenu" if checksum_corrompu else zip_octets
+        ).hexdigest()
+        self.reponses[url_zip] = zip_octets
+        self.reponses[url_checksum] = f"{hash_reel}  {nom_attendu}".encode()
+
+    def telecharger(self, url: str) -> bytes | None:
+        with self._verrou:
+            self.appels[url] += 1
+        return self.reponses.get(url)
+
+
+def _peupler_mois_uniforme(
+    reseau: ReseauFactice, symboles: list[str], annee: int, mois: int,
+    n_vivantes: int, absents: frozenset[str] = frozenset(),
+) -> None:
+    for symbole in symboles:
+        reseau.ajouter_mois(symbole, annee, mois, n_vivantes, absent=symbole in absents)
+
+
+def _lister(bucket_symboles: list[str], compteur: list[int] | None = None):
+    def _fake():
+        if compteur is not None:
+            compteur[0] += 1
+        return [_page_bucket(bucket_symboles)]
+
+    return _fake
+
+
+# --- Test 1 : arret au premier mois sous 60, borne consignee ---------------
+
+
+def test_la_marche_s_arrete_au_premier_mois_sous_60_et_consigne_la_borne(tmp_path):
+    # 61 symboles eligibles (BTC/ETH ancres + 59 autres), tous mesurables en
+    # 2024-08 et 2024-07 ; en 2024-06 seuls 59 le restent (2 absents du mois).
+    autres = [f"AAA{i:02d}USDT" for i in range(59)]
+    symboles = ["BTCUSDT", "ETHUSDT", *autres]
+    assert len(symboles) == 61
+    reseau = ReseauFactice()
+    _peupler_mois_uniforme(reseau, symboles, 2024, 8, n_vivantes=200)
+    _peupler_mois_uniforme(reseau, symboles, 2024, 7, n_vivantes=200)
+    absents_juin = frozenset(autres[:2])
+    _peupler_mois_uniforme(reseau, symboles, 2024, 6, n_vivantes=200, absents=absents_juin)
+
+    resultat = executer_marche(
+        racine=tmp_path / "klines", jusqua=(2024, 8),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        **SEUIL_TEST,
+    )
+
+    assert resultat.arret_mecanique is True
+    assert resultat.mois_arret == (2024, 6)
+    assert resultat.comptes["2024-08"] == 61
+    assert resultat.comptes["2024-07"] == 61
+    assert resultat.comptes["2024-06"] == 59
+    assert "59" in resultat.motif and "60" in resultat.motif
+    assert resultat.debut_ms == premier_ms_utc((2024, 7))
+
+    # Les deux mois passants sont bien dans le magasin, le mois d'arret aussi
+    # (il a fallu le telecharger pour compter ses mesurables).
+    store = KlineStore(tmp_path / "klines")
+    assert len(store.lire("BTC/USDT")) == 3 * 200  # aout + juillet + juin
+
+    rapport = (tmp_path / NOM_RAPPORT).read_text(encoding="utf-8")
+    assert "59 < 60" in rapport
+    assert "2024-06" in rapport
+
+
+# --- Test 2 : une ancre non mesurable arrete meme a 60 paires --------------
+
+
+def test_une_ancre_non_mesurable_arrete_meme_a_60_paires(tmp_path):
+    autres = [f"BBB{i:02d}USDT" for i in range(59)]
+    symboles = ["BTCUSDT", "ETHUSDT", *autres]
+    reseau = ReseauFactice()
+    reseau.ajouter_mois("BTCUSDT", 2024, 8, n_vivantes=5)  # sous la densite
+    reseau.ajouter_mois("ETHUSDT", 2024, 8, n_vivantes=200)
+    for symbole in autres:
+        reseau.ajouter_mois(symbole, 2024, 8, n_vivantes=200)
+
+    resultat = executer_marche(
+        racine=tmp_path / "klines", jusqua=(2024, 8),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        **SEUIL_TEST,
+    )
+
+    assert resultat.arret_mecanique is True
+    assert resultat.mois_arret == (2024, 8)
+    assert resultat.comptes["2024-08"] == 60  # tout sauf BTCUSDT
+    assert "ancre" in resultat.motif
+    assert "BTCUSDT" in resultat.motif
+
+
+# --- Test 3 : la densite reproduit SP1 au prorata --------------------------
+
+
+def test_la_densite_de_mesurabilite_est_celle_de_sp1_au_prorata(tmp_path):
+    # mois de 30 jours : plancher = 8000/540*30 = 444.44 h = 26 666.67 bougies
+    # vivantes. 26 600 -> NON mesurable ; 26 700 -> mesurable. Les bougies a
+    # volume nul ne comptent pas (200 injectees en plus ne changent rien).
+    symboles = ["BTCUSDT", "ETHUSDT", "AAAUSDT", "BBBUSDT"]
+    reseau = ReseauFactice()
+    reseau.ajouter_mois("BTCUSDT", 2024, 6, n_vivantes=26_700)
+    reseau.ajouter_mois("ETHUSDT", 2024, 6, n_vivantes=26_700)
+    reseau.ajouter_mois("BBBUSDT", 2024, 6, n_vivantes=26_700)
+    url_zip, _ = url_mensuelle("AAAUSDT", 2024, 6)
+    zip_avec_mortes = _zip_mois("AAAUSDT", 2024, 6, n_vivantes=26_600, n_mortes=200)
+    reseau.reponses[url_zip] = zip_avec_mortes
+    _, url_checksum = url_mensuelle("AAAUSDT", 2024, 6)
+    nom_attendu = "AAAUSDT-1m-2024-06.zip"
+    reseau.reponses[url_checksum] = (
+        f"{hashlib.sha256(zip_avec_mortes).hexdigest()}  {nom_attendu}".encode()
+    )
+
+    resultat = executer_marche(
+        racine=tmp_path / "klines", jusqua=(2024, 6),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        limite_mois=1, min_heures=MIN_HEURES_SP1, min_jours=MIN_JOURS_SP1,
+    )
+
+    # BTC, ETH, BBB mesurables ; AAA non mesurable malgre les 200 bougies mortes.
+    # (4 symboles seulement : le compte < 60 declenche legitimement l'arret
+    # mecanique ici, ce test porte sur la DENSITE, pas sur la regle des 60.)
+    assert resultat.comptes["2024-06"] == 3
+
+
+def test_plancher_heures_reproduit_la_formule_sp1_au_prorata():
+    plancher = plancher_heures((2024, 6), MIN_HEURES_SP1, MIN_JOURS_SP1)
+    assert plancher == pytest.approx(8000.0 / 540 * 30)
+
+
+# --- Test 4 : la reprise saute les mois du manifeste -----------------------
+
+
+def test_la_reprise_saute_les_mois_du_manifeste(tmp_path):
+    racine = tmp_path / "klines"
+    store = KlineStore(racine)
+    deja = [
+        Candle(
+            open_time_ms=premier_ms_utc((2024, 8)) + i * INTERVALLE_MS,
+            open=1.0, high=1.0, low=1.0, close=1.0, volume=1.0,
+        )
+        for i in range(50)
+    ]
+    store.ecrire("BTC/USDT", deja)
+    contenu_avant = (racine / "BTC_USDT.parquet").read_bytes()
+
+    manifeste_chemin = tmp_path / NOM_MANIFESTE
+    manifeste_chemin.write_text(json.dumps([
+        {"symbole": "BTCUSDT", "mois": "2024-08", "sha256": "x" * 64,
+         "bougies": 50, "bougies_vivantes": 50},
+    ]))
+
+    autres = [f"CCC{i:02d}USDT" for i in range(3)]
+    symboles = ["BTCUSDT", "ETHUSDT", *autres]
+    reseau = ReseauFactice()
+    _peupler_mois_uniforme(reseau, symboles, 2024, 8, n_vivantes=200)
+
+    executer_marche(
+        racine=racine, jusqua=(2024, 8),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        limite_mois=1, **SEUIL_TEST,
+    )
+
+    url_zip, url_checksum = url_mensuelle("BTCUSDT", 2024, 8)
+    assert reseau.appels[url_zip] == 0
+    assert reseau.appels[url_checksum] == 0
+    url_zip_eth, _ = url_mensuelle("ETHUSDT", 2024, 8)
+    assert reseau.appels[url_zip_eth] == 1
+
+    assert (racine / "BTC_USDT.parquet").read_bytes() == contenu_avant
+
+
+# --- Test 5 : un checksum faux leve et n'ecrit rien ------------------------
+
+
+def test_un_checksum_faux_leve_et_n_ecrit_rien(tmp_path):
+    racine = tmp_path / "klines"
+    reseau = ReseauFactice()
+    reseau.ajouter_mois("BTCUSDT", 2024, 8, n_vivantes=200, checksum_corrompu=True)
+
+    with pytest.raises(ValueError, match="checksum"):
+        executer_marche(
+            racine=racine, jusqua=(2024, 8),
+            telecharger=reseau.telecharger, lister_pages=_lister(["BTCUSDT"]),
+            limite_mois=1, **SEUIL_TEST,
+        )
+
+    assert not (racine / "BTC_USDT.parquet").exists()
+    manifeste_chemin = tmp_path / NOM_MANIFESTE
+    manifeste = charger_manifeste(manifeste_chemin)
+    assert ("BTCUSDT", "2024-08") not in manifeste
+
+
+# --- Test 6 : un trou d'archives est nomme au rapport ----------------------
+
+
+def test_un_trou_d_archives_est_nomme_au_rapport(tmp_path):
+    autres = [f"DDD{i:02d}USDT" for i in range(58)]
+    symboles = ["BTCUSDT", "ETHUSDT", "GAPUSDT", *autres]
+    assert len(symboles) == 61
+    reseau = ReseauFactice()
+    for annee, mois in ((2024, 8), (2024, 7), (2024, 6)):
+        _peupler_mois_uniforme(reseau, symboles, annee, mois, n_vivantes=200)
+    # GAPUSDT existe en 08 et 06 mais 404 en 07 : un trou, pas une extinction.
+    url_zip, _ = url_mensuelle("GAPUSDT", 2024, 7)
+    del reseau.reponses[url_zip]
+
+    resultat = executer_marche(
+        racine=tmp_path / "klines", jusqua=(2024, 8),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        limite_mois=3, **SEUIL_TEST,
+    )
+
+    assert ("GAPUSDT", "2024-07") in resultat.trous
+    rapport = (tmp_path / NOM_RAPPORT).read_text(encoding="utf-8")
+    assert "Trous d'archives" in rapport
+    assert "GAPUSDT" in rapport
+    assert "2024-07" in rapport
+
+
+# --- Test 7 : le rapport ne contient aucun rendement -----------------------
+
+
+def test_le_rapport_ne_contient_aucun_rendement(tmp_path):
+    autres = [f"EEE{i:02d}USDT" for i in range(59)]
+    symboles = ["BTCUSDT", "ETHUSDT", *autres]
+    reseau = ReseauFactice()
+    _peupler_mois_uniforme(reseau, symboles, 2024, 8, n_vivantes=200)
+    _peupler_mois_uniforme(reseau, symboles, 2024, 7, n_vivantes=5)  # sous le seuil partout
+
+    executer_marche(
+        racine=tmp_path / "klines", jusqua=(2024, 8),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles),
+        **SEUIL_TEST,
+    )
+
+    rapport = (tmp_path / NOM_RAPPORT).read_text(encoding="utf-8").lower()
+    for mot in ("edge", "rendement", "pnl", "excedent"):
+        assert mot not in rapport
+
+
+# --- Tests additionnels (au-dela du brief, TDD strict) ---------------------
+
+
+def test_lister_pages_est_appele_une_seule_fois_quel_que_soit_le_nombre_de_mois(tmp_path):
+    symboles = ["BTCUSDT", "ETHUSDT"]
+    reseau = ReseauFactice()
+    for annee, mois in ((2024, 8), (2024, 7), (2024, 6)):
+        _peupler_mois_uniforme(reseau, symboles, annee, mois, n_vivantes=200)
+    compteur = [0]
+
+    executer_marche(
+        racine=tmp_path / "klines", jusqua=(2024, 8),
+        telecharger=reseau.telecharger, lister_pages=_lister(symboles, compteur),
+        limite_mois=3, **SEUIL_TEST,
+    )
+
+    assert compteur[0] == 1
+
+
+def test_jours_du_mois_reconnait_28_29_30_31():
+    assert jours_du_mois((2024, 2)) == 29  # bissextile
+    assert jours_du_mois((2023, 2)) == 28
+    assert jours_du_mois((2024, 4)) == 30
+    assert jours_du_mois((2024, 1)) == 31
+
+
+def test_mois_suivant_et_precedent_franchissent_l_annee():
+    assert mois_suivant((2024, 12)) == (2025, 1)
+    assert mois_precedent((2024, 1)) == (2023, 12)
+    assert mois_suivant((2024, 7)) == (2024, 8)
+
+
+def test_trous_d_archives_detecte_un_sandwich_et_ignore_les_bords():
+    presence = {
+        "SANDWICH": {"2024-06": True, "2024-07": False, "2024-08": True},
+        "BORD_DEBUT": {"2024-06": False, "2024-07": True, "2024-08": True},
+        "BORD_FIN": {"2024-06": True, "2024-07": True, "2024-08": False},
+    }
+    assert trous_d_archives(presence) == [("SANDWICH", "2024-07")]

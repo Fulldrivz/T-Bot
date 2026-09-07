@@ -744,6 +744,29 @@ def test_un_trade_hors_univers_refuse_le_verdict(tmp_path):
                               {0: None}, graine=0)
 
 
+def test_un_trade_hors_univers_refuse_le_verdict_par_la_voie_fold_majeure(tmp_path):
+    """Meme montage que `test_un_trade_hors_univers_refuse_le_verdict`, mais A
+    TRAVERS LA VOIE QUE `lancer()` APPELLE REELLEMENT : `excedents_toutes_variantes`.
+
+    L'ancien test n'exerce que `excedents_de_variante` (la reference, gardee
+    intacte) : rien dans la suite ne prouvait que la garde `hors_univers` vit
+    aussi dans la NOUVELLE voie fold-majeure. Mesure par mutation (rapport de
+    ronde) : retirer le bloc `hors_univers` de `excedents_toutes_variantes` ne
+    faisait tomber AUCUN test de la suite avant l'ajout de celui-ci.
+    """
+    magasin = marche_avec_une_paire_trouee(tmp_path)
+    variante = campagne_mod.Variante("v", 12 * 3600_000, BARRIERES, 5.0)
+    campagne_mod.executer(
+        magasin, [FOLD_TROUE], [variante], strategie_fabrique=StrategieRythmee,
+        racine_bases=tmp_path / "bases", k_max=3,
+        univers_par_fold={0: ["BTC/USDT", "AAA/USDT", "BBB/USDT"]},
+    )
+    marches = lancer_campagne.MarchesParesseux(magasin, [FOLD_TROUE])
+    with pytest.raises(ValueError, match="hors de l'univers"):
+        lancer_campagne.excedents_toutes_variantes(
+            marches, tmp_path / "bases", [FOLD_TROUE], [variante], {"v": {0: None}}, graine=0)
+
+
 # --------------------------------------------------------------------------
 # Les deux seuils economiques du S7.5, opposes par la porte.
 # --------------------------------------------------------------------------

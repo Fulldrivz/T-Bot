@@ -387,7 +387,8 @@ def excedents_toutes_variantes(
             if hors_univers:
                 raise ValueError(
                     f"{variante.nom!r} au fold {fold.index} a trade {hors_univers}, hors de "
-                    "l'univers commun (S4/S5.6) — un seul univers par fold, ou aucun verdict"
+                    "l'univers sur lequel les baselines sont calculees — un seul univers par "
+                    "fold, servi aux deux cotes de la barre (S4/S5.6), ou aucun verdict"
                 )
             for nom, d in excedents_du_fold(rejeu.courbe, prix, minutes, fold, variante,
                                             rejeu.n_trades, graine + fold.index, fee_bps).items():

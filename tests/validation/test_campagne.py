@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from tbot.core.costs import FEE_BPS_DEFAUT
-from tbot.core.ledger import Ledger
+from tbot.core.ledger import Ledger, pnl_net
 from tbot.core.types import Candle
 from tbot.data.colonnes import PaireColonnes
 from tbot.data.klines import INTERVALLE_MS, KlineStore
@@ -15,6 +15,7 @@ from tbot.engine.barrieres import Barrieres
 from tbot.engine.replay import Intent
 from tbot.validation.campagne import (
     CAPITAL_BASE,
+    ResultatFold,
     Variante,
     effet_minimal_detectable,
     executer,
@@ -24,6 +25,7 @@ from tbot.validation.campagne import (
 from tbot.validation.folds import Fold
 from tbot.validation.journal_campagne import MOTIF_CENSURE, JournalSature
 from tbot.validation.marche_du_fold import TAILLE_UNIVERS_FOLD, paires_du_fold
+from tbot.validation.pas_de_campagne import MOTIF_FIN_DE_FOLD
 
 MINUTE_MS = 60_000
 TRAIN_MIN, EMBARGO_MIN, TEST_MIN = 600, 60, 600
@@ -449,6 +451,92 @@ def test_une_barriere_atteinte_sur_une_bougie_morte_ne_ferme_rien(tmp_path):
     morts = [t for t in _trades(tmp_path / "bases")
              if t["pair"] == "P00/USDT" and t["exit_ts_ms"] == 700 * MINUTE_MS]
     assert not morts, f"sortie remplie sur une bougie a volume nul : {morts}"
+
+
+def marche_delistee_en_plein_fold(
+    racine: Path, pair_vivante: str, pair_delistee: str, n_bougies: int, barre_morte: int
+) -> None:
+    """Deux paires : l'une cote tout le fold, l'autre meurt EN PLEIN TEST.
+
+    `pair_delistee` cote normalement jusqu'a `barre_morte` (a l'INTERIEUR de la
+    fenetre de test, jamais avant), puis tombe a volume nul jusqu'a la fin de
+    l'historique — le magasin de paires DELISTEES que SP10 introduit, jamais
+    exerce jusqu'ici par le moteur de campagne : ni « morte avant le test »
+    (deja couvert), ni « morte en cours de fold avec une position ouverte ».
+    Barrieres larges (50 %) : les deux paires suivent le meme processus que
+    `test_l_horizon_gele_de_la_variante_borne_le_time_stop`, ou elles ne
+    touchent jamais sur 600 minutes — la position doit survivre jusqu'a la mort.
+    """
+    store = KlineStore(Path(racine) / "klines")
+    store.ecrire(pair_vivante, bougies_de_marche(n_bougies, graine=1))
+    store.ecrire(pair_delistee, [
+        Candle(b.open_time_ms, b.open, b.high, b.low, b.close,
+               0.0 if i >= barre_morte else b.volume)
+        for i, b in enumerate(bougies_de_marche(n_bougies, graine=2))
+    ])
+
+
+def test_une_paire_delistee_en_plein_fold_cloture_au_dernier_prix_vivant(tmp_path):
+    """SP10 (T5) : epinglage — la premiere delistee vecue EN PLEIN FOLD.
+
+    Le magasin va gagner des paires delistees en cours d'histoire ; ce chemin
+    n'a jamais ete exerce jusqu'ici. `test_une_fenetre_de_test_entierement_morte`
+    couvre « morte avant le test » ; celui-ci couvre « morte a mi-fenetre, avec
+    une position ouverte » — le mecanisme de la position TUT du legacy, tenue
+    21,7 jours sans cotation et gonflant le rendement affiche a 99,2 %. Si le
+    moteur oublie B, `reconcile(marks={})` leve `MissingMark` (position encore
+    ouverte, aucun prix pour elle) : l'absence d'exception est deja une partie
+    de la preuve.
+    """
+    fold = folds_de_test(1)[0]
+    debut_bar, fin_bar = fold.test_debut_ms // MINUTE_MS, fold.test_fin_ms // MINUTE_MS
+    barre_morte = debut_bar + (fin_bar - debut_bar) // 2  # mi-fenetre de test
+    n_bougies = 2000
+    marche_delistee_en_plein_fold(tmp_path, "A/USDT", "B/USDT", n_bougies, barre_morte)
+    dernier_close_vivant = bougies_de_marche(n_bougies, graine=2)[barre_morte - 1].close
+    barre_morte_ts_ms = barre_morte * MINUTE_MS
+
+    variante = Variante("v_large", 50 * 3600_000, Barrieres(50.0, 50.0), 5.0)
+    resultats = executer(tmp_path / "klines", [fold], [variante],
+                          strategie_fabrique=fabrique_conforme(StrategieToujours),
+                          racine_bases=tmp_path / "bases", k_max=2)
+
+    # 1. executer() rend un ResultatFold sans lever.
+    resultat = resultats["v_large"][0]
+    assert isinstance(resultat, ResultatFold)
+
+    trades = {t["pair"]: t for t in _trades(tmp_path / "bases")}
+    assert set(trades) == {"A/USDT", "B/USDT"}
+    b = trades["B/USDT"]
+    assert b["exit_px"] is not None, "position sur B jamais fermee : TUT"
+
+    # 2. le ledger de B montre une sortie au DERNIER close vivant de B.
+    assert b["exit_reason"] == MOTIF_FIN_DE_FOLD
+    assert b["exit_px"] == pytest.approx(dernier_close_vivant)
+    assert b["exit_ts_ms"] == (barre_morte - 1) * MINUTE_MS
+
+    # 3. aucune bougie de B apres sa mort n'a produit de fill (journal).
+    conn = sqlite3.connect(tmp_path / "bases" / "journal.sqlite")
+    entrees_b = conn.execute(
+        "SELECT ts_ms FROM decisions WHERE pair = ? AND action = 'entry'", ("B/USDT",)
+    ).fetchall()
+    fills_tardifs = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE pair = ? AND action = 'entry' AND ts_ms >= ?",
+        ("B/USDT", barre_morte_ts_ms),
+    ).fetchone()[0]
+    conn.close()
+    assert len(entrees_b) == 1 and entrees_b[0][0] < barre_morte_ts_ms
+    assert fills_tardifs == 0, f"{fills_tardifs} fill(s) sur B apres sa mort"
+
+    # 4. le rendement du fold integre la perte/le gain de B (pas d'oubli TUT).
+    pnl_total = sum(
+        pnl_net(t["entry_px"], t["exit_px"], t["qty"], t["fee_bps"], t["spread_bps"])
+        for t in trades.values()
+    )
+    assert resultat.rendement == pytest.approx(pnl_total / CAPITAL_BASE)
+    pnl_b = pnl_net(b["entry_px"], b["exit_px"], b["qty"], b["fee_bps"], b["spread_bps"])
+    assert pnl_b != 0.0
+    assert resultat.rendement != pytest.approx((pnl_total - pnl_b) / CAPITAL_BASE)
 
 
 def marche_a_volumes_decroissants(racine: Path, volumes: dict[str, float], n: int) -> None:

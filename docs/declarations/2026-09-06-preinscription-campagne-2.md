@@ -56,4 +56,22 @@ _Ajout **additif** et **daté**, écrit AVANT toute mesure. Rien au-dessus n'est
 
 ## La borne obtenue (factuel, ajouté après la marche)
 
-_À compléter par le contrôleur à l'issue de T6 — ajout strictement factuel, l'historique git fait foi de l'antériorité de la règle._
+La marche à reculons a tourné le 2026-09-07 (5 h 31, `scripts/etendre_magasin.py`,
+commit `606ea6b`), depuis 2026-08 (dernier mois du magasin, dérivé des ancres) :
+
+- **Mois d'arrêt : 2020-06 — 47 < 60 paires mesurables.** Le mois précédent franchi,
+  2020-07, en comptait 64. Personne n'a choisi cette date : la règle s'est arrêtée seule.
+- **`debut_ms` de la campagne 2 = 1593561600000** (premier ms UTC de 2020-07, soit
+  2020-07-01T00:00:00Z) — la formule de la règle, appliquée.
+- Couverture : 75 mois (2020-06 → 2026-08), 24 971 couples (symbole, mois), 669 symboles
+  au magasin (délistées comprises), 3 checksums rejoués sur échantillon : conformes.
+- Divergences archive/magasin : 109 bougies sur 78 couples, TOUTES en 2026-08 (1 à 3 par
+  paire) — les dernières bougies du téléchargement API initial (arrêté le 31/08 à 16:18),
+  encore en cours au moment de leur récupération ; vérifié contre l'API : les valeurs
+  finalisées d'aujourd'hui sont identiques à l'archive. L'archive porte la version finale.
+- Trous d'archives : 82, sur 3 symboles (CVCUSDT 2023-01→04, FTTUSDT 2022-12→2023-08,
+  USDSUSDT 2020-07→2026-03). Vérifié contre l'API : ce sont des absences RÉELLES de marché
+  (relistings le 2023-05-12, le 2023-09-22, et un autre jeton sous le symbole USDS le
+  2026-04-09). Rien n'est comblé ; le moteur traite une bougie absente comme absente.
+- Grilles v1 et v2, registre (3 lignes) : intacts au hash près. Aucune mesure de
+  performance n'a été calculée sur les données nouvelles. Aucun tir n'est engagé.

@@ -1,9 +1,9 @@
 # CONTEXT.md — état du projet T-Bot
 
 > Document de reprise. Donné à une session fraîche, il doit suffire à reprendre le travail
-> exactement où il en est. Dernière mise à jour : 2026-09-06, master à `f9c2da6` (SP9 mergé,
-> campagne 1 rendue : 0/6). Complément : le journal intégral des décisions est dans
-> `docs/decisions/`.
+> exactement où il en est. Dernière mise à jour : 2026-09-07, master à `195f5a0` (SP10 mergé :
+> magasin étendu à 2020-06, borne mécanique consignée). Complément : le journal intégral des
+> décisions est dans `docs/decisions/`.
 
 ## 1. Le projet en trois phrases
 
@@ -181,7 +181,7 @@ verdict. Rapport : `data/campagne_bb85fe3790ef720d_c02.md` ; journal :
 grille v2 ; (2) nouvelle classe d'hypothèses sur la réserve scellée — exige un re-gel,
 un cran, après quoi budget épuisé ; (3) arrêt sans argent réel — l'issue par défaut.
 
-### La décision du propriétaire (2026-09-06) : continuation 1 — attendre, même grille
+### La décision du propriétaire (2026-09-06) : continuation 1 — attendre, même grille (REMPLACÉE le 2026-09-06 au soir par SP10, voir §4octies)
 
 **Choix consigné : plus de données, MÊME grille v2, même signal déclaré (`creux_40`).**
 Ce que cela implique, écrit avant d'attendre :
@@ -202,6 +202,40 @@ Ce que cela implique, écrit avant d'attendre :
   mois nouveaux montrent un excédent nettement plus fort que les +0,35-0,42 non testés
   de la campagne 1. Attendre plus longtemps (6-12 mois) achète plus de puissance pour
   ce dernier tir — le moment du tir reste une décision du propriétaire, séparée.
+
+## 4octies. SP10 — l'extension arrière data-only (mergé le 2026-09-07, 807 tests)
+
+Le propriétaire a remplacé l'attente aveugle par la seule accélération défendable : étendre
+le magasin vers le PASSÉ avec des données jamais touchées — **univers point-dans-le-temps**
+depuis les archives publiques Binance (délistées comprises : le biais du survivant d'un
+magasin de 2026 aurait favorisé un signal d'achat de creux). Protocole : **pré-inscription
+commitée AVANT le premier octet** (`docs/declarations/2026-09-06-preinscription-campagne-2.md`,
+erratum daté du 2026-09-07 « remplissage uniforme », section factuelle), borne arrière
+MÉCANIQUE (la marche à reculons s'arrête seule au premier mois < 60 paires mesurables ou
+ancre manquante ; `debut_ms` = premier ms UTC du mois suivant), zéro mesure/passe/visualisation
+sur les données nouvelles avant le tir, tir unique. Code : `tbot/data/archives.py`,
+`scripts/etendre_magasin.py` + `marche_archives.py` + `rapport_marche.py` (réseau injecté,
+manifeste atomique = seule idempotence, retry borné du client SP1, divergences comptées) ;
+marchés en flux dans le lanceur (bit-identique prouvé, ~80 folds en mémoire bornée) ; test
+« délistée en plein fold » (moteur intouché).
+
+**Résultat de la marche (5 h 31)** : magasin 2020-06 → 2026-08, **669 paires, 12 Go**,
+24 971 couples, checksums conformes. **Borne : 2020-06 (47 < 60) → `debut_ms` de la
+campagne 2 = 1593561600000 (2020-07-01T00:00:00Z)** — ~6,2 ans de fenêtre (≈ 66 folds).
+Faits : archive == magasin API bougie par bougie ; 109 divergences (2026-08 : bougies en cours
+à la récupération SP1, expliquées) ; 82 trous = absences réelles de marché (CVC, FTT, USDS) ;
+le magasin étendu ne change rien sur la fenêtre déclarée (poste fold14 = 17 trades
+reproduits). Le réel a trouvé six défauts hors de portée des tests hermétiques (URL S3,
+noms non-ASCII, coupure réseau, îlots, microsecondes, borne dans le futur) — tous corrigés
+et relus. Journal : `docs/decisions/2026-09-07-journal-sdd-sp10.md` (rulings C11-C21).
+
+**AUCUN TIR ENGAGÉ.** La campagne 2 est le dernier cran lisible (α = 0,003125, ~8-10 h) :
+`python scripts/lancer_campagne.py --grille data/grille_gelee_v2.json --signal creux_40
+--fee-bps 7.5 --debut-ms 1593561600000 --fin-ms <plus récent disponible au moment du tir>`
+— décision du propriétaire. Avant tout tir : `telecharger_univers.py` pour les mois
+nouveaux ; rien d'autre ne touche aux données. Observation : USDSUSDT 2026-04+ est un
+stablecoin hors liste `STABLES` (antérieure) — pas de retouche post-hoc du filtre.
+Dette : `excedents_campagne.py` 399/400 ; `excedents_de_variante` morte en production.
 
 ## 5bis. La décision du propriétaire (2026-09-03) et la suite
 

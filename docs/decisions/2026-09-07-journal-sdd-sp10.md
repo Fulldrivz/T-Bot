@@ -107,3 +107,15 @@ extrait (marche_archives 391 → 340). Relecture scopée : ADDRESSED ×4 + 5 min
 C17/C18/C20 mordantes, 803 hermétiques ×2. La revue finale avait confirmé la chaîne
 pré-inscription → règle → code → erratum mot pour mot, l'étanchéité, `tbot/validation`
 vide au diff, l'ordre des commits (pré-inscription 23:08 avant tout code d'acquisition 23:41).
+
+## Addendum du 2026-09-09 — la campagne 2 rendue : 0/6
+
+Tir décidé par le propriétaire le 2026-09-08. Tentative 1 : panne au fold 40 (56 parquets
+évincés par iCloud — `TimeoutError` dans pyarrow ; correctif d'environnement `data` →
+`data.nosync` + lien, choix du propriétaire, `.gitignore` étendu `6a68818`). Tentative 2 :
+~11 h, 65 folds, univers commun de 57 à 60 paires (les délistées écartées fold par fold :
+LUNA/UST aux folds 19-20, FTT au 26, MIR au 28…). **Verdict 0/6, registre 4 lignes**
+(campagne 3 au sens du registre, α consommé 0,003125, sha `6a68818`, données `a770c766`).
+Excédents cumulés vs BTC de −2,15 à −2,54 ; 23 folds sur 65 sans trade ; rendement agrégé
+sur notionnel −0,13 % à +0,63 %. α suivant : 0,0015625 — sous le plancher lisible. Résultat
+final du protocole. Conduite : arrêt sans argent réel.

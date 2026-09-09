@@ -1,8 +1,8 @@
 # CONTEXT.md — état du projet T-Bot
 
 > Document de reprise. Donné à une session fraîche, il doit suffire à reprendre le travail
-> exactement où il en est. Dernière mise à jour : 2026-09-07, master à `195f5a0` (SP10 mergé :
-> magasin étendu à 2020-06, borne mécanique consignée). Complément : le journal intégral des
+> exactement où il en est. Dernière mise à jour : 2026-09-09 — **campagne 2 rendue : 0/6,
+> résultat final, budget α épuisé** (SP10 mergé, magasin 2020-06 → 2026-08). Complément : le journal intégral des
 > décisions est dans `docs/decisions/`.
 
 ## 1. Le projet en trois phrases
@@ -236,6 +236,29 @@ et relus. Journal : `docs/decisions/2026-09-07-journal-sdd-sp10.md` (rulings C11
 nouveaux ; rien d'autre ne touche aux données. Observation : USDSUSDT 2026-04+ est un
 stablecoin hors liste `STABLES` (antérieure) — pas de retouche post-hoc du filtre.
 Dette : `excedents_campagne.py` 399/400 ; `excedents_de_variante` morte en production.
+
+## 4nonies. LA CAMPAGNE 2 (2026-09-09) : 0/6 — LE DERNIER VERDICT LISIBLE
+
+Tirée sur décision du propriétaire le 2026-09-08 (« goooo »), sur la fenêtre pré-inscrite
+2020-07-01 → 2026-09-01 (65 folds, univers point-dans-le-temps de 669 paires, `creux_40`,
+grille v2, fee 7,5, α = 0,003125). Première tentative morte au fold 40 (parquets évincés par
+iCloud — corrigé : `data` → `data.nosync`, choix du propriétaire), seconde tentative au bout
+en ~11 h. Rapport : `data/campagne_bb85fe3790ef720d_c03.md`. **Registre à 4 lignes.**
+
+**VERDICT : 0/6 — RÉSULTAT FINAL.** Aucune variante ne passe Romano-Wolf ni Bonferroni ; les
+6 sous-puissantes (EMD 0,55-4,11 > 0,5 à cet α) ; échecs : borne basse partout, edge moyen
+net (4/6), excédents vs buy-and-hold, BTC et cash partout. **Les excédents cumulés face à
+BTC sont NÉGATIFS (−2,15 à −2,54)** : sur 6,2 ans, acheter les creux d'indice a fait moins
+bien que tenir BTC. Le signal est resté muet sur **23 folds sur 65**. Rendement agrégé sur
+notionnel déployé : −0,13 % à +0,63 % selon la variante (tp25 > 0, tp8 < 0).
+
+**Le budget α est épuisé** : la ligne suivante n'offrirait que 0,0015625 — sous le plancher
+lisible. Aucun verdict supplémentaire ne peut être rendu sur ces données par ce protocole.
+**Bilan du projet, honnête : quatre passes et deux campagnes n'ont trouvé aucun edge prouvable
+à 0,20-0,27 % l'aller-retour, long-only spot, sur les règles simples testées. L'instrument,
+lui, est complet, éprouvé, et n'a jamais menti — c'était la promesse de départ.** Conduite
+doctrinale : arrêt sans argent réel (l'issue par défaut). Toute nouvelle classe d'hypothèses
+exigerait un nouveau registre — c'est-à-dire un nouveau projet, pas une ligne de plus.
 
 ## 5bis. La décision du propriétaire (2026-09-03) et la suite
 

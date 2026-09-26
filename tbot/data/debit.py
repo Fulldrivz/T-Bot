@@ -39,6 +39,10 @@ BUDGET_ASSUME_PAR_MINUTE = int(BUDGET_TOTAL_BINANCE * FRACTION_ASSUMEE)
 POIDS_KLINES = 2
 """/api/v3/klines avec limit=1000."""
 
+POIDS_BOOK_TICKER = 4
+"""/api/v3/ticker/bookTicker avec une liste de symboles (SP12 : meilleur bid/ask
+des paires utiles au poste, sans horodatage de marche)."""
+
 POIDS_EXCHANGE_INFO = 20
 """/api/v3/exchangeInfo sans filtre. Le cout est porte par l'appelant, jamais
 suppose uniforme : deux endpoints n'ont pas le meme tarif."""

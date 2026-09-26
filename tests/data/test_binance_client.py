@@ -13,7 +13,12 @@ from tbot.data.binance_client import (
     ParseRejected,
     RateLimited,
 )
-from tbot.data.debit import LIMITEUR_PARTAGE, POIDS_EXCHANGE_INFO, POIDS_KLINES
+from tbot.data.debit import (
+    LIMITEUR_PARTAGE,
+    POIDS_BOOK_TICKER,
+    POIDS_EXCHANGE_INFO,
+    POIDS_KLINES,
+)
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "klines_btcusdt_1m.json"
 
@@ -411,3 +416,53 @@ def test_une_erreur_http_serveur_n_est_pas_reprise(monkeypatch):
         client.get_klines("BTCUSDT", "1m", 0)
     assert len(tentatives) == 1
     assert client.reprises == {}
+
+
+def test_get_book_tickers_rend_les_cinq_champs_et_refuse_un_symbole_manquant(monkeypatch):
+    """SP12 : le meilleur bid/ask REST n'a pas d'horodatage de marche ; l'appelant capture
+    ses propres instants. Un symbole demande absent de la reponse est un rejet, pas un vide."""
+    client = BinanceClient()
+    reponse = [{"symbol": "BTCUSDT", "bidPrice": "1", "bidQty": "2", "askPrice": "1.1",
+                "askQty": "3"}]
+    appels = []
+
+    def faux_get(chemin, params, poids):
+        appels.append((chemin, params, poids))
+        return reponse
+
+    monkeypatch.setattr(client, "_get", faux_get)
+    assert client.get_book_tickers(["BTCUSDT"])[0]["askQty"] == "3"
+    assert appels[0][0] == "/api/v3/ticker/bookTicker" and appels[0][2] == POIDS_BOOK_TICKER
+    assert appels[0][1] == {"symbols": '["BTCUSDT"]'}
+    with pytest.raises(ParseRejected):
+        client.get_book_tickers(["BTCUSDT", "ETHUSDT"])
+    assert client.rejets.get("book_ticker_symbole_absent") == 1
+    with pytest.raises(ValueError):
+        client.get_book_tickers([])
+
+
+def test_get_book_tickers_refuse_un_champ_manquant(monkeypatch):
+    client = BinanceClient()
+    monkeypatch.setattr(client, "_get", lambda chemin, params, poids: [{"symbol": "BTCUSDT"}])
+    with pytest.raises(ParseRejected):
+        client.get_book_tickers(["BTCUSDT"])
+    assert client.rejets.get("book_ticker_champ_absent") == 1
+
+
+def test_get_exchange_info_d_un_symbole_rend_le_dict_et_refuse_le_reste(monkeypatch):
+    client = BinanceClient()
+    appels = []
+
+    def faux_get(chemin, params, poids):
+        appels.append((chemin, params, poids))
+        return {"symbols": [{"symbol": "BTCUSDT", "filters": []}]}
+
+    monkeypatch.setattr(client, "_get", faux_get)
+    assert client.get_exchange_info("BTCUSDT")["symbols"][0]["symbol"] == "BTCUSDT"
+    # doc Binance : poids 20, sans reduction par symbole (CX-007)
+    assert appels[0] == ("/api/v3/exchangeInfo", {"symbol": "BTCUSDT"}, 20)
+    monkeypatch.setattr(client, "_get", lambda chemin, params, poids: [])
+    with pytest.raises(ParseRejected):
+        client.get_exchange_info("BTCUSDT")
+    with pytest.raises(ValueError):
+        client.get_exchange_info("")

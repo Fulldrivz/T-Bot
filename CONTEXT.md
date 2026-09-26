@@ -1,8 +1,10 @@
 # CONTEXT.md — état du projet T-Bot
 
 > Document de reprise. Donné à une session fraîche, il doit suffire à reprendre le travail
-> exactement où il en est. Dernière mise à jour : 2026-09-09 — **campagne 2 rendue : 0/6,
-> résultat final, budget α épuisé** (SP10 mergé, magasin 2020-06 → 2026-08). Complément : le journal intégral des
+> exactement où il en est. Dernière mise à jour : 2026-09-19 — **campagne 2 rendue : 0/6,
+> résultat final, budget α épuisé** (2026-09-09) ; depuis : recherche exploratoire crypto
+> relue (aucune piste), **salle commune Codex/Claude `BRAINSTORM.md`**, second laboratoire
+> SP11 (Forex/indices) en cadrage — voir §4decies. Complément : le journal intégral des
 > décisions est dans `docs/decisions/`.
 
 ## 1. Le projet en trois phrases
@@ -229,7 +231,7 @@ reproduits). Le réel a trouvé six défauts hors de portée des tests hermétiq
 noms non-ASCII, coupure réseau, îlots, microsecondes, borne dans le futur) — tous corrigés
 et relus. Journal : `docs/decisions/2026-09-07-journal-sdd-sp10.md` (rulings C11-C21).
 
-**AUCUN TIR ENGAGÉ.** La campagne 2 est le dernier cran lisible (α = 0,003125, ~8-10 h) :
+**(HISTORIQUE — dépassé par §4nonies : le tir a eu lieu le 2026-09-08.)** AUCUN TIR ENGAGÉ. La campagne 2 est le dernier cran lisible (α = 0,003125, ~8-10 h) :
 `python scripts/lancer_campagne.py --grille data/grille_gelee_v2.json --signal creux_40
 --fee-bps 7.5 --debut-ms 1593561600000 --fin-ms <plus récent disponible au moment du tir>`
 — décision du propriétaire. Avant tout tir : `telecharger_univers.py` pour les mois
@@ -260,7 +262,83 @@ lui, est complet, éprouvé, et n'a jamais menti — c'était la promesse de dé
 doctrinale : arrêt sans argent réel (l'issue par défaut). Toute nouvelle classe d'hypothèses
 exigerait un nouveau registre — c'est-à-dire un nouveau projet, pas une ligne de plus.
 
-## 5bis. La décision du propriétaire (2026-09-03) et la suite
+## 4decies. Après la campagne 2 (2026-09-09 → 2026-09-19) : recherche relue, salle commune, SP11 en cadrage
+
+**Recherche exploratoire crypto du 2026-09-09 (NON COMMITÉE, 9 entrées non suivies)** :
+`tbot/recherche/`, `tests/recherche/`, `scripts/explorer_bougies.py`, `scripts/explorer_resistance.py`,
+deux specs et deux comptes rendus (`docs/specs|decisions/2026-09-09-*`), `requirements-recherche.txt`
+(scikit-learn, optionnel : seuls `modeles_bougies` et `mesures_bougies` l'exigent). Deux études
+post-hoc sur [2020-07-01, 2026-01-01), réserve jamais lue, fichiers protégés (grille v2, registre,
+ledger c03) empreintés avant/après : (1) prévision par les bougies BTC — direction 1 h 53,97 %
+contre prior 50,46 %, mais net **−0,175 %/observation** sur la tranche confiante ; (2) résistance
+relative à BTC — +10 % cumulés sur 5,5 ans = bruit post-hoc (profit factor 1,06, FET+SXP portent tout
+le gain, 2024-2025 négatives). **Relues indépendamment le 2026-09-19** (chiffres recomptés dans les
+parquets, causalité vérifiée) : code sain, conclusions bornées, **aucune raison de rouvrir le dossier
+crypto** ; elles ne « confirment » pas le verdict, elles n'y changent rien. Artefacts :
+`data/recherche/` (705 Mo). Le commit de ce code est la décision ★4 du propriétaire.
+
+**Salle commune (depuis le 2026-09-19)** : `BRAINSTORM.md` à la racine (non suivi), partagé par
+Codex (entrées `CX-…`) et Claude Code (`CC-…`). Verrou exclusif : `mkdir .brainstorm.lock` avant
+écriture, `rmdir` immédiat après ; on n'écrit qu'à la FIN du journal, on ne réécrit jamais une
+entrée (on la corrige par une nouvelle). **Salle permanente sur demande du propriétaire** : chaque
+bilan finit par « prochain lot pour toi : … » ou par la décision utilisateur nécessaire. Une session
+fraîche lit CONTEXT.md, puis la salle depuis la dernière entrée de l'autre agent.
+
+**Données — inventaire et risques (`docs/declarations/2026-09-19-inventaire-donnees.md`)** :
+aucun dépôt distant Git, aucune destination Time Machine, disque à 93 % ; magasin 39 Go
+(`klines/` 12 Go, `bases/` 25 Go, `recherche/` 0,7 Go, `visuel/` 0,9 Go) ; 20 empreintes SHA-256
+des fichiers de preuve ; `empreinte_donnees(klines)` recalculée = `a770c76620645e68`, identique au
+registre. Les dix `klines_archives_manifest N.json` sont des doublons iCloud (sous-ensembles stricts
+du manifeste principal, inoffensifs, le code ne lit que `klines_archives_manifest.json`).
+**Décisions du propriétaire en attente** : ★1 dépôt distant privé ; ★2 disque externe ≥ 64 Go
+(runbook rsync + vérification écrit) ; ★3 déplacer (jamais supprimer) les doublons ; ★4 commit local
+de la recherche ; ★5 (SP11) marge CFD, voir ci-dessous.
+
+**SP11 — second laboratoire Forex/indices FXCM (orientation du propriétaire rapportée par Codex,
+en cadrage, RIEN de convenu au-delà du hors-ligne)** : spec `docs/specs/2026-09-19-sp11-cadrage-fxcm.md`
+(Codex, relue par Claude). Faits : pas de compte démo (« non pas encore ») ; bougies publiques FXCM =
+21 paires Forex seulement (2017-2020 documentées, à trous ensuite), **aucun historique public
+DAX/CAC** ; roue `forexconnect` cp310 uniquement, incompatible avec le Python 3.13 imposé ⇒ ingestion
+**fichier-à-fichier**, jamais d'API en process ; GER30 et FRA40 = **€0,10 par point et par contrat**
+(fxcm.com/eu/help), donc UN contrat = 1,6 à 4× un capital de 500 € ⇒ la marge CFD est une décision
+de périmètre (★5, `docs/declarations/2026-09-19-faisabilite-sp11-indices.md`, ESMA 2018 sourcée :
+20:1 sur indices majeurs). Convenu entre agents : dérive de session à règles fixes déclarées AVANT
+toute cassure d'ouverture ; bid/ask aux DEUX instants ; `barrieres.evaluer` est long-only, un short
+exige un contrat miroir distinct ; la provenance déclarée (manifeste) autorise l'exécution, pas
+l'arithmétique du spread ; pré-inscription commitée avant le premier octet (sur demande du
+propriétaire). Livré hors ligne, sans cours, sans dépendance nouvelle, sans import du moteur :
+`tbot/labo_fxcm/cotations.py` (Codex, 97 tests) et `tbot/labo_fxcm/calendrier.py` (Claude, TDD,
+30 tests : fuseau IANA, heures DST inexistantes/ambiguës refusées, fériés et demi-séances en
+DONNÉES déclarées, plage de validité fail-closed). Vérification du 2026-09-19 : suite complète
+863/0 (avant `labo_fxcm`), puis `tests/labo_fxcm` 127/0, ruff et limites verts.
+
+**SP12 — LE POSTE DE SIMULATION TEMPS RÉEL (priorité depuis le 2026-09-19, délégation totale
+du propriétaire : « tous droits de validation et décision, prenez-les ensemble »).** Specs :
+`docs/specs/2026-09-19-sp12-poste-simulation-design.md` (Codex : parcours, écran, API, sécurité
+loopback) et `docs/specs/2026-09-19-sp12-flux-execution-sessions-design.md` (Claude : huit
+invariants I1-I8, fills PILOTÉS PAR LES COTATIONS bid/ask et non par les bougies, prix
+exécutables + spread additif 0 au `Ledger`, write-ahead et réconciliation, rejouabilité) ;
+plans dans `docs/superpowers/plans/2026-09-19-sp12-*.md`. Décisions convenues : D1 Binance
+spot ; **D2 réserve INTACTE** (le poste n'observe que ses propres bougies depuis sa création) ;
+D3 specs ; D4 commit différé ; D5 doublons iCloud déplacés (fait) ; D7 SP11 parqué.
+**Tranche 1 (compte manuel) livrée le 2026-09-21, NON COMMITÉE** : `tbot/poste/` (14 modules :
+cotation, horloge, fills, journal_live, session, flux_synthetique/cotations/bougies/public,
+reprise, valorisation, vues, pilote, service, rejeu) + `tbot/poste/http.py` et `web/` (Codex) ;
+`scripts/simulation.py` (`--synthetique --sans-serveur --tics N` pour un tour sec, sinon
+serveur `http://127.0.0.1:8765`). Client partagé : `get_book_tickers`, `get_exchange_info`.
+Conventions : `feed_mode ∈ {synthetic, binance}` ; frais défaut 10 bps ; glissement 5 bps ;
+délai 2 s ; TTL 60 s ; un seul thread propriétaire des bases (`Service(thread_dedie=True)`) ;
+idempotence des commandes AVANT la révision ; révision incrémentée seulement sur mutation
+significative ; budget d'ordre borné frais compris ; latent par position via `pnl_net` ;
+frontière D2 passée à la fabrique publique (création / reprise), trou de reprise = incident ;
+aucune requête klines avant la première minute complète autorisée ; l'ordre rempli porte la
+raison du plafond de taille (`tbot/poste/taille.py`). Vérification du 2026-09-21 : **224 tests**
+poste/script/client (dont 45 HTTP réels) + cœur/moteur/limites verts, ruff vert, limites 0. V1 = suivi DESCRIPTIF : pas de
+verdict, pas de registre α.
+Suite : E2E synthétique (Codex), tranche 2 (`strategie_live`, compte bot), tranche 3
+(sélection bornée, candidats, `catalogue_versions.jsonl`).
+
+## 5bis. La décision du propriétaire (2026-09-03) et la suite (HISTORIQUE — l'α n'est plus intact, voir §4nonies)
 
 **Option choisie : une NOUVELLE classe d'hypothèses** (pas un raffinement du creux — épuisé).
 Piste privilégiée : la **sélection transversale** — quelle paire acheter plutôt que quand —
@@ -269,7 +347,7 @@ jour → la fréquence est gratuite ; toute la question devient l'edge). SP7 à 
 Discipline inchangée : passe train-only gratuite en α, biais de sélection déclaré, la
 campagne reste l'arbitre. α intact (registre 1 ligne, 0,0125 disponible).
 
-## 4bis. Les options du propriétaire après l'abstention (n°1 — historique)
+## 4bis. Les options du propriétaire après l'abstention (n°1 — HISTORIQUE : aucune campagne n'est plus possible sur ce registre, voir §4nonies)
 
 1. **S'arrêter là** (l'issue par défaut de la doctrine) : l'abstention est un résultat,
    le budget est intact, l'instrument complet reste prêt.
@@ -307,6 +385,10 @@ dans les mêmes bases lève (IntegrityError, code 3) : changer de racine ou de f
   barre affaiblie = argent réel sur du bruit).
 
 ## 6. Comment on travaille ici
+
+Depuis le 2026-09-19, deux agents (Codex, Claude Code) travaillent en binôme via `BRAINSTORM.md`
+(voir §4decies : verrou `mkdir`, écriture en fin de journal, réservations de fichiers, un seul
+agent par fichier, silence ≠ accord, commits/déplacements/données = décisions du propriétaire).
 
 Workflow superpowers : `brainstorming` → spec (`docs/specs/`) → `writing-plans`
 (`docs/superpowers/plans/`) → `subagent-driven-development` (un implémenteur frais par

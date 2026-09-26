@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>T-Bot | Simulation</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/vendor/icons.js" defer></script>
+  <script src="/vendor/charts.js" defer></script>
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+<aside class="sidebar">
+  <a class="brand" href="/" aria-label="T-Bot, accueil"><span class="brand-symbol"><i data-lucide="activity"></i></span>T-Bot<span class="brand-dot"></span></a>
+  <div class="workspace-label">LABORATOIRE / SP12</div>
+  <div class="nav-current"><i data-lucide="chart-candlestick"></i>Simulation<span class="paper-tag">PAPER</span></div>
+  <div class="sidebar-section"><span>Sessions</span><button id="new-small" class="icon-button inverse" title="Nouvelle session" aria-label="Nouvelle session"><i data-lucide="plus"></i></button></div>
+  <div id="session-list" class="session-list"><p class="muted">Aucune session</p></div>
+  <button id="new-session" class="sidebar-create"><i data-lucide="plus"></i>Nouvelle session</button>
+  <div class="sidebar-bottom"><span class="status-dot"></span><span id="connection-label">Connexion locale</span><small>Aucun argent r&eacute;el</small></div>
+</aside>
+<main>
+  <div id="preview-banner" class="preview-banner" hidden>VALIDATION INTERFACE &middot; Donn&eacute;es fictives &middot; Moteur de trading non raccord&eacute;</div>
+  <header class="topbar"><div class="breadcrumb">Espace de travail <span>/</span> Simulation</div><div class="topbar-end"><button id="compare-sessions" class="icon-button" title="Comparer les sessions" aria-label="Comparer les sessions"><i data-lucide="columns-3"></i></button><span class="badge neutral">COMPTES VIRTUELS</span><span id="clock" class="mono">UTC</span></div></header>
+  <section class="title-row">
+    <div><div class="eyebrow">POSTE DE TRADING</div><h1 id="session-title">Simulation</h1><div class="title-meta"><span id="session-mode">Aucune session s&eacute;lectionn&eacute;e</span><span id="lifecycle" class="badge neutral">En attente</span></div></div>
+    <div class="session-actions"><button id="new-mobile" class="icon-button" title="Nouvelle session" aria-label="Nouvelle session"><i data-lucide="plus"></i></button><button id="duplicate" class="icon-button" title="Dupliquer les r&eacute;glages" aria-label="Dupliquer les r&eacute;glages" disabled><i data-lucide="copy"></i></button><button id="focus-order" class="icon-button mobile-order" title="Saisir un ordre" aria-label="Saisir un ordre" disabled><i data-lucide="notebook-pen"></i></button><button id="run" class="button primary" disabled><i data-lucide="play"></i><span>D&eacute;marrer</span></button><button id="stop" class="icon-button danger" title="Cl&ocirc;turer et terminer" aria-label="Cl&ocirc;turer et terminer" disabled><i data-lucide="square"></i></button></div>
+  </section>
+  <div id="notice" class="notice" role="status" hidden><i data-lucide="info"></i><span id="notice-text"></span><button id="retry" class="button small" hidden>R&eacute;essayer</button><button id="dismiss" class="icon-button" title="Fermer le message" aria-label="Fermer le message"><i data-lucide="x"></i></button></div>
+  <section class="metrics" aria-label="Compte virtuel">
+    <div><span class="metric-label">Capital initial <span class="unit">USDT</span></span><strong id="initial">-</strong></div>
+    <div><span class="metric-label">Disponible <i data-lucide="wallet"></i></span><strong id="cash">-</strong></div>
+    <div><span class="metric-label">Valeur du compte <span id="valuation" class="badge amber" hidden></span></span><strong id="equity">-</strong></div>
+    <div><span class="metric-label">PnL r&eacute;alis&eacute;</span><strong id="realized">-</strong></div>
+    <div><span class="metric-label">PnL latent</span><strong id="unrealized">-</strong></div>
+  </section>
+  <div class="terminal">
+    <section class="market">
+      <div class="market-heading"><div class="instrument"><span class="coin-mark"><i data-lucide="bitcoin"></i></span><div><h2 id="instrument">BTC / USDT</h2><span id="market-label">Aucun flux</span></div></div><div class="quote"><strong id="bid">-</strong><span>Achat <b id="ask">-</b></span></div><div id="feed-badge" class="badge neutral">Hors ligne</div></div>
+      <div class="chart-toolbar"><div class="segmented" role="group" aria-label="Unit&eacute; du graphique"><button data-interval="1" class="selected" aria-pressed="true">1m</button><button data-interval="5" aria-pressed="false">5m</button><button data-interval="15" aria-pressed="false">15m</button><button data-interval="60" aria-pressed="false">1h</button></div><span id="source-label" class="source-label">Aucune source active</span><button id="fit-chart" class="icon-button" title="Ajuster le graphique" aria-label="Ajuster le graphique"><i data-lucide="scan"></i></button></div>
+      <div class="candle-legend" aria-label="Bougie inspect&eacute;e">
+        <time id="candle-time">Aucune bougie</time>
+        <div><span>Ouverture</span><b id="candle-open">-</b></div>
+        <div><span>Plus haut</span><b id="candle-high">-</b></div>
+        <div><span>Plus bas</span><b id="candle-low">-</b></div>
+        <div><span>Cl&ocirc;ture</span><b id="candle-close">-</b></div>
+        <div><span>Volume</span><b id="candle-volume">-</b></div>
+      </div>
+      <div class="chart-wrap"><div id="chart"></div><div id="chart-empty" class="chart-empty"><i data-lucide="chart-no-axes-combined"></i><span>Aucune bougie cl&ocirc;tur&eacute;e</span></div></div>
+      <div class="chart-footer"><span id="quote-age">Aucune cotation</span><span>UTC &middot; <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts&trade;</a></span></div>
+      <section class="records">
+        <div class="records-header"><div class="tabs" role="tablist" aria-label="Activit&eacute; de la session"><button role="tab" id="tab-positions" data-tab="positions" class="selected" aria-selected="true" aria-controls="records-content">Positions <span id="position-count">0</span></button><button role="tab" id="tab-orders" data-tab="orders" aria-selected="false" aria-controls="records-content">Ordres</button><button role="tab" id="tab-events" data-tab="events" aria-selected="false" aria-controls="records-content">Journal</button><button role="tab" id="tab-versions" data-tab="versions" aria-selected="false" aria-controls="records-content">Versions</button></div><button id="export" class="icon-button" title="Exporter les ordres (CSV)" aria-label="Exporter les ordres (CSV)" disabled><i data-lucide="download"></i></button></div>
+        <div id="records-content" role="tabpanel" aria-labelledby="tab-positions"><div class="empty-state"><i data-lucide="inbox"></i><p>Aucune position ouverte</p></div></div>
+      </section>
+    </section>
+    <aside class="order-panel">
+      <div class="panel-heading"><h2>Ordre fictif</h2><i data-lucide="notebook-pen"></i></div>
+      <div class="order-kind"><span class="selected">Achat</span><span>Au march&eacute; simul&eacute;</span></div>
+      <form id="order-form">
+        <label for="notional">Montant engag&eacute;</label><div class="input-unit"><input id="notional" name="notional" type="number" min="0.01" step="0.01" value="100" required><span>USDT</span></div>
+        <div class="allocation-buttons" aria-label="Allocation du disponible"><button type="button" data-allocation="0.1">10 %</button><button type="button" data-allocation="0.25">25 %</button><button type="button" data-allocation="0.5">50 %</button></div>
+        <div class="order-split"><div><label for="order-sl">Stop-loss</label><div class="input-unit"><input id="order-sl" name="stop_loss_pct" type="number" min="0.01" max="99" step="0.01" value="2" required><span>%</span></div></div><div><label for="order-tp">Take-profit</label><div class="input-unit"><input id="order-tp" name="take_profit_pct" type="number" min="0.01" max="1000" step="0.01" value="4" required><span>%</span></div></div></div>
+        <dl class="order-details"><div><dt>Frais par c&ocirc;t&eacute;</dt><dd id="fee">-</dd></div><div><dt>Slippage simul&eacute;</dt><dd id="slippage">-</dd></div><div><dt>Plafond / position</dt><dd id="position-limit">-</dd></div><div><dt>Risque / trade</dt><dd id="risk-limit">-</dd></div></dl>
+        <button id="buy" class="button buy" type="submit" disabled><i data-lucide="arrow-up-right"></i>Acheter en simulation</button>
+      </form>
+      <div class="panel-status"><i data-lucide="shield-check"></i><span>Ex&eacute;cution locale &middot; sans levier</span></div>
+      <section class="session-info"><h3>Session</h3><dl><div><dt>Mode</dt><dd id="detail-mode">-</dd></div><div><dt>Source</dt><dd id="detail-source">-</dd></div><div><dt>Drawdown</dt><dd id="drawdown">-</dd></div><div><dt>Version</dt><dd id="detail-version">-</dd></div></dl></section>
+      <div id="incident" class="incident" hidden><i data-lucide="triangle-alert"></i><span></span></div>
+    </aside>
+  </div>
+  <footer class="page-footer"><span>T-Bot / Laboratoire de simulation</span><span>R&eacute;sultats exploratoires &middot; aucun ordre r&eacute;el</span></footer>
+</main>
+<dialog id="compare-dialog" aria-labelledby="compare-title">
+  <div class="dialog-heading"><div><span class="eyebrow">COMPTES VIRTUELS</span><h2 id="compare-title">Comparer les sessions</h2></div><button id="close-compare" class="icon-button" title="Fermer la comparaison" aria-label="Fermer la comparaison"><i data-lucide="x"></i></button></div>
+  <fieldset class="compare-selection"><legend>Sessions <span id="compare-count">0 / 4</span></legend><div id="compare-picker"></div></fieldset>
+  <div class="compare-toolbar"><div class="segmented" role="group" aria-label="Vue de comparaison"><button data-compare-view="results" class="selected" aria-pressed="true">R&eacute;sultats</button><button data-compare-view="parameters" aria-pressed="false">Param&egrave;tres</button></div><span id="compare-status" role="status"></span></div>
+  <p id="compare-warning" class="compare-warning" hidden></p>
+  <div id="compare-table" tabindex="0" role="region" aria-label="Comparaison des sessions"></div>
+</dialog>
+<dialog id="session-dialog" aria-labelledby="dialog-title">
+  <div class="dialog-heading"><div><span class="eyebrow">COMPTE VIRTUEL</span><h2 id="dialog-title">Nouvelle session</h2></div><button type="button" id="close-dialog" class="icon-button" title="Fermer" aria-label="Fermer"><i data-lucide="x"></i></button></div>
+  <form id="session-form">
+    <label for="session-name">Nom</label><input id="session-name" name="name" maxlength="64" value="Ma simulation" required>
+    <div class="form-grid"><div><label for="new-capital">Capital fictif (USDT)</label><input id="new-capital" name="initial_capital" type="number" min="10" max="10000000" step="0.01" value="1000" required></div><div><label for="new-instrument">Instrument</label><select id="new-instrument" name="instrument"><option value="BTCUSDT">BTC / USDT</option></select></div><div><label for="new-source">Donn&eacute;es</label><select id="new-source" name="feed_mode"><option value="synthetic">Synth&eacute;tiques (hors ligne)</option><option value="binance">Binance public (direct)</option></select></div><div><label for="new-mode">D&eacute;cisions</label><select id="new-mode" name="account_mode"><option value="manual">Manuelles</option></select></div></div>
+    <details><summary>Risque et hypoth&egrave;ses de co&ucirc;ts<i data-lucide="chevron-down"></i></summary><div class="form-grid"><div><label for="new-risk">Risque / trade (%)</label><input id="new-risk" name="risk_pct" type="number" value="1" min="0.01" max="10" step="0.01" required></div><div><label for="new-limit">Plafond / position (%)</label><input id="new-limit" name="max_position_pct" type="number" value="25" min="1" max="100" step="1" required></div><div><label for="new-fee">Frais / c&ocirc;t&eacute; (bps)</label><input id="new-fee" name="fee_bps" type="number" value="10" min="0" max="100" step="0.1" required></div><div><label for="new-slippage">Slippage (bps)</label><input id="new-slippage" name="slippage_bps" type="number" value="5" min="0" max="100" step="0.1" required></div><div><label for="new-sl">Stop-loss par d&eacute;faut (%)</label><input id="new-sl" name="stop_loss_pct" type="number" value="2" min="0.01" max="99" step="0.01" required></div><div><label for="new-tp">Take-profit par d&eacute;faut (%)</label><input id="new-tp" name="take_profit_pct" type="number" value="4" min="0.01" max="1000" step="0.01" required></div></div></details>
+    <p id="form-error" class="form-error" role="alert" hidden></p>
+    <div class="dialog-footer"><span>Simulation uniquement</span><button id="create" class="button primary" type="submit"><i data-lucide="plus"></i>Cr&eacute;er la session</button></div>
+  </form>
+</dialog>
+<dialog id="confirm-dialog" aria-labelledby="confirm-title"><h2 id="confirm-title">Cl&ocirc;turer et terminer ?</h2><p>Les nouvelles entr&eacute;es seront annul&eacute;es. Les positions seront cl&ocirc;tur&eacute;es aux prochaines cotations admissibles.</p><div class="dialog-footer"><button id="cancel-stop" class="button">Annuler</button><button id="confirm-stop" class="button danger-solid">Cl&ocirc;turer la session</button></div></dialog>
+</body>
+</html>

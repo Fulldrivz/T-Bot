@@ -18,6 +18,7 @@ import certifi
 from tbot.core.types import Candle
 from tbot.data.debit import (
     LIMITEUR_PARTAGE,
+    POIDS_BOOK_TICKER,
     POIDS_EXCHANGE_INFO,
     POIDS_KLINES,
 )
@@ -273,6 +274,38 @@ class BinanceClient:
             except (ValueError, TypeError) as erreur:
                 self._rejeter("valeur_invalide", f"volume quote illisible : {erreur}")
         return series
+
+    def get_book_tickers(self, symbols: list[str]) -> list[dict]:
+        """Meilleur bid/ask de chaque symbole (SP12). Aucun horodatage de marche dans cette
+        reponse REST : l'appelant capture ses propres instants de requete et de reception.
+        Un champ manquant ou un symbole demande absent de la reponse est un REJET compte."""
+        if not symbols:
+            raise ValueError("au moins un symbole attendu")
+        params = {"symbols": json.dumps(list(symbols), separators=(",", ":"))}
+        payload = self._get("/api/v3/ticker/bookTicker", params, POIDS_BOOK_TICKER)
+        if not isinstance(payload, list):
+            self._rejeter("book_ticker_payload", f"liste attendue, recu {type(payload).__name__}")
+        vus = set()
+        for d in payload:
+            for champ in ("symbol", "bidPrice", "bidQty", "askPrice", "askQty"):
+                if not isinstance(d, dict) or champ not in d:
+                    self._rejeter("book_ticker_champ_absent", f"champ {champ} absent")
+            vus.add(d["symbol"])
+        manquants = sorted(set(symbols) - vus)
+        if manquants:
+            self._rejeter("book_ticker_symbole_absent", f"absents de la reponse : {manquants}")
+        return payload
+
+    def get_exchange_info(self, symbol: str) -> dict:
+        """exchangeInfo d'UN symbole : filtres LOT_SIZE / NOTIONAL pour le poste (SP12). Poids 20,
+        la doc Binance ne documente aucune reduction par symbole (relu par Codex, CX-007).
+        Un payload qui n'est pas un dict est un rejet compte."""
+        if not symbol:
+            raise ValueError("symbole attendu")
+        payload = self._get("/api/v3/exchangeInfo", {"symbol": symbol}, POIDS_EXCHANGE_INFO)
+        if not isinstance(payload, dict) or "symbols" not in payload:
+            self._rejeter("exchange_info_payload", "dict avec 'symbols' attendu")
+        return payload
 
     def get_exchange_symbols(self, quote: str = "USDT") -> list[str]:
         info = self._get("/api/v3/exchangeInfo", {}, POIDS_EXCHANGE_INFO)

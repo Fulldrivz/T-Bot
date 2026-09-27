@@ -50,6 +50,33 @@ Sur mobile, acces direct au ticket et commandes principales de 44 px minimum.
 Le graphique utilise Lightweight Charts 4.2.0 (comme SP5), fichiers locaux epingles,
 attribution TradingView visible. Aucun service externe requis pour charger la page.
 
+## Comparaison Des Sessions (2026-09-26)
+
+Acces par le bouton de comparaison de l'en-tete. Selection de zero a quatre comptes
+existants, sans changer la session active ni creer d'ordre ; ouverture d'un compte
+depuis sa colonne. Deux vues : resultats et parametres. L'ordre des colonnes suit
+la selection utilisateur, jamais un classement par performance.
+
+Source : instantanes existants de `list_sessions()`, actualises toutes les deux
+secondes tant que la comparaison est ouverte. Aucun nouveau contrat serveur. La
+devise, l'instrument, la source et les dates sont explicites. Les ecarts de source,
+devise, instrument, creation, frais/delai/slippage/TTL et graine synthetique sont
+signales ; le tableau n'affirme pas que les observations sont appariees.
+
+Capital, equity, PnL et drawdown proviennent du moteur. Le seul ratio derive est
+`100 * (equity / initial_capital - 1)`, sans annualisation, sans classement, sans
+estimation de gains futurs. Il n'est affiche que si le capital est fini et positif,
+l'equity finie, la valorisation fraiche et la connexion locale active. Un compte
+termine sans position peut conserver un rendement final sans cotation courante.
+Une marque perimee conserve ses montants avec mention datee et masque le ratio ;
+une absence de valeur n'est pas convertie en zero. La coupure est visible dans le
+releve de comparaison. Aucun compte n'est valorise de nouveau par le navigateur.
+
+Selections et clavier utilisables pendant les actualisations ; defilement interne
+horizontal/vertical conserve, en-tetes fixes, aucun debordement de la page a 320 px.
+Ce comparateur DESCRIPTIF n'est pas le futur comparateur experimental de strategies
+a donnees/periodes appariees. Il ne permet aucune promotion automatique.
+
 ## Contrat de facade propose
 
 Le serveur recoit un objet service (aucun import de strategie dans HTTP) :

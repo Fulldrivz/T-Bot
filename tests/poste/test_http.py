@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from tbot.poste.http import MAX_BODY, make_server
+from tbot.poste.http import MAX_BODY, STATIQUES, make_server
 
 
 class FakeService:
@@ -178,7 +178,9 @@ def test_static_symlink_cannot_leave_web_root(api, tmp_path):
     assert request(api, "/")[0] == 404
 
 
-@pytest.mark.parametrize("module", ["app", "chart", "views", "freshness", "comparison", "comparison-model"])
+@pytest.mark.parametrize(
+    "module", ["app", "chart", "views", "freshness", "comparison", "comparison-model"]
+)
 def test_web_modules_served_locally(api, tmp_path, module):
     (tmp_path / f"{module}.js").write_text("export const local = true;")
     status, headers, body = request(api, f"/{module}.js")
@@ -211,6 +213,15 @@ def real_api(tmp_path):
         thread.join(timeout=3)
         server.service.close()
         assert not thread.is_alive()
+
+
+def test_real_web_bundle_has_all_allowlisted_assets(real_api):
+    api, _, _ = real_api
+    for path, (_, content_type) in STATIQUES.items():
+        status, headers, body = request(api, path)
+        assert status == 200, path
+        assert headers["Content-Type"] == content_type, path
+        assert body, path
 
 
 @pytest.mark.parametrize("entries", [1, 2])

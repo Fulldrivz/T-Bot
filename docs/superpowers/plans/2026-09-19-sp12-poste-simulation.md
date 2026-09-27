@@ -12,6 +12,7 @@ ordre reel, achat de service ou changement d'alpha dans ce plan.
 | WEB-SP12-001 / WEB-SP12-002 | Codex | tbot/poste/web/* | Playwright, desktop/mobile, tests JS | parcours manuel, expiration cotation, OHLC et mobile verifies |
 | MOTEUR-SP12-001 / CORR-SP12-001 | Claude confirme | spec flux, tbot/poste hors HTTP/web, tests, scripts/simulation.py | fills, couts, persistence, causalite | correctifs CC-025/026 contre-verifies sur suite ciblee |
 | INTEGRATION-SP12-001 | les deux, chacun ses fichiers | facade service/HTTP, tests | parcours reel synthetique, lancement local | tranche manuelle synthetique verifiee ; flux public non teste en reseau |
+| COMP-SP12-001 | Codex | web/comparison*.js, integration app/HTML/CSS/HTTP, tests HTTP/JS | ratios, age, selection, navigateur | comparaison descriptive livree ; revue Claude attendue |
 | BOT-SP12-002 | a repartir apres tranche 1 | strategie fixe et prechauffage autorise | forward causal, etats versions | a faire |
 | AUTO-SP12-003 | a repartir apres tranche 2 | selecteur borne/candidates | non-fuite, couts, abstention | a faire |
 
@@ -121,3 +122,30 @@ Ancien serveur 8765 arrete ; instance corrigee disponible sur http://127.0.0.1:8
 Empreintes grille v2 / registre / ledger historique identiques aux mesures initiales.
 Ni ordre reel, ni reserve ouverte, ni apprentissage automatique livre. La connexion
 publique bout en bout et les tranches strategie/selection restent des travaux distincts.
+
+## Comparaison Des Sessions Du 2026-09-26
+
+COMP-SP12-001 utilise uniquement les instantanes existants ; aucune modification du
+moteur, ordre reel, requete de marche ou lecture de reserve. Matrice de quatre sessions
+maximum : resultats, parametres, rendement du compte relatif au capital, dates/source
+et avertissements de differences. Aucun classement ni comparaison statistique.
+
+Verification : 16 tests JS verts (7 comparaison, 6 fraicheur, 3 CSV). 340 tests Python
+cibles verts en 28.59 s, dont 48 HTTP. Commande :
+`.venv/bin/python -B -m pytest -p no:cacheprovider tests/poste/test_http.py tests/scripts/test_simulation.py tests/data/test_binance_client.py tests/data/test_debit.py tests/core tests/engine tests/strategie tests/test_limits.py`.
+Ce run exclut les nouveaux travaux de strategie en cours chez Claude. Le nouveau test
+HTTP verifie que TOUS les fichiers de l'allowlist existent vraiment et sont servis,
+en plus des tests de transport sur fichiers temporaires. Ruff et syntaxe JS verifies.
+
+Playwright, service et SQLite reels sur flux synthetique : creation/deux achats,
+comparaison des capitaux 1000/5000 et frais 10/20 bps, vues parametres/resultats,
+deselection totale, limite quatre sur cinq, reactivation de la cinquieme apres retrait,
+navigation vers un compte. Instantanes volontairement figes : valeurs datees et
+rendement masque ; coupure : hors ligne ; reprise : retour des donnees admissibles.
+320/390/768/1440 px sans debordement global. Captures dans
+`output/playwright/comparison-{desktop,mobile,320-scrolled}.png`.
+
+Instance isolee : http://127.0.0.1:8767, stockage /tmp/tbot-compare-e2e-ZIk8GL.
+Il s'agit de comptes fictifs QA, pas de cours BTC reels ni de resultats de strategie.
+Le raccordement bot est un lot distinct : accord sur extensions additives donne a
+Claude dans CX-20260926-002, formulaire/version/signal a tester avant activation UI.

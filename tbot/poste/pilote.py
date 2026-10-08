@@ -25,7 +25,7 @@ from tbot.poste.fills import (
 )
 from tbot.poste.horloge import Horloge
 from tbot.poste.journal_live import JournalLive
-from tbot.poste.lecture import lire_bougies, lire_cotation
+from tbot.poste.lecture import declarer_veille, detecter_veille, lire_bougies, lire_cotation
 from tbot.poste.reprise import (
     reconcilier,
     reconstruire_intentions,
@@ -67,6 +67,7 @@ class Pilote:
         self._derniere_lecture_bougies_ms = 0
         self._mutation = False
         self._raisons: dict[str, str] = {}
+        self._dernier_tic_ms: int | None = None  # reference de detection de veille
         reconcilier(self.journal, self.ledger)
         if signaler_trou_de_reprise(self.journal, self.etat, self.config, self.horloge.utc_ms()):
             self._mutation = True
@@ -89,6 +90,7 @@ class Pilote:
         if self.etat.lifecycle not in ("ready", "paused"):
             raise RuntimeError(f"demarrage impossible depuis {self.etat.lifecycle!r}")
         self.etat.lifecycle = "running"
+        self._dernier_tic_ms = None  # un demarrage remet la reference : pas de fausse veille
         self._persister()
 
     def suspendre(self) -> None:
@@ -188,8 +190,11 @@ class Pilote:
     def tick(self) -> None:
         try:
             maintenant = self.horloge.utc_ms()
+            veille = detecter_veille(self, maintenant)
             cotation = lire_cotation(self, maintenant)
             nouvelles = lire_bougies(self, maintenant)
+            if veille is not None:
+                declarer_veille(self, veille, nouvelles)
             if self.bot is not None:
                 self.bot.decider(self, nouvelles, maintenant)
             self._traiter_sorties(cotation)

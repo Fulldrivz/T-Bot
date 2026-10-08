@@ -70,7 +70,7 @@ def positions(pilote) -> list[dict]:
                 statut,
                 latent,
                 decision_id in pilote._sorties,
-                bool(pilote.etat.segments_degrades),
+                any(fin > p.entree_ms for _, fin in pilote.etat.segments_degrades),
             )
         )
     return vues

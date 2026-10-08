@@ -77,3 +77,48 @@ def lire_bougies(pilote, maintenant: int) -> list[Candle]:
         )
         pilote.etat.last_closed_bar_ms = b.open_time_ms
     return list(nouvelles)
+
+
+def detecter_veille(pilote, maintenant: int) -> tuple[int, int] | None:
+    """Le processus est reste vivant mais l'horloge a saute (veille du Mac) : l'ecart entre
+    deux tics depasse le TTL. Rend le segment (debut, fin) ; ne journalise rien (I3, §7)."""
+    precedent, pilote._dernier_tic_ms = pilote._dernier_tic_ms, maintenant
+    if precedent is None or maintenant - precedent <= pilote.config.ttl_ms:
+        return None
+    return precedent, maintenant
+
+
+def _franchissements(pilote, debut: int, fin: int, bougies: list[Candle]) -> list[dict]:
+    """Pour chaque position tenue pendant l'absence, la PREMIERE barriere touchee par une bougie
+    du segment. Constat seulement : la sortie se remplira a une cotation recue apres le retour."""
+    notes = []
+    for decision_id, p in pilote._positions.items():
+        for b in bougies:
+            if not (debut <= b.open_time_ms < fin and b.open_time_ms >= p.entree_ms):
+                continue
+            barriere = (
+                "stop_loss" if b.low <= p.sl_px else "take_profit" if b.high >= p.tp_px else None
+            )
+            if barriere is not None:
+                notes.append(
+                    {
+                        "decision_id": decision_id,
+                        "barriere": barriere,
+                        "open_time_ms": b.open_time_ms,
+                    }
+                )
+                break
+    return notes
+
+
+def declarer_veille(pilote, segment: tuple[int, int], bougies: list[Candle]) -> None:
+    """Incident `veille` clos (debut, fin, duree, franchissements) et segment degrade."""
+    debut, fin = segment
+    details = {
+        "duree_ms": fin - debut,
+        "franchissements": _franchissements(pilote, debut, fin, bougies),
+    }
+    incident = pilote.journal.enregistrer_incident("veille", debut, details)
+    pilote.journal.clore_incident(incident, fin)
+    pilote.etat.segments_degrades.append([debut, fin])
+    pilote._mutation = True

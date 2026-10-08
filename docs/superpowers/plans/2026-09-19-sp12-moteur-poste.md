@@ -1788,4 +1788,5 @@ conditions). Livré côté moteur, TDD ; bout en bout HTTP vérifié le 2026-09-
 | T12 adaptateur | `tbot/poste/strategie_live.py` | `tests/poste/test_strategie_live.py` (16) | [x] |
 | T13 compte bot | `tbot/poste/bot.py`, `lecture.py` (extraction), `pilote.py`, `session.py` (`signal_policy`), `journal_live.py` (`bougies(limite)`, `enregistrer_decision`), `reprise.py`, `taille.py` | `tests/poste/test_bot.py` (8) | [x] |
 | T14 façade | `tbot/poste/service.py` (`versions`, `strategy`, `manual_interventions`, catalogue), `contrat.py` (extraction), `scripts/simulation.py` (`capabilities.signals`) | `tests/poste/test_service.py` (+2) | [x] |
+| T16 veille en cours de session | `tbot/poste/lecture.py`, `pilote.py`, `valorisation.py` | `tests/poste/test_veille.py` (7) | [x] |
 | T15 front bot | `tbot/poste/web/*` (Codex) | Playwright (Codex) | [ ] après le comparateur |

@@ -355,6 +355,10 @@ bot `saisonnalite` créée par l'API, version empreintée avec SHA git, ligne de
 ordre manuel refusé (409 « compte bot »), décision d'entrée sur la première bougie close, fill à
 une cotation demandée après l'intention (taille plafonnée `plafond_position`), abstention
 suivante motivée `k_max`. Le front bot = lot Codex après son comparateur (`bot: false` jusque-là).
+**Veille du Mac en cours de session (VEILLE-SP12-001, 2026-10-08)** : un écart entre deux tics
+supérieur au TTL ouvre un incident `veille` (début, fin, durée) et un segment dégradé ; les
+franchissements de barrière constatés dans les bougies rattrapées sont NOTÉS, jamais remplis
+rétroactivement ; seule une position qui a traversé le segment est marquée `degraded`.
 Suite : tranche 3 (candidats en parallèle, comparateur, sélection bornée) — jamais avant
 un comparateur convenu.
 

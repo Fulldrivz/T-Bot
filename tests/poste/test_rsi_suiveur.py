@@ -27,11 +27,11 @@ def params(**ch):
 
 # --- RSI de Wilder -----------------------------------------------------------------------------
 
-# Serie de l'exemple StockCharts (RSI 14). Valeurs de Wilder EXACTES, verifiees le
-# 2026-10-08 contre
-# l'implementation independante tbot/recherche/indicateurs.rsi (ecart 1e-14). Premiere valeur a la
-# main : gain moyen 3,34/14 = 0,238571, perte moyenne 1,40/14 = 0,1, RS 2,385714, RSI 70,4641. La table
-# publiee affiche ~0,07 de plus : elle arrondit ses moyennes intermediaires.
+# Serie de l'exemple StockCharts (RSI 14). Valeurs de Wilder EXACTES, verifiees le 2026-10-08
+# contre l'implementation independante tbot/recherche/indicateurs.rsi (ecart 1e-14).
+# Premiere valeur a la main : gain moyen 3,34/14 = 0,238571, perte moyenne 1,40/14 = 0,1,
+# RS 2,385714, RSI 70,4641. La table publiee affiche ~0,07 de plus : elle arrondit ses
+# moyennes intermediaires.
 CLOSES_REF = [
     44.34,
     44.09,

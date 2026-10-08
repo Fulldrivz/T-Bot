@@ -192,3 +192,86 @@ def test_position_suivie_est_immuable():
     assert isinstance(pos, PositionSuivie)
     with pytest.raises(AttributeError):
         pos.stop = 1.0
+
+
+# --- revue de securite du 2026-10-08 : validations fail-closed, cible du controle, grille ------
+
+
+@pytest.mark.parametrize("bid", [math.nan, math.inf, -1.0, 0.0])
+def test_un_prix_invalide_ne_peut_jamais_autoriser_un_renforcement(bid):
+    p = params()
+    pos = [ouvrir("p1", 8000.0, 0, p)]
+    with pytest.raises(ValueError, match="bid"):
+        decision_bougie(pos, 35.0, 29.0, bid, p)
+    with pytest.raises(ValueError, match="bid"):
+        gain_latent(pos[0], bid, p)
+
+
+@pytest.mark.parametrize(
+    "rsi_prec,rsi",
+    [
+        (35.0, math.nan),
+        (math.nan, 29.0),
+        (35.0, -5.0),
+        (35.0, 101.0),
+        (-0.1, 29.0),
+        (35.0, math.inf),
+    ],
+)
+def test_un_rsi_non_fini_ou_hors_0_100_leve_au_lieu_de_decider(rsi_prec, rsi):
+    p = params()
+    with pytest.raises(ValueError, match="rsi"):
+        decision_bougie([ouvrir("p1", 8000.0, 0, p)], rsi_prec, rsi, 8000.0, p)
+
+
+def test_le_renforcement_juge_la_plus_ancienne_position_quel_que_soit_l_ordre_recu():
+    p = params(max_positions=3, lots=5, valeur_point_par_lot=1.0, gain_min_ajout=5.0)
+    ancienne = ouvrir("ancienne", 8000.0, 0, p)  # gagne 250 euros au bid 8050
+    recente = ouvrir("recente", 8100.0, 60_000, p)  # perd 250 euros au bid 8050
+    attendu = ("ouvrir", "rsi_achat_renforcement")
+    assert decision_bougie([ancienne, recente], 35.0, 29.0, 8050.0, p) == attendu
+    assert decision_bougie([recente, ancienne], 35.0, 29.0, 8050.0, p) == attendu
+    perdante = ouvrir("perdante", 8100.0, 0, p)
+    gagnante = ouvrir("gagnante", 8000.0, 60_000, p)
+    refus = (None, "premiere_position_pas_assez_gagnante")
+    assert decision_bougie([gagnante, perdante], 35.0, 29.0, 8050.0, p) == refus
+
+
+def test_deux_positions_du_meme_instant_sont_departagees_sans_ambiguite():
+    p = params(max_positions=3)
+    a, b = ouvrir("a", 8000.0, 0, p), ouvrir("b", 8000.0, 0, p)
+    assert decision_bougie([a, b], 35.0, 29.0, 8010.0, p) == decision_bougie(
+        [b, a], 35.0, 29.0, 8010.0, p
+    )
+
+
+def test_agregation_refuse_un_horodatage_hors_de_la_grille_minute():
+    hors_grille = [Candle(i * 10_000, 10.0, 11.0, 9.0, 10.0, 1.0) for i in range(5)]
+    with pytest.raises(ValueError, match="grille"):
+        agreger(hors_grille, 5)
+
+
+@pytest.mark.parametrize(
+    "changement",
+    [
+        {"id": ""},
+        {"entree": math.nan},
+        {"entree": -1.0},
+        {"entree_ms": -1},
+        {"lots": 0.0},
+        {"meilleur": 7999.0},
+        {"stop": 8050.0},
+        {"stop": math.nan},
+    ],
+)
+def test_une_position_incoherente_ne_se_construit_pas(changement):
+    base = {
+        "id": "p1",
+        "entree": 8000.0,
+        "entree_ms": 0,
+        "lots": 5.0,
+        "meilleur": 8010.0,
+        "stop": 7975.0,
+    }
+    with pytest.raises(ValueError):
+        PositionSuivie(**(base | changement))

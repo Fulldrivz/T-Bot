@@ -75,6 +75,19 @@ class PositionSuivie:
     meilleur: float
     stop: float
 
+    def __post_init__(self) -> None:
+        """Une position incoherente ne se construit pas (revue de securite du 2026-10-08) :
+        meme construite a la main, elle porte un stop strictement sous son meilleur prix."""
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise ValueError("id de position vide")
+        _fini("entree", self.entree, minimum_exclu=0.0)
+        _entier("entree_ms", self.entree_ms, 0)
+        _fini("lots", self.lots, minimum_exclu=0.0)
+        _fini("meilleur", self.meilleur, minimum_inclus=self.entree)
+        _fini("stop", self.stop)
+        if not self.stop < self.meilleur:
+            raise ValueError(f"stop {self.stop} doit rester sous le meilleur prix {self.meilleur}")
+
 
 def rsi_wilder(closes: list[float], periode: int) -> list[float | None]:
     """RSI de Wilder (moyennes amorcees par la moyenne simple, puis lissage 1/periode).
@@ -113,6 +126,8 @@ def agreger(bougies: list[Candle], minutes: int) -> list[Candle]:
     groupes: dict[int, list[Candle]] = {}
     precedent = None
     for b in bougies:
+        if b.open_time_ms % MINUTE_MS:
+            raise ValueError(f"bougie hors de la grille minute UTC a {b.open_time_ms}")
         if precedent is not None and b.open_time_ms <= precedent:
             raise ValueError(f"bougies hors ordre ou dupliquees a {b.open_time_ms}")
         precedent = b.open_time_ms
@@ -153,7 +168,17 @@ def suivre(pos: PositionSuivie, bid: float, p: ParametresRsiSuiveur) -> Position
 
 def gain_latent(pos: PositionSuivie, bid: float, p: ParametresRsiSuiveur) -> float:
     """Gain latent en euros au bid (ce qu'une cloture rendrait maintenant, hors commission)."""
+    _fini("bid", bid, minimum_exclu=0.0)
     return (bid - pos.entree) * pos.lots * p.valeur_point_par_lot
+
+
+def _rsi_valide(nom: str, v: float | None) -> None:
+    """None = indisponible (explicite) ; sinon un RSI fini dans [0, 100], ou ca LEVE : un NaN
+    ne doit jamais se transformer en « pas de signal » ni en « pas de sortie »."""
+    if v is not None:
+        _fini(nom, v, minimum_inclus=0.0)
+        if v > 100.0:
+            raise ValueError(f"{nom} hors de [0, 100] : {v}")
 
 
 def decision_bougie(
@@ -164,7 +189,13 @@ def decision_bougie(
     p: ParametresRsiSuiveur,
 ) -> tuple[str | None, str]:
     """(action, motif) a la cloture d'une bougie ; action ∈ {ouvrir, fermer_tout, None}. Le motif
-    est TOUJOURS rendu : une abstention s'explique comme une entree."""
+    est TOUJOURS rendu : une abstention s'explique comme une entree.
+
+    Le renforcement juge la PLUS ANCIENNE position (entree_ms, puis id), jamais le premier
+    element de la liste recue : l'ordre d'appel ne change pas la regle."""
+    _fini("bid", bid, minimum_exclu=0.0)
+    _rsi_valide("rsi_prec", rsi_prec)
+    _rsi_valide("rsi", rsi)
     if rsi_prec is None or rsi is None:
         return None, "rsi_indisponible"
     if positions and rsi >= p.seuil_vente:
@@ -175,6 +206,7 @@ def decision_bougie(
         return "ouvrir", "rsi_achat"
     if len(positions) >= p.max_positions:
         return None, "maximum_de_positions"
-    if gain_latent(positions[0], bid, p) < p.gain_min_ajout:
+    premiere = min(positions, key=lambda x: (x.entree_ms, x.id))
+    if gain_latent(premiere, bid, p) < p.gain_min_ajout:
         return None, "premiere_position_pas_assez_gagnante"
     return "ouvrir", "rsi_achat_renforcement"

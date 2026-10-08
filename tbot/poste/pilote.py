@@ -1,12 +1,14 @@
-"""Le pilote d'une session : un tic = lire, marquer, sorties, fills, etat. Compte manuel.
+"""Le pilote d'une session : un tic = lire, marquer, decider (bot), sorties, fills, etat.
 
 Ordre impose par le contrat temporel (spec §3, §7) : la cotation est journalisee AVANT tout
-usage ; les sorties se declenchent sur la cotation recue et se remplissent a une cotation
-DEMANDEE apres le declenchement ; les entrees de meme ; write-ahead dans le journal live
-avant toute ecriture au ledger, reconciliation au demarrage (`reprise`).
+usage ; le bot decide sur les bougies closes RECUES a ce tic ; les sorties se declenchent sur
+la cotation recue et se remplissent a une cotation DEMANDEE apres le declenchement ; les
+entrees de meme (une intention emise a ce tic ne se remplit jamais a la cotation du meme tic) ;
+write-ahead dans le journal live avant toute ecriture au ledger, reconciliation au demarrage.
 """
 
 from tbot.core.ledger import Ledger
+from tbot.poste.bot import BotSession
 from tbot.poste.cotation import CotationSpot
 from tbot.poste.fills import (
     DemandeSortie,
@@ -23,6 +25,7 @@ from tbot.poste.fills import (
 )
 from tbot.poste.horloge import Horloge
 from tbot.poste.journal_live import JournalLive
+from tbot.poste.lecture import lire_bougies, lire_cotation
 from tbot.poste.reprise import (
     reconcilier,
     reconstruire_intentions,
@@ -34,8 +37,6 @@ from tbot.poste.session import ConfigSession, EtatSession, MagasinSession
 from tbot.poste.taille import quantite_et_raison
 from tbot.poste.valorisation import compte, equity, positions, statut_valorisation, suivre_equity
 from tbot.poste.vues import vues_ordres
-
-ERREURS_FLUX = (ConnectionError, OSError, ValueError, TimeoutError)
 
 
 class Pilote:
@@ -65,13 +66,14 @@ class Pilote:
         self._incident_flux: int | None = None
         self._derniere_lecture_bougies_ms = 0
         self._mutation = False
-        reconcilier(self.journal, self.ledger)
         self._raisons: dict[str, str] = {}
+        reconcilier(self.journal, self.ledger)
         if signaler_trou_de_reprise(self.journal, self.etat, self.config, self.horloge.utc_ms()):
             self._mutation = True
         self._positions = reconstruire_positions(self.journal, self.ledger)
         self._sorties = reconstruire_sorties(self.journal)
         self._intentions = reconstruire_intentions(self.journal)
+        self.bot = BotSession(self) if config.account_mode == "bot" else None
         self._persister()
 
     # --- cycle de vie ---------------------------------------------------------------------------
@@ -118,6 +120,8 @@ class Pilote:
     def ordre_achat(
         self, request_id: str, notionnel: float, stop_loss_pct: float, take_profit_pct: float
     ) -> dict:
+        if self.bot is not None:
+            raise RuntimeError("compte bot : ordre manuel refuse, la strategie figee decide seule")
         if self.etat.lifecycle != "running":
             raise RuntimeError("ordre refuse : la session n'est pas en cours")
         if not isinstance(notionnel, (int, float)) or not notionnel > 0 or notionnel != notionnel:
@@ -183,8 +187,11 @@ class Pilote:
 
     def tick(self) -> None:
         try:
-            cotation = self._lire_cotation()
-            self._lire_bougies()
+            maintenant = self.horloge.utc_ms()
+            cotation = lire_cotation(self, maintenant)
+            nouvelles = lire_bougies(self, maintenant)
+            if self.bot is not None:
+                self.bot.decider(self, nouvelles, maintenant)
             self._traiter_sorties(cotation)
             self._traiter_entrees(cotation)
             if self.etat.lifecycle == "draining" and not self._positions and not self._intentions:
@@ -195,68 +202,6 @@ class Pilote:
             self.etat.lifecycle = "error"
             self._persister()
             raise
-
-    def _lire_cotation(self) -> CotationSpot | None:
-        maintenant = self.horloge.utc_ms()
-        try:
-            cotation = self.cotations.cotation()
-        except ERREURS_FLUX as exc:
-            self._tics_sans_cotation += 1
-            if self._incident_flux is None:
-                self._mutation = True
-                self._incident_flux = self.journal.enregistrer_incident(
-                    "flux", maintenant, {"erreur": f"{type(exc).__name__}: {exc}"}
-                )
-            self._sante_du_flux(maintenant)
-            return None
-        if cotation.pair != self.config.instrument:
-            raise ValueError(f"cotation {cotation.pair!r} etrangere a {self.config.instrument!r}")
-        self.journal.enregistrer_cotation(cotation, "tick")
-        self._marque, self._tics_sans_cotation = cotation, 0
-        if self._incident_flux is not None:
-            self.journal.clore_incident(self._incident_flux, maintenant)
-            self._incident_flux, self._mutation = None, True
-        self.etat.last_quote_received_ms, self.etat.feed_health = cotation.t_recu_ms, "fresh"
-        return cotation
-
-    def _lire_bougies(self) -> None:
-        """Bougies closes pour le graphe et, en tranche 2, les signaux ; jamais bloquant."""
-        maintenant = self.horloge.utc_ms()
-        if maintenant - self._derniere_lecture_bougies_ms < self.config.cadence_bougies_ms:
-            return
-        self._derniere_lecture_bougies_ms = maintenant
-        try:
-            nouvelles = self.bougies.bougies_closes(maintenant)
-        except ERREURS_FLUX as exc:
-            self.journal.enregistrer_incident(
-                "bougies", maintenant, {"erreur": f"{type(exc).__name__}: {exc}"}
-            )
-            return
-        for b in nouvelles:
-            self.journal.enregistrer_bougie(
-                self.config.instrument,
-                b.open_time_ms,
-                b.open,
-                b.high,
-                b.low,
-                b.close,
-                b.volume,
-                maintenant,
-                self._source(),
-            )
-            self.etat.last_closed_bar_ms = b.open_time_ms
-
-    def _source(self) -> str:
-        return "synthetic" if self.config.feed_mode == "synthetic" else "binance_public"
-
-    def _sante_du_flux(self, maintenant: int) -> None:
-        depuis = self.etat.last_quote_received_ms
-        if depuis is None:
-            depuis = self.config.created_at_ms
-        if maintenant - depuis >= self.config.ttl_ms:
-            self.etat.feed_health = "disconnected"
-        elif self._tics_sans_cotation >= 2:
-            self.etat.feed_health = "stale"
 
     def _traiter_sorties(self, cotation: CotationSpot | None) -> None:
         maintenant = self.horloge.utc_ms()
@@ -305,8 +250,9 @@ class Pilote:
                 self._mutation = True
 
     def _quantite(
-        self, intention: Intention, notionnel: float, cotation: CotationSpot | None
+        self, intention: Intention, notionnel: float | None, cotation: CotationSpot | None
     ) -> float | None:
+        """`notionnel` None = intention de strategie : aucun plafond saisi, la regle decide."""
         if cotation is None:
             return None
         prix = prix_entree(cotation, self.modele)
@@ -329,8 +275,11 @@ class Pilote:
 
     def _ouvrir(self, intention: Intention, fill: Fill) -> None:
         budget = self._intentions[intention.id][1]
-        if fill.qty * fill.prix * (1 + self.config.fee_bps / 10_000) > budget + 1e-9:
+        debit = fill.qty * fill.prix * (1 + self.config.fee_bps / 10_000)
+        if budget is not None and debit > budget + 1e-9:
             raise ValueError("debit frais compris superieur au budget saisi : bug de sizing")
+        if debit > self.ledger.cash() + 1e-9:
+            raise ValueError("debit frais compris superieur au cash : bug de sizing")
         cotation_id = self.journal.enregistrer_cotation(fill.cotation, "fill_entree")
         self.journal.maj_intention(
             intention.id, "en_cours_de_fill", fill.t_fill_ms, cotation_id, fill.prix, fill.qty
@@ -361,7 +310,7 @@ class Pilote:
         del self._intentions[intention.id]
         self._mutation = True
 
-    # --- valorisation (deleguee) ----------------------------------------------------------------
+    # --- valorisation et vues (deleguees) --------------------------------------------------------
 
     def _statut_valorisation(self) -> str:
         return statut_valorisation(self)
@@ -384,9 +333,19 @@ class Pilote:
     def incidents(self) -> list[dict]:
         return self.journal.incidents()
 
+    def strategie(self) -> dict | None:
+        """Le bloc `strategy` de l'ecran ; None pour un compte manuel."""
+        return None if self.bot is None else self.bot.vue(self)
+
+    def decisions(self) -> list[dict]:
+        """Le journal moteur du bot (entrees ET abstentions, avec leurs details) ; [] en manuel."""
+        return [] if self.bot is None else self.bot.decisions()
+
     def derniere_cotation(self) -> CotationSpot | None:
         return self._marque
 
     def close(self) -> None:
+        if self.bot is not None:
+            self.bot.close()
         self.journal.close()
         self.ledger.close()

@@ -59,6 +59,21 @@ def _texte(payload: dict, nom: str, choix: tuple[str, ...] | None = None) -> str
     return v
 
 
+def _politique(p: dict) -> dict | None:
+    """Compte bot : `signal_policy` obligatoire et VALIDEE avant toute persistance ; compte
+    manuel : ignoree (None). L'import est local : strategie_live tire le catalogue historique."""
+    if p["account_mode"] != "bot":
+        return None
+    politique = p.get("signal_policy")
+    if not isinstance(politique, dict):
+        raise ValueError("signal_policy : obligatoire pour un compte bot")
+    from tbot.poste.strategie_live import politique_depuis
+
+    effectif = {k: p[k] for k in ("stop_loss_pct", "take_profit_pct", "horizon_ms")}
+    validee = politique_depuis({**politique, **effectif}, p["instrument"])
+    return {"signal": validee.signal, "params": validee.params, "version": validee.version}
+
+
 @dataclass(frozen=True, slots=True)
 class ConfigSession:
     id: str
@@ -85,6 +100,8 @@ class ConfigSession:
     account_currency: str = "USDT"
     creation_request_id: str | None = None
     creation_empreinte: str | None = None
+    signal_policy: dict | None = None
+    sha_git: str | None = None
 
     @classmethod
     def depuis_payload(cls, payload: dict, id: str, created_at_ms: int) -> "ConfigSession":
@@ -110,7 +127,25 @@ class ConfigSession:
             cadence_cotations_ms=int(_reel(p, "cadence_cotations_ms", 0.0)),
             cadence_bougies_ms=int(_reel(p, "cadence_bougies_ms", 0.0)),
             seed=None if p["seed"] is None else int(p["seed"]),
+            signal_policy=_politique(p),
         )
+
+    def effectif_politique(self) -> dict:
+        """La configuration EFFECTIVE qui entre dans l'empreinte d'une version (CX-002)."""
+        return {
+            k: getattr(self, k)
+            for k in (
+                "stop_loss_pct",
+                "take_profit_pct",
+                "horizon_ms",
+                "fee_bps",
+                "slippage_bps",
+                "delai_ms",
+                "ttl_ms",
+                "seed",
+                "feed_mode",
+            )
+        }
 
     def modele_fill(self) -> ModeleFill:
         return ModeleFill(self.delai_ms, self.ttl_ms, self.slippage_bps, self.cadence_cotations_ms)

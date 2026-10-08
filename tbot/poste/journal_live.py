@@ -121,10 +121,27 @@ class JournalLive:
         )
         self.conn.commit()
 
-    def bougies(self, pair: str) -> list[dict]:
-        return _lignes(
-            self.conn.execute("SELECT * FROM bougies WHERE pair=? ORDER BY open_time_ms", (pair,))
+    def bougies(self, pair: str, limite: int | None = None) -> list[dict]:
+        """Les bougies observees de `pair`, ordonnees ; `limite` = les N dernieres seulement."""
+        if limite is None:
+            return _lignes(
+                self.conn.execute(
+                    "SELECT * FROM bougies WHERE pair=? ORDER BY open_time_ms", (pair,)
+                )
+            )
+        lignes = _lignes(
+            self.conn.execute(
+                "SELECT * FROM bougies WHERE pair=? ORDER BY open_time_ms DESC LIMIT ?",
+                (pair, limite),
+            )
         )
+        return lignes[::-1]
+
+    def enregistrer_decision(self, ts_ms: int, message: str, details: dict) -> None:
+        """Evenement live `decision` (entree ou abstention du bot), pour l'ecran ; le journal
+        moteur reste la piste d'audit."""
+        self._evenement(ts_ms, "decision", message, details)
+        self.conn.commit()
 
     # --- commandes ------------------------------------------------------------------------
 

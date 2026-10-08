@@ -14,6 +14,15 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+from tbot.poste.contrat import (
+    ServiceError,
+    SourceIndisponible,
+    _contenu,
+    _empreinte,
+    _request_id,
+    _sha_git,
+    _versions,
+)
 from tbot.poste.fills import FiltresSymbole
 from tbot.poste.flux_synthetique import FluxSynthetique
 from tbot.poste.horloge import Horloge
@@ -26,51 +35,6 @@ ACTIONS = ("start", "pause", "stop", "order", "close")
 FILTRES_SYNTHETIQUES = FiltresSymbole(pas_qty=0.001, min_notional=5.0)
 PRIX_SYNTHETIQUE_INITIAL = 100.0
 FabriqueFluxPublic = Callable[[ConfigSession, int], tuple[object, object, FiltresSymbole]]
-
-
-class ServiceError(RuntimeError):
-    def __init__(self, status: int, code: str, message: str) -> None:
-        super().__init__(message)
-        self.status, self.code, self.message = status, code, message
-
-
-class SourceIndisponible:
-    """Flux public sans fabrique : chaque lecture est une coupure explicite, jamais un prix."""
-
-    def cotation(self, t_requete_ms=None):
-        raise ConnectionError("flux public indisponible dans ce processus")
-
-    def bougies_closes(self, jusqua_ms):
-        raise ConnectionError("flux public indisponible dans ce processus")
-
-
-def _request_id(payload: dict) -> str:
-    rid = payload.get("request_id") if isinstance(payload, dict) else None
-    if not isinstance(rid, str) or not rid.strip():
-        raise ServiceError(400, "bad_request", "request_id obligatoire")
-    return rid
-
-
-def _empreinte(valeur) -> str:
-    return json.dumps(valeur, sort_keys=True, ensure_ascii=False, default=str)
-
-
-def _contenu(action: str, payload: dict) -> dict:
-    """Le contenu canonique d'une commande, tel que le pilote le journalise."""
-    if action == "order":
-        try:
-            return {
-                "notional": float(payload.get("notional")),
-                "stop_loss_pct": float(payload.get("stop_loss_pct")),
-                "take_profit_pct": float(payload.get("take_profit_pct")),
-            }
-        except (TypeError, ValueError) as exc:
-            raise ServiceError(
-                400, "bad_request", "notional, stop_loss_pct, take_profit_pct numeriques attendus"
-            ) from exc
-    if action == "close":
-        return {"decision_id": payload.get("decision_id")}
-    return {}
 
 
 class Service:
@@ -86,6 +50,7 @@ class Service:
         self._pilotes: dict[str, Pilote] = {}
         self._creations: dict[str, tuple[str, str | None]] = {}
         self._file: queue.Queue | None = None
+        self.sha_git = _sha_git()
         self._thread: threading.Thread | None = None
         if thread_dedie:
             self._file = queue.Queue()
@@ -190,10 +155,22 @@ class Service:
             )
         except ValueError as exc:
             raise ServiceError(400, "bad_request", str(exc)) from exc
-        config = replace(config, creation_request_id=rid, creation_empreinte=empreinte)
+        config = replace(
+            config, creation_request_id=rid, creation_empreinte=empreinte, sha_git=self.sha_git
+        )
         magasin = MagasinSession(self.racine, id_)
         magasin.ecrire_config(config)
-        return self._instantane(self._charger(config, magasin))
+        pilote = self._charger(config, magasin)
+        if pilote.bot is not None:
+            self._cataloguer(config, pilote.strategie())
+        return self._instantane(pilote)
+
+    def _cataloguer(self, config: ConfigSession, strategie: dict) -> None:
+        """`catalogue_versions.jsonl` : append-only, une ligne par session bot creee. Aucun droit
+        a confirmer quoi que ce soit : un catalogue, pas un registre alpha (CX-021)."""
+        ligne = {"session_id": config.id, **_versions(config, strategie)[0]}
+        with (self.racine / "catalogue_versions.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(ligne, sort_keys=True, ensure_ascii=False) + "\n")
 
     def snapshot(self, session_id: str) -> dict:
         return self._executer(lambda: self._instantane(self._pilote(session_id)))
@@ -338,6 +315,7 @@ class Service:
 
     def _instantane(self, pilote: Pilote) -> dict:
         c, etat, cotation = pilote.config, pilote.etat, pilote.derniere_cotation()
+        strategie = pilote.strategie()
         caches = ("id", "name", "creation_request_id", "creation_empreinte")
         config = {k: v for k, v in c.vers_dict().items() if k not in caches}
         return {
@@ -357,6 +335,9 @@ class Service:
             "positions": pilote.positions(),
             "orders": pilote.ordres(),
             "candles": vues_bougies(pilote.journal, c.instrument),
-            "versions": [],
+            "versions": _versions(c, strategie),
+            "strategy": strategie,
             "incidents": pilote.incidents(),
+            "manual_interventions": etat.manual_interventions,
+            "degraded_segments": list(etat.segments_degrades),
         }

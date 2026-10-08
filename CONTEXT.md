@@ -335,8 +335,28 @@ aucune requête klines avant la première minute complète autorisée ; l'ordre 
 raison du plafond de taille (`tbot/poste/taille.py`). Vérification du 2026-09-21 : **224 tests**
 poste/script/client (dont 45 HTTP réels) + cœur/moteur/limites verts, ruff vert, limites 0. V1 = suivi DESCRIPTIF : pas de
 verdict, pas de registre α.
-Suite : E2E synthétique (Codex), tranche 2 (`strategie_live`, compte bot), tranche 3
-(sélection bornée, candidats, `catalogue_versions.jsonl`).
+**Commits sur la branche `sp12-poste` (non poussée, aucun dépôt distant)** : `5522cbc` (tranche 1,
+chemins explicites, accord D4 de Codex CX-20260921-014) puis `802cd12` (complétion : le comparateur
+descriptif de Codex qu'`app.js` importait déjà, accord CX-20260926-003 — l'historique n'est pas
+réécrit). La tranche 2 est commitée à la suite.
+**Tranche 2 — compte bot, stratégie FIXE versionnée (moteur livré le 2026-09-26)** : `tbot/poste/strategie_live.py` (politique déclarée → `StrategieSignal` inchangé ;
+signaux `fade_de_spike` à seuil DÉCLARÉ et `saisonnalite` à heures DÉCLARÉES — jamais mesurés ;
+admissibilité fail-closed : `lookback_insuffisant` / `fenetre_trouee`, bougies CONTIGUËS
+comptées ; décision expliquée ; `SCHEMA_SIGNAUX` publié dans les capacités), `bot.py`
+(une décision par bougie close REÇUE, jamais deux fois la même après redémarrage — journal
+moteur `tbot.engine.journal.Journal` + événement live `decision` ; intention `strategy` dans la
+MÊME machine de fills ; k_max = 1 ; ordre manuel refusé, `close`/`pause`/`stop` autorisés),
+`lecture.py` (flux extraits du pilote), `contrat.py` (façade extraite du service),
+`config.signal_policy` validée AVANT persistance, `versions[]`/`strategy`/`manual_interventions`
+dans l'instantané, `data/paper/catalogue_versions.jsonl` append-only (aucun droit à confirmer).
+Tests : `tests/poste/test_bot.py` (8, rythme réel 5 s / 60 s), `test_strategie_live.py` (16),
+service (2). Bout en bout HTTP réel (2026-09-27, flux synthétique, serveur de Codex) : session
+bot `saisonnalite` créée par l'API, version empreintée avec SHA git, ligne de catalogue écrite,
+ordre manuel refusé (409 « compte bot »), décision d'entrée sur la première bougie close, fill à
+une cotation demandée après l'intention (taille plafonnée `plafond_position`), abstention
+suivante motivée `k_max`. Le front bot = lot Codex après son comparateur (`bot: false` jusque-là).
+Suite : tranche 3 (candidats en parallèle, comparateur, sélection bornée) — jamais avant
+un comparateur convenu.
 
 ## 5bis. La décision du propriétaire (2026-09-03) et la suite (HISTORIQUE — l'α n'est plus intact, voir §4nonies)
 

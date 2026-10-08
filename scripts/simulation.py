@@ -16,6 +16,7 @@ sys.path.insert(0, str(RACINE))
 
 from tbot.poste.horloge import HorlogeSysteme  # noqa: E402
 from tbot.poste.service import Service  # noqa: E402
+from tbot.poste.strategie_live import SCHEMA_SIGNAUX  # noqa: E402
 
 AVERTISSEMENT = "Poste de simulation SP12 — aucun ordre reel, aucune cle, donnees de marche seules."
 
@@ -115,8 +116,9 @@ def main(argv: list[str] | None = None) -> int:
     service = Service(args.racine, horloge, fabrique, thread_dedie=True)
     capacites = {
         "manual": True,
-        "bot": False,
+        "bot": False,  # creation bot a l'ecran : lot Codex, apres son comparateur (CX-002)
         "auto": False,
+        "signals": SCHEMA_SIGNAUX,
         "feeds": ["synthetic"] if args.synthetique else ["synthetic", "binance"],
         "instruments": ["BTCUSDT"],
     }

@@ -18,18 +18,19 @@ def quantite_et_raison(
     notionnel_ouvert: float,
     prix: float,
     stop_px: float,
-    budget: float,
+    budget: float | None,
 ) -> tuple[float, str]:
     """(qty, raison) ; raison ∈ {budget, plafond_risque, plafond_position, plafond_portefeuille,
     plafond_cash}. En cas d'egalite, le budget saisi est la raison la plus lisible."""
     frais = 1 + config.fee_bps / 10_000
     candidats = {
-        "budget": budget / frais,
         "plafond_risque": equity * config.risk_pct / (prix - stop_px) * prix,
         "plafond_position": equity * config.max_position_pct,
         "plafond_portefeuille": equity * config.max_portfolio_pct - notionnel_ouvert,
         "plafond_cash": cash / frais,
     }
+    if budget is not None:  # None = compte bot : aucun plafond saisi, la regle decide
+        candidats["budget"] = budget / frais
     raison = min(candidats, key=lambda k: (candidats[k], k != "budget"))
     par_regle = position_size(
         equity,
@@ -41,5 +42,5 @@ def quantite_et_raison(
         max_portfolio_pct=config.max_portfolio_pct,
         min_notional=filtres.min_notional,
     )
-    qty = min(candidats["budget"] / prix, par_regle, candidats["plafond_cash"] / prix)
+    qty = min(candidats.get("budget", cash) / prix, par_regle, candidats["plafond_cash"] / prix)
     return qty, raison

@@ -57,7 +57,7 @@ def reconstruire_sorties(journal: JournalLive) -> dict[str, tuple[int, DemandeSo
     }
 
 
-def reconstruire_intentions(journal: JournalLive) -> dict[str, tuple[Intention, float]]:
+def reconstruire_intentions(journal: JournalLive) -> dict[str, tuple[Intention, float | None]]:
     reprises = {}
     for i in journal.intentions("en_attente"):
         intention = Intention(
@@ -70,6 +70,9 @@ def reconstruire_intentions(journal: JournalLive) -> dict[str, tuple[Intention, 
             i["t_intention_ms"],
             i["request_id"],
         )
+        if i["origine"] == "strategy":
+            reprises[i["id"]] = (intention, None)  # budget = cash frais compris, a la reprise aussi
+            continue
         commande = journal.commande(i["request_id"]) if i["request_id"] else None
         if commande is None:
             raise ValueError(f"intention {i['id']} sans commande d'origine : reprise impossible")

@@ -266,3 +266,61 @@ def test_fabrique_publique_recoit_la_config_et_la_frontiere(tmp_path):
         derniere + 60_000,
     )  # reprise apres la derniere observee
     s2.close()
+
+
+BOT = CONFIG | {
+    "account_mode": "bot",
+    "horizon_ms": 3_600_000,
+    "signal_policy": {"signal": "fade_de_spike", "params": {"seuil_pct": -1.5}, "version": "v1"},
+}
+
+
+def test_session_bot_expose_version_strategie_et_catalogue(tmp_path):
+    s = Service(tmp_path / "paper", HorlogeSimulee(1_000_000))
+    try:
+        snap = s.create_session(
+            {"request_id": "b1", "expected_revision": 0, "name": "bot", "config": BOT}
+        )
+        assert snap["strategy"]["state"] == "preparing" and snap["strategy"]["version"] == "v1"
+        assert snap["strategy"]["required_bars"] == 31 and snap["manual_interventions"] == 0
+        v = snap["versions"][0]
+        assert v["id"] == "v1" and len(v["fingerprint"]) == 16
+        assert v["policy"] == {"signal": "fade_de_spike", "params": {"seuil_pct": -1.5}}
+        assert v["effective"]["take_profit_pct"] == 0.04 and v["effective"]["fee_bps"] == 10.0
+        assert v["declared_at_ms"] == 1_000_000 and (
+            v["sha_git"] is None or len(v["sha_git"]) == 40
+        )
+        lignes = (tmp_path / "paper" / "catalogue_versions.jsonl").read_text().splitlines()
+        assert len(lignes) == 1 and '"session_id"' in lignes[0] and '"fingerprint"' in lignes[0]
+        s.command(snap["id"], "start", {"request_id": "b2", "expected_revision": None})
+        with pytest.raises(ServiceError) as e:
+            s.command(
+                snap["id"],
+                "order",
+                {
+                    "request_id": "b3",
+                    "expected_revision": None,
+                    "notional": 50.0,
+                    "stop_loss_pct": 0.02,
+                    "take_profit_pct": 0.04,
+                },
+            )
+        assert e.value.status == 409 and "compte bot" in e.value.message
+        manuel = s.create_session(CREATION)
+        assert manuel["strategy"] is None and manuel["versions"] == []
+        assert len((tmp_path / "paper" / "catalogue_versions.jsonl").read_text().splitlines()) == 1
+    finally:
+        s.close()
+
+
+def test_session_bot_refusee_sans_politique_valide(service):
+    with pytest.raises(ServiceError) as e:
+        service.create_session(
+            {
+                "request_id": "b9",
+                "expected_revision": 0,
+                "name": "bot",
+                "config": CONFIG | {"account_mode": "bot"},
+            }
+        )
+    assert e.value.status == 400 and "signal_policy" in e.value.message

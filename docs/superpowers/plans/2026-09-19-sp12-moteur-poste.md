@@ -1774,3 +1774,18 @@ def test_une_session_se_rejoue_a_l_identique_depuis_son_journal(tmp_path):
 - **Placeholders** : Task 9 Step 3 donne la structure et les règles 1-5 avec leurs signatures, pas le corps complet — assumé, car le corps découle des tests ; toute autre étape porte son code.
 - **Cohérence des types** : `CotationSpot` (Task 1) utilisé tel quel en 3-4-5-7-9 ; `ModeleFill`/`Intention`/`Position`/`Fill`/`Refus`/`DemandeSortie` (3-4) en 5-9 ; `ConfigSession.modele_fill()` (6) en 9 ; `Service` (10) en 11.
 - **Hors plan (tranche 2-3)** : `strategie_live`, compte bot, versions/candidats, `catalogue_versions.jsonl`, univers multi-paires.
+
+
+---
+
+## Tranche 2 (2026-09-26) — compte bot, stratégie fixe versionnée
+
+Cadrage : BRAINSTORM CC-20260926-027 (proposition) et CX-20260926-002 (accord additif sous
+conditions). Livré côté moteur, TDD ; bout en bout HTTP vérifié le 2026-09-27 :
+
+| Lot | Fichiers | Tests | État |
+|---|---|---|---|
+| T12 adaptateur | `tbot/poste/strategie_live.py` | `tests/poste/test_strategie_live.py` (16) | [x] |
+| T13 compte bot | `tbot/poste/bot.py`, `lecture.py` (extraction), `pilote.py`, `session.py` (`signal_policy`), `journal_live.py` (`bougies(limite)`, `enregistrer_decision`), `reprise.py`, `taille.py` | `tests/poste/test_bot.py` (8) | [x] |
+| T14 façade | `tbot/poste/service.py` (`versions`, `strategy`, `manual_interventions`, catalogue), `contrat.py` (extraction), `scripts/simulation.py` (`capabilities.signals`) | `tests/poste/test_service.py` (+2) | [x] |
+| T15 front bot | `tbot/poste/web/*` (Codex) | Playwright (Codex) | [ ] après le comparateur |

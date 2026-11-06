@@ -1,0 +1,2 @@
+# Optional research dependency; the production engine does not import it.
+scikit-learn==1.7.2
